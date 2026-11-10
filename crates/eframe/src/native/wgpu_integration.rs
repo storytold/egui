@@ -1980,11 +1980,23 @@ fn render_immediate_viewport(
             .commanded_transparent
             .or(viewport.builder.transparent),
     };
-    if needs_paint(
-        viewport.last_paint.as_ref(),
-        &painting,
-        viewport.show_after_first_paint,
-    ) {
+    let mut screenshot_commands = vec![];
+    viewport.actions_requested.retain(|cmd| {
+        if let ActionRequested::Screenshot(callback) = cmd {
+            screenshot_commands.push(callback.clone());
+            false
+        } else {
+            true
+        }
+    });
+    // The callbacks were taken above, so this pass must paint, even if nothing changed.
+    if !screenshot_commands.is_empty()
+        || needs_paint(
+            viewport.last_paint.as_ref(),
+            &painting,
+            viewport.show_after_first_paint,
+        )
+    {
         let clipped_primitives = egui_ctx.tessellate(painting.shapes.clone(), pixels_per_point);
         // A paint that presented nothing leaves the window showing what it showed before.
         let presented = painter.paint_and_update_textures(
@@ -1993,7 +2005,7 @@ fn render_immediate_viewport(
             [0.0, 0.0, 0.0, 0.0],
             &clipped_primitives,
             pending_delta,
-            vec![],
+            screenshot_commands,
             window,
         );
         viewport.last_paint = presented.map(|_| painting);
