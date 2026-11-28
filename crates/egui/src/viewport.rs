@@ -326,6 +326,7 @@ pub struct ViewportBuilder {
     // windows:
     pub drag_and_drop: Option<bool>,
     pub taskbar: Option<bool>,
+
     /// Requests a Windows tool window. Other platforms ignore this option.
     pub tool_window: Option<bool>,
 
@@ -937,7 +938,8 @@ impl ViewportBuilder {
 
         if new_tool_window.is_some() && self.tool_window != new_tool_window {
             self.tool_window = new_tool_window;
-            recreate_window |= cfg!(target_os = "windows");
+            recreate_window |=
+                crate::os::OperatingSystem::from_target_os() == crate::os::OperatingSystem::Windows;
         }
 
         if new_fullsize_content_view.is_some()
@@ -1355,7 +1357,11 @@ pub struct ImmediateViewport<'a> {
 #[cfg(test)]
 mod tool_window_tests {
     use super::ViewportBuilder;
-    use crate::{pos2, vec2};
+    use crate::{os::OperatingSystem, pos2, vec2};
+
+    fn on_windows() -> bool {
+        OperatingSystem::from_target_os() == OperatingSystem::Windows
+    }
 
     #[test]
     fn tool_window_is_opt_in_and_changes_recreate_the_viewport() {
@@ -1366,7 +1372,7 @@ mod tool_window_tests {
             .with_resizable(true);
         let (commands, recreate) = builder.patch(ViewportBuilder::default().with_tool_window(true));
         assert!(commands.is_empty());
-        assert_eq!(recreate, cfg!(target_os = "windows"));
+        assert_eq!(recreate, on_windows());
         assert_eq!(builder.tool_window, Some(true));
         assert_eq!(builder.position, Some(pos2(11.0, 12.0)));
         assert_eq!(builder.inner_size, Some(vec2(320.0, 240.0)));
@@ -1378,7 +1384,7 @@ mod tool_window_tests {
         let (_, recreate) = builder.patch(ViewportBuilder::default().with_tool_window(true));
         assert!(!recreate);
         let (_, recreate) = builder.patch(ViewportBuilder::default().with_tool_window(false));
-        assert_eq!(recreate, cfg!(target_os = "windows"));
+        assert_eq!(recreate, on_windows());
         assert_eq!(builder.tool_window, Some(false));
     }
 }
