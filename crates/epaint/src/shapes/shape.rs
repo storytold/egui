@@ -32,6 +32,13 @@ pub enum Shape {
     /// For performance reasons it is better to avoid it.
     Vec(Vec<Self>),
 
+    /// Immutable paint records replayed without copying their geometry.
+    ///
+    /// Children keep their own clip rectangles and post-tessellation transforms.
+    /// Use `Tessellator::tessellate_clipped_shape` to render this variant.
+    /// Mutating the chunk uses copy-on-write; unchanged frames share its storage.
+    PaintChunk(Arc<[crate::ClippedShape]>),
+
     /// Circle with optional outline and fill.
     Circle(CircleShape),
 
@@ -403,6 +410,16 @@ impl Shape {
     pub fn visual_bounding_rect(&self) -> Rect {
         match self {
             Self::Noop => Rect::NOTHING,
+            Self::PaintChunk(shapes) => shapes.iter().fold(Rect::NOTHING, |bounds, clipped| {
+                let visible = clipped.clip_rect.intersect(
+                    clipped.transform_after_tessellation * clipped.shape.visual_bounding_rect(),
+                );
+                if visible.is_positive() {
+                    bounds.union(visible)
+                } else {
+                    bounds
+                }
+            }),
             Self::Vec(shapes) => {
                 let mut rect = Rect::NOTHING;
                 for shape in shapes {
@@ -467,6 +484,11 @@ impl Shape {
     pub fn transform(&mut self, transform: TSTransform) {
         match self {
             Self::Noop => {}
+            Self::PaintChunk(shapes) => {
+                for clipped in Arc::make_mut(shapes) {
+                    clipped.transform(transform);
+                }
+            }
             Self::Vec(shapes) => {
                 for shape in shapes {
                     shape.transform(transform);

@@ -4579,17 +4579,12 @@ impl Context {
                     let from = PassMark::at(&mark.shapes, layer);
                     Some((
                         layer,
-                        graphics
-                            .get(layer)?
-                            .all_entries()
-                            .skip(from)
-                            // An empty shape paints nothing: a slot no one filled, or an invisible painter's add.
-                            .filter(|shape| !matches!(shape.shape, epaint::Shape::Noop))
-                            .cloned()
-                            .collect(),
+                        crate::pass_records::collect_shapes(
+                            graphics.get(layer)?.all_entries().skip(from),
+                        ),
                     ))
                 })
-                .filter(|(_, shapes): &(LayerId, Vec<ClippedShape>)| !shapes.is_empty())
+                .filter(|(_, shapes)| !shapes.is_empty())
                 .collect();
             shapes.sort_by_key(|(layer, _)| by_layer(layer));
             let this_pass = &viewport.this_pass.widgets;
@@ -4624,12 +4619,7 @@ impl Context {
                     }
                 }
             }
-            crate::PassRecords {
-                shapes,
-                widgets,
-                nodes,
-                parents,
-            }
+            crate::PassRecords::new(shapes, widgets, nodes, parents)
         })
     }
 
@@ -4643,16 +4633,23 @@ impl Context {
             "a paint callback is replayed where it was made"
         );
         let same = shift.is_none();
+        let retain_paint = same && !records.paints_callback();
         self.write(|ctx| {
             let viewport = ctx.viewport();
             for (layer, shapes) in &records.shapes {
                 let list = viewport.graphics.entry(*layer);
-                for shape in shapes {
-                    if same {
-                        list.add(shape.clip_rect, shape.shape.clone());
-                    } else {
-                        let moved = shift.shape(shape);
-                        list.add(moved.clip_rect, moved.shape);
+                if retain_paint {
+                    list.add(
+                        Rect::EVERYTHING,
+                        epaint::Shape::PaintChunk(Arc::clone(shapes)),
+                    );
+                } else {
+                    for shape in shapes.iter() {
+                        list.add_clipped(if same {
+                            shape.clone()
+                        } else {
+                            shift.shape(shape)
+                        });
                     }
                 }
             }

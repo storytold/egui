@@ -125,8 +125,13 @@ impl PaintList {
     /// Returns the index of the new [`Shape`] that can be used with `PaintList::set`.
     #[inline(always)]
     pub fn add(&mut self, clip_rect: Rect, shape: Shape) -> ShapeIdx {
+        self.add_clipped(ClippedShape::new(clip_rect, shape))
+    }
+
+    /// Append a complete record, including its post-tessellation transform.
+    pub(crate) fn add_clipped(&mut self, shape: ClippedShape) -> ShapeIdx {
         let idx = self.next_idx();
-        self.0.push(ClippedShape::new(clip_rect, shape));
+        self.0.push(shape);
         idx
     }
 
