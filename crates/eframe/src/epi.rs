@@ -435,6 +435,28 @@ pub struct NativeOptions {
     /// Per-viewport window and raw-input callbacks, see [`crate::ViewportHooks`].
     #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
     pub viewport_hooks: Option<std::sync::Arc<dyn crate::ViewportHooks>>,
+
+    /// The root viewport is never shown: it is never painted or presented, and does not take
+    /// the launcher's activation token (`XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID`), which
+    /// goes to the first window that is shown instead.
+    ///
+    /// Its [`App::ui`] still runs, so the app can open its windows as child viewports
+    /// (immediate viewports run from the root's pass). Use this for an app whose windows are all
+    /// children of an invisible root: on Wayland a window can't be hidden once it has presented a
+    /// frame, so the root must never present one.
+    ///
+    /// This is not the same as [`ViewportBuilder::with_visible`]`(false)`: eframe builds every
+    /// window hidden until it has painted, and an app may hide a window and show it again later.
+    /// Neither is affected by this flag. Don't send [`egui::ViewportCommand::Visible`]`(true)` to a
+    /// root that is never shown: off Wayland that would map a window that is never painted.
+    ///
+    /// The app ends when the root is closed (for example [`egui::ViewportCommand::Close`] sent to
+    /// [`egui::ViewportId::ROOT`]); it does not end when the last child closes, so send it then.
+    ///
+    /// Only the native `wgpu` and `glow` backends use this.
+    ///
+    /// Defaults to `false`.
+    pub never_show_root: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -513,6 +535,8 @@ impl Default for NativeOptions {
 
             #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
             viewport_hooks: None,
+
+            never_show_root: false,
         }
     }
 }

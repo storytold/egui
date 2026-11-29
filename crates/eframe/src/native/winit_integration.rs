@@ -42,6 +42,55 @@ pub enum PassMode {
     LogicOnly,
 }
 
+/// What one pass over a viewport does, see [`plan_pass`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassPlan {
+    /// Run the egui pass (the ui). Without it only [`crate::App::logic`] runs.
+    pub show_ui: bool,
+
+    /// Tessellate, paint and present. For a viewport that is never shown this is always `false`.
+    pub paint: bool,
+}
+
+/// What [`plan_pass`] needs to know about a viewport.
+#[derive(Clone, Copy, Debug)]
+pub struct ViewportState {
+    /// See [`crate::NativeOptions::never_show_root`].
+    pub never_shown: bool,
+
+    /// Not hidden, or someone wants its pixels anyway (e.g. a screenshot).
+    pub is_visible: bool,
+
+    /// Is any (transitive) descendant viewport visible?
+    pub descendant_visible: bool,
+}
+
+/// Decide what a pass does.
+///
+/// A viewport that is never shown ([`crate::NativeOptions::never_show_root`]) always runs its ui,
+/// even when `mode` is [`PassMode::LogicOnly`], because its immediate child viewports run from
+/// that pass: without it a child that is visible would freeze, and the first child would never
+/// be created. It is never painted, because presenting a frame would map its window on Wayland.
+///
+/// Any other viewport runs its ui when it, or a descendant, is visible.
+pub fn plan_pass(mode: PassMode, viewport: ViewportState) -> PassPlan {
+    let ViewportState {
+        never_shown,
+        is_visible,
+        descendant_visible,
+    } = viewport;
+    if never_shown {
+        return PassPlan {
+            show_ui: true,
+            paint: false,
+        };
+    }
+    PassPlan {
+        show_ui: mode == PassMode::Full && (is_visible || descendant_visible),
+        paint: is_visible,
+    }
+}
+
 /// Create an egui context, restoring it from storage if possible.
 pub fn create_egui_context(storage: Option<&dyn crate::Storage>) -> egui::Context {
     profiling::function_scope!();
@@ -105,6 +154,9 @@ pub trait WinitApp {
     fn window(&self, window_id: WindowId) -> Option<Arc<Window>>;
 
     fn window_id_from_viewport_id(&self, id: ViewportId) -> Option<WindowId>;
+
+    /// Is this the root window of an app with [`crate::NativeOptions::never_show_root`]?
+    fn is_never_shown(&self, window_id: WindowId) -> bool;
 
     fn save(&mut self);
 
@@ -281,5 +333,57 @@ mod tests {
         activation.activate(&ctx, child);
         activation.retain(&ctx, &core::iter::once(ViewportId::ROOT).collect());
         assert!(!builds_tree(&ctx), "the only active window is gone");
+    }
+}
+
+#[cfg(test)]
+mod plan_pass_tests {
+    use super::*;
+
+    /// A viewport that is not never-shown.
+    fn state(mode: PassMode, is_visible: bool, descendant_visible: bool) -> PassPlan {
+        plan_pass(
+            mode,
+            ViewportState {
+                never_shown: false,
+                is_visible,
+                descendant_visible,
+            },
+        )
+    }
+
+    #[test]
+    fn a_never_shown_root_runs_its_ui_in_every_mode_and_never_paints() {
+        for mode in [PassMode::Full, PassMode::LogicOnly] {
+            for (visible, descendant) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let plan = plan_pass(
+                    mode,
+                    ViewportState {
+                        never_shown: true,
+                        is_visible: visible,
+                        descendant_visible: descendant,
+                    },
+                );
+                assert!(
+                    plan.show_ui && !plan.paint,
+                    "{mode:?} {visible} {descendant}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn other_viewports_are_unchanged() {
+        // A hidden viewport with a visible descendant runs its ui but is not painted.
+        let plan = state(PassMode::Full, false, true);
+        assert!(plan.show_ui && !plan.paint);
+        // A visible viewport is painted, but the logic-only fallback skips its ui.
+        let plan = state(PassMode::LogicOnly, true, true);
+        assert!(!plan.show_ui && plan.paint);
+        // Nothing visible: nothing runs.
+        let plan = state(PassMode::Full, false, false);
+        assert!(!plan.show_ui && !plan.paint);
     }
 }

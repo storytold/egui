@@ -31,7 +31,9 @@ use crate::{
     App, AppCreator, CreationContext, NativeOptions, Result, Storage,
     native::{
         epi_integration::EpiIntegration,
-        winit_integration::{EventResult, PassMode, sleep_if_invisible_or_minimized},
+        winit_integration::{
+            EventResult, PassMode, ViewportState, plan_pass, sleep_if_invisible_or_minimized,
+        },
     },
 };
 
@@ -87,6 +89,9 @@ pub struct SharedState {
 
     /// Passed on to each [`egui_winit::State`]. See [`NativeOptions::clipboard_shortcuts`].
     clipboard_shortcuts: bool,
+
+    /// See [`NativeOptions::never_show_root`].
+    never_show_root: bool,
 
     /// Each window's AccessKit adapter sends its events through this.
     event_loop_proxy: EventLoopProxy<UserEvent>,
@@ -389,6 +394,7 @@ impl<'app> WgpuWinitApp<'app> {
             focused_viewport: Some(ViewportId::ROOT),
             resized_viewport: None,
             clipboard_shortcuts: self.native_options.clipboard_shortcuts,
+            never_show_root: self.native_options.never_show_root,
             event_loop_proxy: self.repaint_proxy.lock().clone(),
             accesskit_activation: AccessKitActivation::default(),
             pending_delta: Default::default(),
@@ -430,6 +436,11 @@ impl WinitApp for WgpuWinitApp<'_> {
                 shared.viewports.get(id).map(|v| v.window.clone())
             })
             .flatten()
+    }
+
+    fn is_never_shown(&self, window_id: WindowId) -> bool {
+        self.native_options.never_show_root
+            && self.window_id_from_viewport_id(ViewportId::ROOT) == Some(window_id)
     }
 
     fn window_id_from_viewport_id(&self, id: ViewportId) -> Option<WindowId> {
@@ -660,13 +671,17 @@ impl WgpuWinitRunning<'_> {
         let mut frame_timer = crate::stopwatch::Stopwatch::new();
         frame_timer.start();
 
-        let (viewport_ui_cb, raw_input, is_visible, show_ui) = {
+        let (viewport_ui_cb, raw_input, plan) = {
             profiling::scope!("Prepare");
             let mut shared_lock = shared.borrow_mut();
 
             let SharedState {
-                viewports, painter, ..
+                viewports,
+                painter,
+                never_show_root,
+                ..
             } = &mut *shared_lock;
+            let never_show_root = *never_show_root;
 
             if viewport_id != ViewportId::ROOT {
                 let Some(viewport) = viewports.get(&viewport_id) else {
@@ -722,8 +737,15 @@ impl WgpuWinitRunning<'_> {
             };
             let mut raw_input = egui_winit.take_egui_input(window);
 
-            let show_ui = mode == PassMode::Full
-                && (is_visible || is_viewport_or_descendant_visible(viewports, viewport_id));
+            let never_shown = viewport_id == ViewportId::ROOT && never_show_root;
+            let plan = plan_pass(
+                mode,
+                ViewportState {
+                    never_shown,
+                    is_visible,
+                    descendant_visible: is_viewport_or_descendant_visible(viewports, viewport_id),
+                },
+            );
 
             integration.pre_update();
 
@@ -733,10 +755,10 @@ impl WgpuWinitRunning<'_> {
                 .map(|(id, viewport)| (*id, viewport.info.clone()))
                 .collect();
 
-            (viewport_ui_cb, raw_input, is_visible, show_ui)
+            (viewport_ui_cb, raw_input, plan)
         };
 
-        if !show_ui {
+        if !plan.show_ui {
             // Nothing will be shown, so we run no egui pass at all.
             // That way all ui state is left untouched, and is still there
             // when this viewport becomes visible again.
@@ -867,7 +889,7 @@ impl WgpuWinitRunning<'_> {
 
         egui_winit.handle_platform_output_with_event_loop(window, event_loop, platform_output);
 
-        let vsync_secs = if is_visible {
+        let vsync_secs = if plan.paint {
             let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
             let mut screenshot_commands = vec![];
@@ -1241,7 +1263,12 @@ fn create_window(
     )
     .with_visible(false); // Start hidden until we render the first frame to fix white flash on startup (https://github.com/emilk/egui/pull/3631)
 
-    let window = egui_winit::create_window(egui_ctx, event_loop, &viewport_builder)?;
+    let window = if native_options.never_show_root {
+        // This window never appears, so the first window that does gets the token:
+        egui_winit::create_window_without_activation_token(egui_ctx, event_loop, &viewport_builder)?
+    } else {
+        egui_winit::create_window(egui_ctx, event_loop, &viewport_builder)?
+    };
     epi_integration::apply_window_settings(&window, window_settings);
     Ok((window, viewport_builder))
 }

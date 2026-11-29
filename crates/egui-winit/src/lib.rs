@@ -4833,10 +4833,38 @@ pub fn create_window(
     event_loop: &ActiveEventLoop,
     viewport_builder: &ViewportBuilder,
 ) -> Result<Window, winit::error::OsError> {
+    create_window_with(egui_ctx, event_loop, viewport_builder, true)
+}
+
+/// Like [`create_window`], but the window leaves the launcher's activation token alone
+/// (`XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID`) so that a later window can use it.
+///
+/// For a window that is never shown, see `eframe::NativeOptions::never_show_root`.
+///
+/// # Errors
+/// Possible causes of error include denied permission, incompatible system, and lack of memory.
+pub fn create_window_without_activation_token(
+    egui_ctx: &egui::Context,
+    event_loop: &ActiveEventLoop,
+    viewport_builder: &ViewportBuilder,
+) -> Result<Window, winit::error::OsError> {
+    create_window_with(egui_ctx, event_loop, viewport_builder, false)
+}
+
+fn create_window_with(
+    egui_ctx: &egui::Context,
+    event_loop: &ActiveEventLoop,
+    viewport_builder: &ViewportBuilder,
+    take_activation_token: bool,
+) -> Result<Window, winit::error::OsError> {
     profiling::function_scope!();
 
     let window_attributes = apply_monitor_to_window_attributes(
-        create_winit_window_attributes(egui_ctx, viewport_builder.clone()),
+        create_winit_window_attributes_with(
+            egui_ctx,
+            viewport_builder.clone(),
+            take_activation_token,
+        ),
         viewport_builder,
         event_loop,
     );
@@ -4879,6 +4907,38 @@ pub fn apply_monitor_to_window_attributes(
 pub fn create_winit_window_attributes(
     egui_ctx: &egui::Context,
     viewport_builder: ViewportBuilder,
+) -> winit::window::WindowAttributes {
+    create_winit_window_attributes_with(egui_ctx, viewport_builder, true)
+}
+
+/// Like [`create_winit_window_attributes`], but leaves the launcher's activation token alone.
+/// See [`create_window_without_activation_token`].
+pub fn create_winit_window_attributes_without_activation_token(
+    egui_ctx: &egui::Context,
+    viewport_builder: ViewportBuilder,
+) -> winit::window::WindowAttributes {
+    create_winit_window_attributes_with(egui_ctx, viewport_builder, false)
+}
+
+/// The launcher's activation token, if this window is to take it.
+///
+/// A window that is never shown must not take it: the token is single-use, and the compositor
+/// keeps its busy cursor until a window uses it.
+#[cfg(any(
+    test,
+    all(target_os = "linux", any(feature = "wayland", feature = "x11"))
+))]
+fn activation_token_for_window(
+    take_activation_token: bool,
+    env_token: Option<String>,
+) -> Option<String> {
+    env_token.filter(|t| !t.is_empty() && take_activation_token)
+}
+
+fn create_winit_window_attributes_with(
+    egui_ctx: &egui::Context,
+    viewport_builder: ViewportBuilder,
+    take_activation_token: bool,
 ) -> winit::window::WindowAttributes {
     profiling::function_scope!();
 
@@ -5021,6 +5081,8 @@ pub fn create_winit_window_attributes(
         window_attributes = window_attributes.with_name(app_id, "");
     }
 
+    _ = take_activation_token; // unused off Linux
+
     // Consume the activation token our launcher handed us, so the first
     // window actually gets the focus.
     //
@@ -5040,10 +5102,12 @@ pub fn create_winit_window_attributes(
         use winit::platform::startup_notify::{
             WindowAttributesExtStartupNotify as _, reset_activation_token_env,
         };
-        let token = std::env::var("XDG_ACTIVATION_TOKEN")
-            .or_else(|_| std::env::var("DESKTOP_STARTUP_ID"))
-            .ok()
-            .filter(|t| !t.is_empty());
+        let token = activation_token_for_window(
+            take_activation_token,
+            std::env::var("XDG_ACTIVATION_TOKEN")
+                .or_else(|_| std::env::var("DESKTOP_STARTUP_ID"))
+                .ok(),
+        );
         if let Some(token) = token {
             log::debug!("using the activation token from the environment to focus the window");
             reset_activation_token_env();
@@ -5322,6 +5386,14 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_that_is_never_shown_leaves_the_token_for_the_next_window() {
+        let token = || Some("token".to_owned());
+        assert_eq!(activation_token_for_window(false, token()), None);
+        assert_eq!(activation_token_for_window(true, token()), token());
+        assert_eq!(activation_token_for_window(true, Some(String::new())), None);
+    }
 
     mod pointer_move_gate {
         use super::*;

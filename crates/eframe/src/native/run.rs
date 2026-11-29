@@ -219,7 +219,11 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                     // never be processed. We collect these windows to paint them
                     // directly below.
                     // See: https://github.com/emilk/egui/issues/5229
-                    if is_invisible_or_minimized(&window) {
+                    // A root that is never shown gets no frame callback either, and nothing
+                    // is painted for it, so waiting for `RedrawRequested` would only add latency.
+                    if is_invisible_or_minimized(&window)
+                        || self.winit_app.is_never_shown(*window_id)
+                    {
                         invisible_window_ids.push(*window_id);
                     } else {
                         log::trace!("request_redraw for {window_id:?}");

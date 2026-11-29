@@ -37,7 +37,8 @@ use log::warn;
 use super::{
     epi_integration, event_loop_context,
     winit_integration::{
-        AccessKitActivation, EventResult, PassMode, UserEvent, WinitApp, create_egui_context,
+        AccessKitActivation, EventResult, PassMode, UserEvent, ViewportState, WinitApp,
+        create_egui_context, plan_pass,
     },
 };
 use crate::epaint::textures::TexturesDelta;
@@ -102,6 +103,9 @@ struct GlutinWindowContext {
 
     /// Passed on to each [`egui_winit::State`]. See [`NativeOptions::clipboard_shortcuts`].
     clipboard_shortcuts: bool,
+
+    /// See [`NativeOptions::never_show_root`].
+    never_show_root: bool,
 
     current_gl_context: Option<glutin::context::PossiblyCurrentContext>,
     not_current_gl_context: Option<glutin::context::NotCurrentContext>,
@@ -206,12 +210,18 @@ fn create_window_for_viewport(
     gl_config: &glutin::config::Config,
     builder: &ViewportBuilder,
     event_loop: &ActiveEventLoop,
+    take_activation_token: bool,
 ) -> Result<(Arc<Window>, ViewportInfo)> {
-    let window_attributes = egui_winit::apply_monitor_to_window_attributes(
-        egui_winit::create_winit_window_attributes(egui_ctx, builder.clone()),
-        builder,
-        event_loop,
-    );
+    let attributes = if take_activation_token {
+        egui_winit::create_winit_window_attributes(egui_ctx, builder.clone())
+    } else {
+        egui_winit::create_winit_window_attributes_without_activation_token(
+            egui_ctx,
+            builder.clone(),
+        )
+    };
+    let window_attributes =
+        egui_winit::apply_monitor_to_window_attributes(attributes, builder, event_loop);
     if window_attributes.transparent()
         && gl_config.supports_transparency() == Some(false)
         && !cfg!(target_os = "windows")
@@ -483,6 +493,11 @@ impl WinitApp for GlowWinitApp<'_> {
         }
     }
 
+    fn is_never_shown(&self, window_id: WindowId) -> bool {
+        self.native_options.never_show_root
+            && self.window_id_from_viewport_id(ViewportId::ROOT) == Some(window_id)
+    }
+
     fn window_id_from_viewport_id(&self, id: ViewportId) -> Option<WindowId> {
         self.running
             .as_ref()?
@@ -672,7 +687,7 @@ impl GlowWinitRunning<'_> {
             }
         }
 
-        let (raw_input, viewport_ui_cb, is_visible, show_ui) = {
+        let (raw_input, viewport_ui_cb, plan) = {
             let mut glutin = self.glutin.borrow_mut();
             let egui_ctx = glutin.egui_ctx.clone();
             let Some(viewport) = glutin.viewports.get_mut(&viewport_id) else {
@@ -697,9 +712,17 @@ impl GlowWinitRunning<'_> {
             let mut raw_input = egui_winit.take_egui_input(window);
             let viewport_ui_cb = viewport.viewport_ui_cb.clone();
 
-            let show_ui = mode == PassMode::Full
-                && (is_visible
-                    || is_viewport_or_descendant_visible(&glutin.viewports, viewport_id));
+            let plan = plan_pass(
+                mode,
+                ViewportState {
+                    never_shown: viewport_id == ViewportId::ROOT && glutin.never_show_root,
+                    is_visible,
+                    descendant_visible: is_viewport_or_descendant_visible(
+                        &glutin.viewports,
+                        viewport_id,
+                    ),
+                },
+            );
 
             self.integration.pre_update();
 
@@ -710,10 +733,10 @@ impl GlowWinitRunning<'_> {
                 .map(|(id, viewport)| (*id, viewport.info.clone()))
                 .collect();
 
-            (raw_input, viewport_ui_cb, is_visible, show_ui)
+            (raw_input, viewport_ui_cb, plan)
         };
 
-        if !show_ui {
+        if !plan.show_ui {
             // Nothing will be shown, so we run no egui pass at all.
             // That way all ui state is left untouched, and is still there
             // when this viewport becomes visible again.
@@ -775,7 +798,7 @@ impl GlowWinitRunning<'_> {
         let has_many_viewports = self.glutin.borrow().viewports.len() > 1;
         let clear_before_update = !has_many_viewports; // HACK: for some reason, an early clear doesn't "take" on Mac with multiple viewports.
 
-        if is_visible && clear_before_update {
+        if plan.paint && clear_before_update {
             // clear before we call update, so users can paint between clear-color and egui windows:
 
             let mut glutin = self.glutin.borrow_mut();
@@ -882,7 +905,7 @@ impl GlowWinitRunning<'_> {
 
         egui_winit.handle_platform_output_with_event_loop(&window, event_loop, platform_output);
 
-        if is_visible {
+        if plan.paint {
             let clipped_primitives = integration.egui_ctx.tessellate(shapes, pixels_per_point);
 
             {
@@ -1249,7 +1272,15 @@ impl GlutinWindowContext {
             // The justification for FallbackEgl over PreferEgl is at https://github.com/emilk/egui/pull/2526#issuecomment-1400229576 .
             .with_preference(glutin_winit::ApiPreference::FallbackEgl)
             .with_window_attributes(Some(egui_winit::apply_monitor_to_window_attributes(
-                egui_winit::create_winit_window_attributes(egui_ctx, viewport_builder.clone()),
+                if native_options.never_show_root {
+                    // This window never appears, so the first window that does gets the token:
+                    egui_winit::create_winit_window_attributes_without_activation_token(
+                        egui_ctx,
+                        viewport_builder.clone(),
+                    )
+                } else {
+                    egui_winit::create_winit_window_attributes(egui_ctx, viewport_builder.clone())
+                },
                 &viewport_builder,
                 event_loop,
             )));
@@ -1360,6 +1391,7 @@ impl GlutinWindowContext {
             viewport_from_window,
             max_texture_side: None,
             clipboard_shortcuts: native_options.clipboard_shortcuts,
+            never_show_root: native_options.never_show_root,
             window_from_viewport,
             focused_viewport: Some(ViewportId::ROOT),
             event_loop_proxy,
@@ -1415,6 +1447,7 @@ impl GlutinWindowContext {
                 &self.gl_config,
                 &viewport.builder.clone().with_visible(false),
                 event_loop,
+                !(viewport_id == ViewportId::ROOT && self.never_show_root),
             )?;
             viewport.info = viewport_info;
             viewport.show_after_first_paint = viewport.builder.visible != Some(false);
