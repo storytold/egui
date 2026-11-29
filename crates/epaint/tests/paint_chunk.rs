@@ -16,13 +16,25 @@ fn render(shapes: Vec<ClippedShape>, parallel: bool) -> Vec<ClippedPrimitive> {
 
 fn assert_same(left: &[ClippedPrimitive], right: &[ClippedPrimitive]) {
     assert_eq!(left.len(), right.len(), "draw-call order and batching");
-    for (left, right) in std::iter::zip(left, right) {
-        assert_eq!(left.clip_rect, right.clip_rect);
+    for (left, right) in core::iter::zip(left, right) {
+        assert_eq!(
+            left.clip_rect, right.clip_rect,
+            "retained paint preserves clip_rect"
+        );
         match (&left.primitive, &right.primitive) {
             (Primitive::Mesh(left), Primitive::Mesh(right)) => {
-                assert_eq!(left.texture_id, right.texture_id);
-                assert_eq!(left.indices, right.indices);
-                assert_eq!(left.vertices, right.vertices);
+                assert_eq!(
+                    left.texture_id, right.texture_id,
+                    "retained paint preserves texture_id"
+                );
+                assert_eq!(
+                    left.indices, right.indices,
+                    "retained paint preserves indices"
+                );
+                assert_eq!(
+                    left.vertices, right.vertices,
+                    "retained paint preserves vertices"
+                );
             }
             _ => panic!("this fixture contains only geometry"),
         }
@@ -150,5 +162,9 @@ fn fully_clipped_children_do_not_expand_the_chunks_visual_bounds() {
         ClippedShape::new(Rect::EVERYTHING, visible),
         hidden,
     ]));
-    assert_eq!(chunk.visual_bounding_rect(), expected);
+    assert_eq!(
+        chunk.visual_bounding_rect(),
+        expected,
+        "fully clipped children do not expand visible bounds"
+    );
 }

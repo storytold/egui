@@ -34,7 +34,10 @@ fn nested_replays_record_the_same_order_and_clips_as_real_paint() {
         paint(ui, 30.0, Color32::GREEN);
     });
     for _ in 0..4 {
-        assert!(real.first_difference(&parent, 0.0).is_none());
+        assert!(
+            real.first_difference(&parent, 0.0).is_none(),
+            "nested replay preserves real paint records"
+        );
         parent = record(&ctx, |ui| {
             ui.ctx()
                 .replay_pass_records(&parent, &RecordShift::none(ui.clip_rect()));
@@ -50,7 +53,8 @@ fn nested_replays_record_the_same_order_and_clips_as_real_paint() {
         parent
             .shifted(&shift)
             .first_difference(&moved, 0.0)
-            .is_none()
+            .is_none(),
+        "shifted replay preserves geometry and clips"
     );
 }
 
@@ -69,7 +73,10 @@ fn a_replay_keeps_the_transform_applied_after_pixel_rounding() {
         ui.ctx()
             .replay_pass_records(&original, &RecordShift::none(ui.clip_rect()));
     });
-    assert!(original.first_difference(&replayed, 0.0).is_none());
+    assert!(
+        original.first_difference(&replayed, 0.0).is_none(),
+        "replay preserves post-rounding transforms"
+    );
 
     let offset = vec2(12.5, 8.25);
     let shift = RecordShift {
@@ -87,7 +94,10 @@ fn a_replay_keeps_the_transform_applied_after_pixel_rounding() {
             );
         });
     });
-    assert!(expected.first_difference(&moved, 0.0).is_none());
+    assert!(
+        expected.first_difference(&moved, 0.0).is_none(),
+        "moving replay applies its offset in screen space"
+    );
 }
 
 #[test]
@@ -96,7 +106,7 @@ fn callback_records_keep_the_callback_and_use_the_flat_replay_path() {
     use std::sync::Arc;
 
     let ctx = Context::default();
-    let callback: Arc<dyn std::any::Any + Send + Sync> = Arc::new(123_u32);
+    let callback: Arc<dyn core::any::Any + Send + Sync> = Arc::new(123_u32);
     let original = record(&ctx, |ui| {
         paint(ui, 10.0, Color32::RED);
         ui.painter().add(PaintCallback {
@@ -104,7 +114,10 @@ fn callback_records_keep_the_callback_and_use_the_flat_replay_path() {
             callback: Arc::clone(&callback),
         });
     });
-    assert!(original.paints_callback());
+    assert!(
+        original.paints_callback(),
+        "the captured callback must be detected"
+    );
     let output = ctx.run_ui(Default::default(), |ui| {
         ui.ctx()
             .replay_pass_records(&original, &RecordShift::none(ui.clip_rect()));
@@ -113,7 +126,8 @@ fn callback_records_keep_the_callback_and_use_the_flat_replay_path() {
         !output
             .shapes
             .iter()
-            .any(|shape| matches!(shape.shape, Shape::PaintChunk(_)))
+            .any(|shape| matches!(shape.shape, Shape::PaintChunk(_))),
+        "paint retention follows region visibility and callback fallback"
     );
     let callbacks: Vec<_> = output
         .shapes
@@ -126,8 +140,11 @@ fn callback_records_keep_the_callback_and_use_the_flat_replay_path() {
             }
         })
         .collect();
-    assert_eq!(callbacks.len(), 1);
-    assert!(Arc::ptr_eq(&callbacks[0].callback, &callback));
+    assert_eq!(callbacks.len(), 1, "the callback is replayed exactly once");
+    assert!(
+        Arc::ptr_eq(&callbacks[0].callback, &callback),
+        "replay preserves callback identity"
+    );
     output.drop_without_applying_deltas();
 }
 
@@ -145,7 +162,8 @@ fn a_region_that_disappears_stops_contributing_retained_paint() {
         visible
             .shapes
             .iter()
-            .any(|shape| matches!(shape.shape, Shape::PaintChunk(_)))
+            .any(|shape| matches!(shape.shape, Shape::PaintChunk(_))),
+        "paint retention follows region visibility and callback fallback"
     );
     visible.drop_without_applying_deltas();
     let hidden = ctx.run_ui(Default::default(), |_| {});
@@ -153,7 +171,8 @@ fn a_region_that_disappears_stops_contributing_retained_paint() {
         !hidden
             .shapes
             .iter()
-            .any(|shape| matches!(shape.shape, Shape::PaintChunk(_)))
+            .any(|shape| matches!(shape.shape, Shape::PaintChunk(_))),
+        "paint retention follows region visibility and callback fallback"
     );
     hidden.drop_without_applying_deltas();
 }
