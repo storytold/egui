@@ -78,24 +78,15 @@ pub struct KeyDown {
     pub query_layout_map: bool,
 }
 
-/// Turns `KeyboardEvent.key` and `KeyboardEvent.code` into egui keys.
-///
-/// On a non-Latin layout (Russian, Arabic, Hebrew, Greek, …) the letter keys `KeyA` … `KeyZ`
-/// resolve from the key code, so letter shortcuts work whatever the key types. On a Latin layout
-/// (QWERTY, Dvorak, AZERTY, …) every key resolves from the character it types.
-///
-/// Whether the layout is Latin is decided for the whole layout, not per key, so that Hebrew's
-/// `KeyQ` (which types `/`) still gives [`egui::Key::Q`]. It comes from the layout map where the
-/// browser has one (`navigator.keyboard.getLayoutMap()`, Chromium), and otherwise from the letters
-/// the user types. Until either says otherwise, the layout counts as Latin.
 /// The key a DOM `Numpad*` code contributed to `Event::Key`'s logical-or-physical
 /// fallback before `Key::Numpad*` existed: an unidentified numpad key fell back to
 /// its collapsed main-row logical (`Numpad1` → `Num1`, `NumpadComma` → `Comma`).
 /// The one code nothing mapped to, `NumpadMultiply` (`*` has no egui `Key`), falls
 /// back to its physical identity like every other code — otherwise its press and
 /// release would dispatch no `Event::Key` at all and `physical_key` could never be
-/// observed. `physical_key` still reports the real `Numpad*` identity for
-/// consumers that opt into it.
+/// observed. So `NumpadMultiply` is the one numpad key whose logical `key` is a
+/// `Key::Numpad*` variant. `physical_key` still reports the real `Numpad*` identity
+/// for consumers that opt into it.
 fn logical_fallback_key(code: &str, physical_key: Option<egui::Key>) -> Option<egui::Key> {
     use egui::Key;
     match code {
@@ -120,6 +111,16 @@ fn logical_fallback_key(code: &str, physical_key: Option<egui::Key>) -> Option<e
     }
 }
 
+/// Turns `KeyboardEvent.key` and `KeyboardEvent.code` into egui keys.
+///
+/// On a non-Latin layout (Russian, Arabic, Hebrew, Greek, …) the letter keys `KeyA` … `KeyZ`
+/// resolve from the key code, so letter shortcuts work whatever the key types. On a Latin layout
+/// (QWERTY, Dvorak, AZERTY, …) every key resolves from the character it types.
+///
+/// Whether the layout is Latin is decided for the whole layout, not per key, so that Hebrew's
+/// `KeyQ` (which types `/`) still gives [`egui::Key::Q`]. It comes from the layout map where the
+/// browser has one (`navigator.keyboard.getLayoutMap()`, Chromium), and otherwise from the letters
+/// the user types. Until either says otherwise, the layout counts as Latin.
 #[derive(Debug, Default)]
 pub struct KeyResolver {
     latin: Option<bool>,

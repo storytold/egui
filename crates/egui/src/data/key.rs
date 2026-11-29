@@ -119,9 +119,10 @@ pub enum Key {
 
     // ----------------------------------------------
     // Numpad keys — physical positions distinct from the main row.
-    // These variants are emitted only as `physical_key` on
-    // `Event::Key`; the logical `key` still collapses to
-    // `Num0` … `Num9`, `Enter`, `Period`, etc.
+    // These variants are emitted as `physical_key` on `Event::Key`; the
+    // logical `key` still collapses to `Num0` … `Num9`, `Enter`, `Period`, etc.
+    // The exception is `NumpadMultiply`: `*` has no logical egui key, so its
+    // `Event::Key` carries `NumpadMultiply` as both `key` and `physical_key`.
     /// Numpad Enter key.
     NumpadEnter,
 
@@ -162,6 +163,9 @@ pub enum Key {
     NumpadSubtract,
 
     /// Numpad `*`.
+    ///
+    /// Unlike the other numpad keys, this is also the logical `key` of its
+    /// [`crate::Event::Key`], because egui has no key for `*`.
     NumpadMultiply,
 
     /// Numpad `/`.
