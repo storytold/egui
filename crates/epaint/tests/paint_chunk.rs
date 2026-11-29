@@ -16,7 +16,7 @@ fn render(shapes: Vec<ClippedShape>, parallel: bool) -> Vec<ClippedPrimitive> {
 
 fn assert_same(left: &[ClippedPrimitive], right: &[ClippedPrimitive]) {
     assert_eq!(left.len(), right.len(), "draw-call order and batching");
-    for (left, right) in left.iter().zip(right) {
+    for (left, right) in std::iter::zip(left, right) {
         assert_eq!(left.clip_rect, right.clip_rect);
         match (&left.primitive, &right.primitive) {
             (Primitive::Mesh(left), Primitive::Mesh(right)) => {
