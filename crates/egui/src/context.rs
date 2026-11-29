@@ -4619,12 +4619,7 @@ impl Context {
                     }
                 }
             }
-            crate::PassRecords::new(
-                shapes,
-                widgets,
-                nodes,
-                parents,
-            )
+            crate::PassRecords::new(shapes, widgets, nodes, parents)
         })
     }
 
@@ -4644,10 +4639,17 @@ impl Context {
             for (layer, shapes) in &records.shapes {
                 let list = viewport.graphics.entry(*layer);
                 if retain_paint {
-                    list.add(Rect::EVERYTHING, epaint::Shape::PaintChunk(Arc::clone(shapes)));
+                    list.add(
+                        Rect::EVERYTHING,
+                        epaint::Shape::PaintChunk(Arc::clone(shapes)),
+                    );
                 } else {
                     for shape in shapes.iter() {
-                        list.add_clipped(if same { shape.clone() } else { shift.shape(shape) });
+                        list.add_clipped(if same {
+                            shape.clone()
+                        } else {
+                            shift.shape(shape)
+                        });
                     }
                 }
             }

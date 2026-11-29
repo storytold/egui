@@ -1,8 +1,8 @@
 //! Records of one part of a pass ([`crate::Context::pass_records_since`]), which a later pass adds again in place of
 //! running that part ([`crate::Context::replay_pass_records`]).
 
-use core::fmt;
 use alloc::sync::Arc;
+use core::fmt;
 
 use crate::{Id, LayerId, WidgetRect};
 use emath::{Pos2, Rect, TSTransform, Vec2};
@@ -48,10 +48,16 @@ impl PassRecords {
         nodes: Vec<(Id, accesskit::Node)>,
         parents: Vec<(Id, Id)>,
     ) -> Self {
-        let callbacks = shapes.iter().any(|(_, shapes)| {
-            shapes.iter().any(|clipped| has_callback(&clipped.shape))
-        });
-        Self { shapes, widgets, nodes, parents, callbacks }
+        let callbacks = shapes
+            .iter()
+            .any(|(_, shapes)| shapes.iter().any(|clipped| has_callback(&clipped.shape)));
+        Self {
+            shapes,
+            widgets,
+            nodes,
+            parents,
+            callbacks,
+        }
     }
 
     /// The records as a replay at the place `shift` names adds them ([`crate::Context::replay_pass_records`]).
@@ -245,8 +251,8 @@ impl RecordShift {
             } else {
                 // A move is in screen space, after the retained shape's pixel
                 // rounding and transform, not scaled in its local coordinates.
-                moved.transform_after_tessellation = TSTransform::from_translation(self.offset)
-                    * moved.transform_after_tessellation;
+                moved.transform_after_tessellation =
+                    TSTransform::from_translation(self.offset) * moved.transform_after_tessellation;
             }
         }
         moved
@@ -396,8 +402,15 @@ fn has_callback(shape: &Shape) -> bool {
 
 /// Canonical flat records let a parent capture a mixture of real paint and child
 /// replays without nesting chunks or changing the replay audit's shape indices.
-pub(crate) fn collect_shapes<'a>(shapes: impl Iterator<Item = &'a ClippedShape>) -> Arc<[ClippedShape]> {
-    fn append(clipped: &ClippedShape, clip: Rect, transform: TSTransform, out: &mut Vec<ClippedShape>) {
+pub(crate) fn collect_shapes<'a>(
+    shapes: impl Iterator<Item = &'a ClippedShape>,
+) -> Arc<[ClippedShape]> {
+    fn append(
+        clipped: &ClippedShape,
+        clip: Rect,
+        transform: TSTransform,
+        out: &mut Vec<ClippedShape>,
+    ) {
         let clip = clip.intersect(transform * clipped.clip_rect);
         let transform = transform * clipped.transform_after_tessellation;
         match &clipped.shape {
@@ -416,7 +429,12 @@ pub(crate) fn collect_shapes<'a>(shapes: impl Iterator<Item = &'a ClippedShape>)
     }
     let mut records = Vec::new();
     for clipped in shapes {
-        append(clipped, Rect::EVERYTHING, TSTransform::IDENTITY, &mut records);
+        append(
+            clipped,
+            Rect::EVERYTHING,
+            TSTransform::IDENTITY,
+            &mut records,
+        );
     }
     records.into()
 }

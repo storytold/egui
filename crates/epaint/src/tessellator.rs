@@ -1497,7 +1497,6 @@ impl Tessellator {
         transform: TSTransform,
         out_primitives: &mut Vec<ClippedPrimitive>,
     ) {
-
         if !clip_rect.is_positive() {
             return; // skip empty clip rectangles
         }

@@ -414,7 +414,11 @@ impl Shape {
                 let visible = clipped.clip_rect.intersect(
                     clipped.transform_after_tessellation * clipped.shape.visual_bounding_rect(),
                 );
-                if visible.is_positive() { bounds.union(visible) } else { bounds }
+                if visible.is_positive() {
+                    bounds.union(visible)
+                } else {
+                    bounds
+                }
             }),
             Self::Vec(shapes) => {
                 let mut rect = Rect::NOTHING;
