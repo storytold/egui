@@ -128,6 +128,9 @@ pub struct Viewport {
 
     /// The window was created hidden and is shown once the viewport has painted.
     show_after_first_paint: bool,
+
+    /// The size and position of a window that was closed to be created again, for its replacement.
+    restore_geometry: Option<egui_winit::RecreatedWindowBounds>,
 }
 
 // ----------------------------------------------------------------------------
@@ -378,6 +381,7 @@ impl<'app> WgpuWinitApp<'app> {
                 window: Some(window),
                 egui_winit: Some(egui_winit),
                 show_after_first_paint: false,
+                restore_geometry: None,
             },
         );
 
@@ -1106,6 +1110,13 @@ impl WgpuWinitRunning<'_> {
         let event_response = viewport_id
             .and_then(|viewport_id| {
                 let viewport = shared.viewports.get_mut(&viewport_id)?;
+                egui_winit::RecreatedWindowBounds::apply_pending(
+                    &mut viewport.restore_geometry,
+                    &integration.egui_ctx,
+                    &viewport.builder,
+                    viewport.window.as_deref()?,
+                    event,
+                );
                 Some(integration.on_window_event(
                     viewport.window.as_deref()?,
                     viewport.egui_winit.as_mut()?,
@@ -1154,6 +1165,10 @@ impl Viewport {
             return;
         };
 
+        egui_winit::RecreatedWindowBounds::cancel_pending_resize(
+            &mut self.restore_geometry,
+            &self.deferred_commands,
+        );
         egui_winit::process_viewport_commands(
             egui_ctx,
             &mut self.info,
@@ -1185,9 +1200,23 @@ impl Viewport {
         // Hidden until the first paint, so no unpainted window shows; an AccessKit adapter must
         // also be attached before the window is first shown.
         let hidden_builder = self.builder.clone().with_visible(false);
-        match egui_winit::create_window(egui_ctx, event_loop, &hidden_builder) {
+        let attributes = egui_winit::apply_monitor_to_window_attributes(
+            egui_winit::create_winit_window_attributes(egui_ctx, hidden_builder.clone()),
+            &hidden_builder,
+            event_loop,
+        );
+        let attributes = if let Some(geometry) = self.restore_geometry {
+            geometry.apply_to_window_attributes(attributes, event_loop)
+        } else {
+            attributes
+        };
+        match event_loop.create_window(attributes) {
             Ok(window) => {
+                egui_winit::apply_viewport_builder_to_window(egui_ctx, &window, &hidden_builder);
                 windows_id.insert(window.id(), viewport_id);
+                if let Some(geometry) = self.restore_geometry.take() {
+                    self.restore_geometry = geometry.apply(egui_ctx, &self.builder, &window);
+                }
                 super::viewport_hooks::with(|hooks| hooks.window_created(viewport_id, &window));
 
                 let window = Arc::new(window);
@@ -1553,6 +1582,7 @@ fn initialize_or_update_viewport<'a>(
                 window: None,
                 egui_winit: None,
                 show_after_first_paint: false,
+                restore_geometry: None,
             })
         }
 
@@ -1564,6 +1594,8 @@ fn initialize_or_update_viewport<'a>(
             viewport.ids.parent = ids.parent;
             viewport.viewport_ui_cb = viewport_ui_cb;
 
+            let previous_position = viewport.builder.position;
+            let previous_inner_size = viewport.builder.inner_size;
             let (mut delta_commands, recreate) = viewport.builder.patch(builder);
 
             if recreate {
@@ -1572,6 +1604,17 @@ fn initialize_or_update_viewport<'a>(
                     ids.this,
                     viewport.builder.title
                 );
+                viewport.restore_geometry = viewport
+                    .window
+                    .as_deref()
+                    .and_then(egui_winit::RecreatedWindowBounds::capture);
+                if let Some(geometry) = &mut viewport.restore_geometry {
+                    geometry.retain_unchanged_geometry(
+                        previous_position,
+                        previous_inner_size,
+                        &viewport.builder,
+                    );
+                }
                 viewport.window = None;
                 viewport.egui_winit = None;
                 if let Err(err) = pollster::block_on(painter.set_window(viewport.ids.this, None)) {

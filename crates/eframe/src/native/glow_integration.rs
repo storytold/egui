@@ -160,6 +160,9 @@ struct Viewport {
 
     /// The window was created hidden and is shown once the viewport has painted.
     show_after_first_paint: bool,
+
+    /// The size and position of a window that was closed to be created again, for its replacement.
+    restore_geometry: Option<egui_winit::RecreatedWindowBounds>,
 }
 
 impl Viewport {
@@ -188,6 +191,10 @@ impl Viewport {
             return;
         };
 
+        egui_winit::RecreatedWindowBounds::cancel_pending_resize(
+            &mut self.restore_geometry,
+            &self.deferred_commands,
+        );
         egui_winit::process_viewport_commands(
             egui_ctx,
             &mut self.info,
@@ -206,12 +213,18 @@ fn create_window_for_viewport(
     gl_config: &glutin::config::Config,
     builder: &ViewportBuilder,
     event_loop: &ActiveEventLoop,
+    restore_geometry: Option<egui_winit::RecreatedWindowBounds>,
 ) -> Result<(Arc<Window>, ViewportInfo)> {
     let window_attributes = egui_winit::apply_monitor_to_window_attributes(
         egui_winit::create_winit_window_attributes(egui_ctx, builder.clone()),
         builder,
         event_loop,
     );
+    let window_attributes = if let Some(geometry) = restore_geometry {
+        geometry.apply_to_window_attributes(window_attributes, event_loop)
+    } else {
+        window_attributes
+    };
     if window_attributes.transparent()
         && gl_config.supports_transparency() == Some(false)
         && !cfg!(target_os = "windows")
@@ -1116,6 +1129,13 @@ impl GlowWinitRunning<'_> {
                 if let (Some(window), Some(egui_winit)) =
                     (&viewport.window, &mut viewport.egui_winit)
                 {
+                    egui_winit::RecreatedWindowBounds::apply_pending(
+                        &mut viewport.restore_geometry,
+                        &self.integration.egui_ctx,
+                        &viewport.builder,
+                        window,
+                        event,
+                    );
                     event_response = self.integration.on_window_event(window, egui_winit, event);
                 }
             } else {
@@ -1341,6 +1361,7 @@ impl GlutinWindowContext {
                 window: window.map(Arc::new),
                 egui_winit: None,
                 show_after_first_paint: false,
+                restore_geometry: None,
             },
         );
 
@@ -1410,12 +1431,18 @@ impl GlutinWindowContext {
             log::debug!("Creating a window for viewport {viewport_id:?}");
             // Hidden until the first paint, so no unpainted window shows; an AccessKit adapter
             // must also be attached before the window is first shown.
-            let (window, viewport_info) = create_window_for_viewport(
+            let (window, mut viewport_info) = create_window_for_viewport(
                 &self.egui_ctx,
                 &self.gl_config,
                 &viewport.builder.clone().with_visible(false),
                 event_loop,
+                viewport.restore_geometry,
             )?;
+            if let Some(geometry) = viewport.restore_geometry.take() {
+                viewport.restore_geometry =
+                    geometry.apply(&self.egui_ctx, &viewport.builder, &window);
+                egui_winit::update_viewport_info(&mut viewport_info, &self.egui_ctx, &window, true);
+            }
             viewport.info = viewport_info;
             viewport.show_after_first_paint = viewport.builder.visible != Some(false);
             viewport.window.insert(window)
@@ -1720,6 +1747,7 @@ fn initialize_or_update_viewport<'a>(
                 egui_winit: None,
                 gl_surface: None,
                 show_after_first_paint: false,
+                restore_geometry: None,
             })
         }
 
@@ -1731,6 +1759,8 @@ fn initialize_or_update_viewport<'a>(
             viewport.class = class;
             viewport.viewport_ui_cb = viewport_ui_cb;
 
+            let previous_position = viewport.builder.position;
+            let previous_inner_size = viewport.builder.inner_size;
             let (mut delta_commands, recreate) = viewport.builder.patch(builder);
 
             if recreate {
@@ -1739,6 +1769,17 @@ fn initialize_or_update_viewport<'a>(
                     ids.this,
                     viewport.builder.title
                 );
+                viewport.restore_geometry = viewport
+                    .window
+                    .as_deref()
+                    .and_then(egui_winit::RecreatedWindowBounds::capture);
+                if let Some(geometry) = &mut viewport.restore_geometry {
+                    geometry.retain_unchanged_geometry(
+                        previous_position,
+                        previous_inner_size,
+                        &viewport.builder,
+                    );
+                }
                 viewport.window = None;
                 viewport.egui_winit = None;
                 viewport.gl_surface = None;
