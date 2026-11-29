@@ -4294,7 +4294,8 @@ fn key_from_key_code(key: winit::keyboard::KeyCode) -> Option<egui::Key> {
 /// (`NumpadDecimal`, `NumpadComma`, `NumpadEqual`) stayed unmapped — they get no
 /// new logical alias. `NumpadMultiply` is the exception: `*` has no egui `Key`,
 /// so it falls back to its physical identity like every other code, otherwise no
-/// `Event::Key` would ever fire for it. `physical_key` still reports the real
+/// `Event::Key` would ever fire for it; it is the one numpad key whose logical
+/// `key` is a `Key::Numpad*` variant. `physical_key` still reports the real
 /// `Numpad*` identity for consumers that opt into it.
 fn logical_fallback_key_from_key_code(key: winit::keyboard::KeyCode) -> Option<egui::Key> {
     use egui::Key;
