@@ -5,7 +5,8 @@ use eframe::egui;
 fn main() -> eframe::Result {
     env_logger::init(); // Log to stderr (if you run with `RUST_LOG=debug`).
     let options = eframe::NativeOptions {
-        never_show_root: true,
+        // `NEVER_SHOW_ROOT=0` shows the root as a third window, to compare resizing.
+        never_show_root: std::env::var("NEVER_SHOW_ROOT").map_or(true, |v| v != "0"),
         // `GLOW=1` runs the glow renderer instead of wgpu.
         renderer: if std::env::var_os("GLOW").is_some() {
             eframe::Renderer::Glow
