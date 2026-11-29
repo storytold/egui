@@ -11,7 +11,7 @@ fn record(ctx: &Context, mut draw: impl FnMut(&mut Ui)) -> PassRecords {
     result.expect("the pass ran")
 }
 
-fn paint(ui: &mut Ui, x: f32, color: Color32) {
+fn paint(ui: &Ui, x: f32, color: Color32) {
     let rect = Rect::from_min_size(pos2(x, 10.0), vec2(25.0, 20.0));
     ui.painter()
         .with_clip_rect(rect.shrink(2.0))
