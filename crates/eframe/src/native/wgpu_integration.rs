@@ -33,7 +33,7 @@ use crate::{
         epi_integration::EpiIntegration,
         winit_integration::{
             EventResult, PassMode, ViewportState, drop_actions_for_never_shown, plan_pass,
-            sleep_if_invisible_or_minimized,
+            sleep_if_invisible_or_minimized, takes_activation_token,
         },
     },
 };
@@ -1212,16 +1212,14 @@ impl Viewport {
         // Hidden until the first paint, so no unpainted window shows; an AccessKit adapter must
         // also be attached before the window is first shown.
         let hidden_builder = self.builder.clone().with_visible(false);
-        // A window the app builds hidden may be shown much later: the activation token goes to
-        // the first window that is actually shown.
-        let window = if self.builder.visible == Some(false) {
+        let window = if takes_activation_token(self.builder.visible, false) {
+            egui_winit::create_window(egui_ctx, event_loop, &hidden_builder)
+        } else {
             egui_winit::create_window_without_activation_token(
                 egui_ctx,
                 event_loop,
                 &hidden_builder,
             )
-        } else {
-            egui_winit::create_window(egui_ctx, event_loop, &hidden_builder)
         };
         match window {
             Ok(window) => {

@@ -75,6 +75,7 @@ pub fn drop_actions_for_never_shown(actions: &mut Vec<egui_winit::ActionRequeste
 /// Does a new window take the launcher's activation token? Not a root that is never shown, and
 /// not a window the app builds hidden (it may be shown much later): the token goes to the first
 /// window that is actually shown.
+#[cfg(any(test, feature = "glow", feature = "wgpu_no_default_features"))]
 pub fn takes_activation_token(builder_visible: Option<bool>, never_shown_root: bool) -> bool {
     !never_shown_root && builder_visible != Some(false)
 }
