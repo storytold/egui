@@ -285,7 +285,9 @@ impl EpiIntegration {
             can_drag_window: false,
             #[cfg(feature = "persistence")]
             persist_window: native_options.persist_window,
-            restored_window_settings,
+            // The root is never shown, so its fullscreen/maximized state would land on the first child:
+            restored_window_settings: restored_window_settings
+                .filter(|_| !native_options.never_show_root),
             #[cfg(feature = "persistence")]
             normal_geometry,
             app_icon_setter,

@@ -445,7 +445,7 @@ pub struct NativeOptions {
     /// children of an invisible root: on Wayland a window can't be hidden once it has presented a
     /// frame, so the root must never present one.
     ///
-    /// This is not the same as [`ViewportBuilder::with_visible`]`(false)`: eframe builds every
+    /// This is not the same as [`egui::ViewportBuilder::with_visible`]`(false)`: eframe builds every
     /// window hidden until it has painted, and an app may hide a window and show it again later.
     /// Neither is affected by this flag. Don't send [`egui::ViewportCommand::Visible`]`(true)` to a
     /// root that is never shown: off Wayland that would map a window that is never painted.

@@ -9,6 +9,15 @@ use egui::ViewportId;
 #[cfg(feature = "accesskit")]
 use egui_winit::accesskit_winit;
 
+/// Minimum interval between repaints for invisible windows.
+///
+/// On Windows, invisible windows don't receive `RedrawRequested` events,
+/// so we throttle their repaints to avoid busy-looping while still
+/// processing viewport commands like `Visible(true)`.
+/// See <https://github.com/emilk/egui/issues/7776>.
+pub const INVISIBLE_WINDOW_REPAINT_INTERVAL: core::time::Duration =
+    core::time::Duration::from_millis(100);
+
 /// Returns `true` if the window is invisible or minimized.
 ///
 /// These windows don't receive `RedrawRequested` events on Windows,
@@ -22,11 +31,52 @@ pub fn is_invisible_or_minimized(window: &Window) -> bool {
 ///
 /// On Windows, an invisible window also uses up all CPU:
 /// <https://github.com/emilk/egui/issues/7776>
-pub fn sleep_if_invisible_or_minimized(window: Option<&Window>) {
-    if window.is_some_and(is_invisible_or_minimized) {
+///
+/// A root that is never shown reports itself invisible, but it is the parent of all immediate
+/// child viewports, so sleeping in its pass would delay every child frame: it never sleeps.
+pub fn sleep_if_invisible_or_minimized(window: Option<&Window>, never_shown: bool) {
+    if window.is_some_and(is_invisible_or_minimized) && !never_shown {
         profiling::scope!("minimized_sleep");
         std::thread::sleep(core::time::Duration::from_millis(10));
     }
+}
+
+/// The soonest a repaint requested for a window may run, after the request.
+///
+/// Invisible and minimized windows are throttled to avoid busy-looping. A root that is never
+/// shown is invisible too, but it runs the ui of its children, so it only gets a floor of about
+/// one display frame: nothing paces it (it never presents), and a continuous repaint would spin.
+pub fn min_repaint_delay(
+    invisible_or_minimized: bool,
+    never_shown: bool,
+) -> Option<core::time::Duration> {
+    if never_shown {
+        Some(core::time::Duration::from_millis(16))
+    } else if invisible_or_minimized {
+        Some(INVISIBLE_WINDOW_REPAINT_INTERVAL)
+    } else {
+        None
+    }
+}
+
+/// A viewport that is never painted can't answer screenshots or clipboard actions (they are
+/// answered while painting): drop them, and say so.
+pub fn drop_actions_for_never_shown(actions: &mut Vec<egui_winit::ActionRequested>) {
+    if !actions.is_empty() {
+        log::warn!(
+            "{} action(s) (screenshot, copy, cut, paste) sent to the root viewport are dropped, \
+             because `NativeOptions::never_show_root` is set: send them to a child viewport",
+            actions.len()
+        );
+        actions.clear();
+    }
+}
+
+/// Does a new window take the launcher's activation token? Not a root that is never shown, and
+/// not a window the app builds hidden (it may be shown much later): the token goes to the first
+/// window that is actually shown.
+pub fn takes_activation_token(builder_visible: Option<bool>, never_shown_root: bool) -> bool {
+    !never_shown_root && builder_visible != Some(false)
 }
 
 /// What [`WinitApp::run_ui_and_paint`] runs.
@@ -372,6 +422,22 @@ mod plan_pass_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_never_shown_root_is_throttled_to_a_frame_not_to_the_invisible_interval() {
+        let root = min_repaint_delay(true, true).unwrap();
+        let hidden = min_repaint_delay(true, false).unwrap();
+        assert!(root > core::time::Duration::ZERO && root < hidden);
+        assert_eq!(min_repaint_delay(false, false), None);
+    }
+
+    #[test]
+    fn a_window_built_hidden_leaves_the_activation_token_for_a_shown_one() {
+        assert!(takes_activation_token(None, false));
+        assert!(takes_activation_token(Some(true), false));
+        assert!(!takes_activation_token(Some(false), false));
+        assert!(!takes_activation_token(None, true));
     }
 
     #[test]

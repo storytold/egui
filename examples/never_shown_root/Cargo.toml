@@ -10,5 +10,5 @@ publish = false
 workspace = true
 
 [dependencies]
-eframe = { workspace = true, features = ["default"] }
+eframe = { workspace = true, features = ["default", "glow"] }
 env_logger = { workspace = true, features = ["auto-color", "humantime"] }

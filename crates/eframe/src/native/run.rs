@@ -14,17 +14,12 @@ use crate::{
     Result, epi,
     native::{
         event_loop_context,
-        winit_integration::{EventResult, PassMode, is_invisible_or_minimized},
+        winit_integration::{
+            EventResult, INVISIBLE_WINDOW_REPAINT_INTERVAL, PassMode, is_invisible_or_minimized,
+            min_repaint_delay,
+        },
     },
 };
-
-/// Minimum interval between repaints for invisible windows.
-///
-/// On Windows, invisible windows don't receive `RedrawRequested` events,
-/// so we throttle their repaints to avoid busy-looping while still
-/// processing viewport commands like `Visible(true)`.
-/// See <https://github.com/emilk/egui/issues/7776>.
-const INVISIBLE_WINDOW_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// How long to wait for a requested `RedrawRequested` before running the app logic anyway.
 ///
@@ -377,12 +372,14 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
                             // Throttle repaints for invisible windows to prevent
                             // high CPU usage on Windows.
                             // See: https://github.com/emilk/egui/issues/7776
-                            let when = if let Some(window) = self.winit_app.window(window_id)
-                                && is_invisible_or_minimized(&window)
-                            {
-                                when.max(Instant::now() + INVISIBLE_WINDOW_REPAINT_INTERVAL)
-                            } else {
-                                when
+                            let never_shown = self.winit_app.is_never_shown(window_id);
+                            let invisible = self
+                                .winit_app
+                                .window(window_id)
+                                .is_some_and(|window| is_invisible_or_minimized(&window));
+                            let when = match min_repaint_delay(invisible, never_shown) {
+                                Some(delay) => when.max(Instant::now() + delay),
+                                None => when,
                             };
                             Ok(EventResult::RepaintAt(window_id, when))
                         } else {

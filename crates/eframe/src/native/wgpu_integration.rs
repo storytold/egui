@@ -32,7 +32,8 @@ use crate::{
     native::{
         epi_integration::EpiIntegration,
         winit_integration::{
-            EventResult, PassMode, ViewportState, plan_pass, sleep_if_invisible_or_minimized,
+            EventResult, PassMode, ViewportState, drop_actions_for_never_shown, plan_pass,
+            sleep_if_invisible_or_minimized,
         },
     },
 };
@@ -671,7 +672,7 @@ impl WgpuWinitRunning<'_> {
         let mut frame_timer = crate::stopwatch::Stopwatch::new();
         frame_timer.start();
 
-        let (viewport_ui_cb, raw_input, plan) = {
+        let (viewport_ui_cb, raw_input, plan, never_shown) = {
             profiling::scope!("Prepare");
             let mut shared_lock = shared.borrow_mut();
 
@@ -755,7 +756,7 @@ impl WgpuWinitRunning<'_> {
                 .map(|(id, viewport)| (*id, viewport.info.clone()))
                 .collect();
 
-            (viewport_ui_cb, raw_input, plan)
+            (viewport_ui_cb, raw_input, plan, never_shown)
         };
 
         if !plan.show_ui {
@@ -802,6 +803,7 @@ impl WgpuWinitRunning<'_> {
                     .viewports
                     .get(&viewport_id)
                     .and_then(|viewport| viewport.window.as_deref()),
+                false, // a never-shown root always runs its ui, so it is not here
             );
 
             return Ok(if integration.should_close() {
@@ -938,6 +940,9 @@ impl WgpuWinitRunning<'_> {
 
             vsync_secs
         } else {
+            if never_shown {
+                drop_actions_for_never_shown(&mut viewport.actions_requested);
+            }
             0.0
         };
 
@@ -977,7 +982,7 @@ impl WgpuWinitRunning<'_> {
         };
         integration.maybe_autosave(app.as_mut(), window_for_autosave);
 
-        sleep_if_invisible_or_minimized(window.map(|window| window.as_ref()));
+        sleep_if_invisible_or_minimized(window.map(|window| window.as_ref()), never_shown);
 
         if integration.should_close() {
             Ok(EventResult::CloseRequested)
@@ -1207,7 +1212,18 @@ impl Viewport {
         // Hidden until the first paint, so no unpainted window shows; an AccessKit adapter must
         // also be attached before the window is first shown.
         let hidden_builder = self.builder.clone().with_visible(false);
-        match egui_winit::create_window(egui_ctx, event_loop, &hidden_builder) {
+        // A window the app builds hidden may be shown much later: the activation token goes to
+        // the first window that is actually shown.
+        let window = if self.builder.visible == Some(false) {
+            egui_winit::create_window_without_activation_token(
+                egui_ctx,
+                event_loop,
+                &hidden_builder,
+            )
+        } else {
+            egui_winit::create_window(egui_ctx, event_loop, &hidden_builder)
+        };
+        match window {
             Ok(window) => {
                 windows_id.insert(window.id(), viewport_id);
                 super::viewport_hooks::with(|hooks| hooks.window_created(viewport_id, &window));

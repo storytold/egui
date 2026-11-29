@@ -4,3 +4,5 @@ An app whose root window is never shown: every window is an immediate child view
 ```sh
 cargo run -p never_shown_root
 ```
+
+`GLOW=1` selects the glow renderer, `ANIMATE=1` makes the windows repaint continuously.

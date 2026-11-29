@@ -6,6 +6,12 @@ fn main() -> eframe::Result {
     env_logger::init(); // Log to stderr (if you run with `RUST_LOG=debug`).
     let options = eframe::NativeOptions {
         never_show_root: true,
+        // `GLOW=1` runs the glow renderer instead of wgpu.
+        renderer: if std::env::var_os("GLOW").is_some() {
+            eframe::Renderer::Glow
+        } else {
+            eframe::Renderer::Wgpu
+        },
         ..Default::default()
     };
     eframe::run_native(
@@ -38,6 +44,11 @@ impl eframe::App for MyApp {
                 |ui, _class| {
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.label(format!("Window {id}: type here, resize, or close me"));
+                        if std::env::var_os("ANIMATE").is_some() {
+                            // A child that repaints every frame, to check the CPU stays bounded.
+                            ui.spinner();
+                            ui.request_repaint();
+                        }
                         let edit =
                             ui.add_sized(ui.available_size(), egui::TextEdit::multiline(text));
                         if ui.memory(|m| m.focused().is_none()) {

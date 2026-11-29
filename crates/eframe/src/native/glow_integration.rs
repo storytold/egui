@@ -38,7 +38,7 @@ use super::{
     epi_integration, event_loop_context,
     winit_integration::{
         AccessKitActivation, EventResult, PassMode, UserEvent, ViewportState, WinitApp,
-        create_egui_context, plan_pass,
+        create_egui_context, drop_actions_for_never_shown, plan_pass, takes_activation_token,
     },
 };
 use crate::epaint::textures::TexturesDelta;
@@ -687,7 +687,7 @@ impl GlowWinitRunning<'_> {
             }
         }
 
-        let (raw_input, viewport_ui_cb, plan) = {
+        let (raw_input, viewport_ui_cb, plan, never_shown) = {
             let mut glutin = self.glutin.borrow_mut();
             let egui_ctx = glutin.egui_ctx.clone();
             let Some(viewport) = glutin.viewports.get_mut(&viewport_id) else {
@@ -712,10 +712,11 @@ impl GlowWinitRunning<'_> {
             let mut raw_input = egui_winit.take_egui_input(window);
             let viewport_ui_cb = viewport.viewport_ui_cb.clone();
 
+            let never_shown = viewport_id == ViewportId::ROOT && glutin.never_show_root;
             let plan = plan_pass(
                 mode,
                 ViewportState {
-                    never_shown: viewport_id == ViewportId::ROOT && glutin.never_show_root,
+                    never_shown,
                     is_visible,
                     descendant_visible: is_viewport_or_descendant_visible(
                         &glutin.viewports,
@@ -733,7 +734,7 @@ impl GlowWinitRunning<'_> {
                 .map(|(id, viewport)| (*id, viewport.info.clone()))
                 .collect();
 
-            (raw_input, viewport_ui_cb, plan)
+            (raw_input, viewport_ui_cb, plan, never_shown)
         };
 
         if !plan.show_ui {
@@ -776,6 +777,7 @@ impl GlowWinitRunning<'_> {
                     .viewports
                     .get(&viewport_id)
                     .and_then(|viewport| viewport.window.as_deref()),
+                false, // a never-shown root always runs its ui, so it is not here
             );
 
             return Ok(if self.integration.should_close() {
@@ -997,6 +999,8 @@ impl GlowWinitRunning<'_> {
             {
                 save_screenshot_and_exit(&path, &painter, screen_size_in_pixels);
             }
+        } else if never_shown {
+            drop_actions_for_never_shown(&mut viewport.actions_requested);
         }
 
         glutin.handle_viewport_output(event_loop, &integration.egui_ctx, &viewport_output);
@@ -1008,7 +1012,7 @@ impl GlowWinitRunning<'_> {
             (viewport_id == ViewportId::ROOT).then_some(&window),
         );
 
-        sleep_if_invisible_or_minimized(Some(&window));
+        sleep_if_invisible_or_minimized(Some(&window), never_shown);
 
         if integration.should_close() {
             Ok(EventResult::CloseRequested)
@@ -1447,7 +1451,10 @@ impl GlutinWindowContext {
                 &self.gl_config,
                 &viewport.builder.clone().with_visible(false),
                 event_loop,
-                !(viewport_id == ViewportId::ROOT && self.never_show_root),
+                takes_activation_token(
+                    viewport.builder.visible,
+                    viewport_id == ViewportId::ROOT && self.never_show_root,
+                ),
             )?;
             viewport.info = viewport_info;
             viewport.show_after_first_paint = viewport.builder.visible != Some(false);
@@ -1957,6 +1964,8 @@ fn render_immediate_viewport(
 
     {
         profiling::scope!("swap_buffers");
+        // As in the regular frame path: on Wayland this paces the swap (interval 0 there).
+        window.pre_present_notify();
         if let Err(err) = gl_surface.swap_buffers(current_gl_context) {
             log::error!("swap_buffers failed: {err}");
         }
