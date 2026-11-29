@@ -278,6 +278,71 @@ mod tests {
     }
 
     #[test]
+    fn numpad_presses_and_releases_send_logical_and_physical_keys() {
+        use winit::keyboard::{Key as WinitKey, NamedKey, NativeKey};
+
+        let character = |text: &str| WinitKey::Character(text.into());
+        let unidentified = WinitKey::Unidentified(NativeKey::Unidentified);
+        // (code, what the layout typed, logical `key`, `physical_key`)
+        let cases = [
+            // `*` has no logical egui key: its physical identity is the logical key too.
+            (
+                KeyCode::NumpadMultiply,
+                character("*"),
+                Key::NumpadMultiply,
+                Key::NumpadMultiply,
+            ),
+            // An unrecognized logical key keeps the logical key it had before
+            // `Key::Numpad*` existed.
+            (
+                KeyCode::Numpad1,
+                unidentified.clone(),
+                Key::Num1,
+                Key::Numpad1,
+            ),
+            (
+                KeyCode::NumpadEnter,
+                unidentified,
+                Key::Enter,
+                Key::NumpadEnter,
+            ),
+            // Recognized logical keys are unchanged.
+            (KeyCode::Numpad1, character("1"), Key::Num1, Key::Numpad1),
+            (KeyCode::Digit1, character("1"), Key::Num1, Key::Num1),
+            (
+                KeyCode::NumpadEnter,
+                WinitKey::Named(NamedKey::Enter),
+                Key::Enter,
+                Key::NumpadEnter,
+            ),
+            (
+                KeyCode::Enter,
+                WinitKey::Named(NamedKey::Enter),
+                Key::Enter,
+                Key::Enter,
+            ),
+        ];
+        for (code, typed, key, physical_key) in cases {
+            let mut state = test_state(egui::Context::default());
+            state.modifiers = Modifiers::SHIFT;
+            let logical_key = crate::key_from_winit_key(&typed);
+            for pressed in [true, false] {
+                assert!(state.key_input(physical(code), logical_key, pressed));
+                assert_eq!(
+                    core::mem::take(&mut state.egui_input.events),
+                    vec![state_key_event(
+                        key,
+                        Some(physical_key),
+                        pressed,
+                        Modifiers::SHIFT
+                    )],
+                    "{code:?} typing {typed:?}, pressed: {pressed}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn release_helper_emits_nothing_for_an_unmatched_release() {
         let mut state = test_state(egui::Context::default());
         state.release_keyboard_input(physical(KeyCode::KeyQ));

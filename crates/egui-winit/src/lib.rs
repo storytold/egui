@@ -3141,6 +3141,43 @@ impl State {
         true
     }
 
+    /// Emit the key events for a key going down or up, given the egui key its layout
+    /// produced (if any).
+    ///
+    /// Returns `false` if a press was consumed as a clipboard shortcut.
+    fn key_input(
+        &mut self,
+        physical: winit::keyboard::PhysicalKey,
+        logical_key: Option<egui::Key>,
+        pressed: bool,
+    ) -> bool {
+        // "Logical OR physical key" is a fallback mechanism for keyboard layouts without Latin characters: it lets them
+        // emit events as if the corresponding keys from the Latin layout were pressed. In this case, clipboard shortcuts
+        // are mapped to the physical keys that normally contain C, X, V, etc.
+        // See also: https://github.com/emilk/egui/issues/3653
+        // The physical side of the fallback keeps its pre-`Key::Numpad*` identity: an
+        // unidentified numpad key fell back to its collapsed main-row logical, and
+        // consumers matching that must not start receiving `Numpad*` instead.
+        let (physical_key, fallback_key) = match physical {
+            winit::keyboard::PhysicalKey::Code(keycode) => (
+                key_from_key_code(keycode),
+                logical_fallback_key_from_key_code(keycode),
+            ),
+            winit::keyboard::PhysicalKey::Unidentified(_) => (None, None),
+        };
+        let translated = logical_key.or(fallback_key);
+        if pressed {
+            if self.try_clipboard_shortcut(physical, translated) {
+                return false;
+            }
+
+            let _ = self.press_keyboard_input(physical, physical_key, translated);
+        } else {
+            self.release_keyboard_input(physical);
+        }
+        true
+    }
+
     fn on_keyboard_input(&mut self, event: &winit::event::KeyEvent) {
         let winit::event::KeyEvent {
             // Represents the position of a key independent of the currently active layout.
@@ -3209,28 +3246,8 @@ impl State {
             physical_key
         );
 
-        // "Logical OR physical key" is a fallback mechanism for keyboard layouts without Latin characters: it lets them
-        // emit events as if the corresponding keys from the Latin layout were pressed. In this case, clipboard shortcuts
-        // are mapped to the physical keys that normally contain C, X, V, etc.
-        // See also: https://github.com/emilk/egui/issues/3653
-        // The physical side of the fallback keeps its pre-`Key::Numpad*` identity: an
-        // unidentified numpad key fell back to its collapsed main-row logical, and
-        // consumers matching that must not start receiving `Numpad*` instead.
-        let fallback_key = match event.physical_key {
-            winit::keyboard::PhysicalKey::Code(keycode) => {
-                logical_fallback_key_from_key_code(keycode)
-            }
-            winit::keyboard::PhysicalKey::Unidentified(_) => None,
-        };
-        let translated = logical_key.or(fallback_key);
-        if pressed {
-            if self.try_clipboard_shortcut(event.physical_key, translated) {
-                return;
-            }
-
-            let _ = self.press_keyboard_input(event.physical_key, physical_key, translated);
-        } else {
-            self.release_keyboard_input(event.physical_key);
+        if !self.key_input(event.physical_key, logical_key, pressed) {
+            return;
         }
 
         if let Some(text) = text

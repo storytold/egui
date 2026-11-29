@@ -111,6 +111,23 @@ fn logical_fallback_key(code: &str, physical_key: Option<egui::Key>) -> Option<e
     }
 }
 
+/// The [`egui::Event::Key`] a `keydown` or `keyup` sends for the keys [`KeyResolver`] resolved.
+/// None when there is no logical key.
+pub fn key_event(
+    key: Option<egui::Key>,
+    physical_key: Option<egui::Key>,
+    pressed: bool,
+    modifiers: egui::Modifiers,
+) -> Option<egui::Event> {
+    Some(egui::Event::Key {
+        key: key?,
+        physical_key,
+        pressed,
+        repeat: false, // egui will fill this in for us!
+        modifiers,
+    })
+}
+
 /// Turns `KeyboardEvent.key` and `KeyboardEvent.code` into egui keys.
 ///
 /// On a non-Latin layout (Russian, Arabic, Hebrew, Greek, …) the letter keys `KeyA` … `KeyZ`
@@ -478,5 +495,67 @@ mod tests {
             resolver.key_up("Unidentified", "NumpadMultiply").0,
             Some(egui::Key::NumpadMultiply)
         );
+    }
+
+    /// What `on_keydown` and `on_keyup` push for a press and release of `code` typing `key`, and
+    /// for a release whose press went elsewhere (focus moved while the key was held).
+    fn press_and_release(
+        key: &str,
+        code: &str,
+        modifiers: egui::Modifiers,
+    ) -> [Option<egui::Event>; 3] {
+        let mut resolver = KeyResolver::default();
+        let down = resolver.key_down(key, code, modifiers.is_none());
+        let (up_key, up_physical_key) = resolver.key_up(key, code);
+        let (lone_up_key, lone_up_physical_key) = KeyResolver::default().key_up(key, code);
+        [
+            key_event(down.key, down.physical_key, true, modifiers),
+            key_event(up_key, up_physical_key, false, modifiers),
+            key_event(lone_up_key, lone_up_physical_key, false, modifiers),
+        ]
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn numpad_presses_and_releases_send_logical_and_physical_keys() {
+        use egui::Key;
+
+        // (`KeyboardEvent.key`, `KeyboardEvent.code`, logical `key`, `physical_key`)
+        let cases = [
+            // `*` has no logical egui key: its physical identity is the logical key too.
+            (
+                "*",
+                "NumpadMultiply",
+                Key::NumpadMultiply,
+                Key::NumpadMultiply,
+            ),
+            // An unrecognized logical key keeps the logical key it had before
+            // `Key::Numpad*` existed.
+            ("Unidentified", "Numpad1", Key::Num1, Key::Numpad1),
+            ("Unidentified", "NumpadEnter", Key::Enter, Key::NumpadEnter),
+            // Recognized logical keys are unchanged.
+            ("1", "Numpad1", Key::Num1, Key::Numpad1),
+            ("1", "Digit1", Key::Num1, Key::Num1),
+            ("Enter", "NumpadEnter", Key::Enter, Key::NumpadEnter),
+            ("Enter", "Enter", Key::Enter, Key::Enter),
+        ];
+        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+            for (key, code, logical, physical_key) in cases {
+                let [down, up, lone_up] = press_and_release(key, code, modifiers);
+                for (event, pressed) in [(down, true), (up, false), (lone_up, false)] {
+                    assert_eq!(
+                        event,
+                        Some(egui::Event::Key {
+                            key: logical,
+                            physical_key: Some(physical_key),
+                            pressed,
+                            repeat: false,
+                            modifiers,
+                        }),
+                        "{code} typing {key:?}, pressed: {pressed}, {modifiers:?}"
+                    );
+                }
+            }
+        }
     }
 }
