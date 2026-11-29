@@ -937,9 +937,11 @@ impl ViewportBuilder {
         }
 
         if new_tool_window.is_some() && self.tool_window != new_tool_window {
+            let changes_style = tool_window_style_changes(self.tool_window, new_tool_window);
             self.tool_window = new_tool_window;
-            recreate_window |=
-                crate::os::OperatingSystem::from_target_os() == crate::os::OperatingSystem::Windows;
+            recreate_window |= changes_style
+                && crate::os::OperatingSystem::from_target_os()
+                    == crate::os::OperatingSystem::Windows;
         }
 
         if new_fullsize_content_view.is_some()
@@ -1354,9 +1356,26 @@ pub struct ImmediateViewport<'a> {
     pub viewport_ui_cb: Box<dyn FnMut(&mut Ui) + 'a>,
 }
 
+/// Whether a tool-window setting change gives the window another style; an unset setting is `false`.
+fn tool_window_style_changes(old: Option<bool>, new: Option<bool>) -> bool {
+    old.unwrap_or(false) != new.unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tool_window_tests {
-    use super::ViewportBuilder;
+    use super::{ViewportBuilder, tool_window_style_changes};
+
+    #[test]
+    fn selecting_the_default_keeps_a_regular_window() {
+        assert!(!tool_window_style_changes(None, Some(false)));
+        assert!(!tool_window_style_changes(Some(false), None));
+        assert!(tool_window_style_changes(None, Some(true)));
+        assert!(tool_window_style_changes(Some(true), Some(false)));
+        let mut builder = ViewportBuilder::default();
+        let (_, recreate) = builder.patch(ViewportBuilder::default().with_tool_window(false));
+        assert!(!recreate);
+        assert_eq!(builder.tool_window, Some(false));
+    }
     use crate::{os::OperatingSystem, pos2, vec2};
 
     fn on_windows() -> bool {
