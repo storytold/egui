@@ -1964,8 +1964,6 @@ fn render_immediate_viewport(
 
     {
         profiling::scope!("swap_buffers");
-        // As in the regular frame path: on Wayland this paces the swap (interval 0 there).
-        window.pre_present_notify();
         if let Err(err) = gl_surface.swap_buffers(current_gl_context) {
             log::error!("swap_buffers failed: {err}");
         }
