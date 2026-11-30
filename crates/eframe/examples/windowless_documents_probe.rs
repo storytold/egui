@@ -109,6 +109,9 @@ mod native {
         reopen_once: bool,
         deadline: Option<Instant>,
         docs: Vec<Arc<Mutex<Document>>>,
+        scripted_order: Option<[usize; 2]>,
+        script_next: usize,
+        script_when: Option<Instant>,
     }
 
     impl App for Probe {
@@ -129,6 +132,10 @@ mod native {
                     .into_iter()
                     .map(|title| Arc::new(Mutex::new(Document::new(title))))
                     .collect();
+                self.script_next = 0;
+                self.script_when = self
+                    .scripted_order
+                    .map(|_| now + core::time::Duration::from_millis(220));
                 eprintln!("fixture opened from the zero-document controller timer");
             }
             for doc in &self.docs {
@@ -152,6 +159,21 @@ mod native {
                     let _ = root.try_show_viewport_immediate(id, builder, |ui, class| {
                         doc.lock().ui(ui, class, &root);
                     });
+                }
+            }
+            if let (Some(order), Some(when)) = (self.scripted_order, self.script_when)
+                && let Some(&next) = order.get(self.script_next)
+            {
+                if now >= when {
+                    let id = self.docs[next].lock().id;
+                    eprintln!("fixture scripted close {id:?}");
+                    root.send_viewport_cmd_to(id, ViewportCommand::Close);
+                    self.script_next += 1;
+                    let delay = core::time::Duration::from_millis(260);
+                    self.script_when = Some(now + delay);
+                    root.request_repaint_after(delay);
+                } else {
+                    root.request_repaint_after(when - now);
                 }
             }
             if self.docs.iter().all(|doc| !doc.lock().open) {
@@ -207,6 +229,11 @@ mod native {
             _ => return Err("pass immediate or deferred".into()),
         };
         let reopen_once = args.next().as_deref() == Some("reopen");
+        let scripted_order = match std::env::var("EFRAME_SCRIPTED_CLOSE_ORDER").as_deref() {
+            Ok("red-first") => Some([0, 1]),
+            Ok("blue-first") => Some([1, 0]),
+            _ => None,
+        };
         let creator = move |cc: &CreationContext<'_>| -> Result<Box<dyn App>, _> {
             assert_eq!(cc.winit_window().is_none(), logical);
             #[cfg(feature = "wgpu_no_default_features")]
@@ -223,6 +250,9 @@ mod native {
                 reopen_once,
                 deadline: Some(Instant::now() + core::time::Duration::from_millis(300)),
                 docs: Vec::new(),
+                scripted_order,
+                script_next: 0,
+                script_when: None,
             }))
         };
         eframe::run_native(
