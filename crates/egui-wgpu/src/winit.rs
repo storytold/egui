@@ -326,6 +326,64 @@ impl Painter {
         Ok(())
     }
 
+    /// Creates the render state with no window, if it does not exist yet.
+    ///
+    /// No surface is created or installed. See [`RenderState::create_without_surface`].
+    ///
+    /// # Errors
+    /// Wgpu initialization may fail due to incompatible hardware or driver for a given config.
+    pub async fn init_render_state_without_surface(
+        &mut self,
+        target_format: fn(&wgpu::AdapterInfo) -> wgpu::TextureFormat,
+    ) -> Result<(), crate::WgpuError> {
+        if self.render_state.is_none() {
+            self.render_state = Some(
+                RenderState::create_without_surface(
+                    &self.config,
+                    &self.instance,
+                    target_format,
+                    self.options,
+                )
+                .await?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Checks that the existing render state can present to `window`, without installing it.
+    ///
+    /// For render state created by [`Self::init_render_state_without_surface`], whose adapter
+    /// and format were chosen before any window existed. Call before [`Self::set_window`]:
+    /// a surface the adapter cannot present to at all would otherwise panic while being
+    /// configured. A temporary surface is created and dropped; nothing is kept.
+    ///
+    /// Returns `Ok(())` when there is no render state yet, since [`Self::set_window`] then picks
+    /// an adapter compatible with this window.
+    ///
+    /// # Errors
+    /// [`crate::WgpuError::NoSurfaceFormatsAvailable`] if the adapter cannot present to the
+    /// window, or cannot present it in the render state's target format; surface creation
+    /// errors otherwise.
+    pub fn check_window_compatibility(
+        &self,
+        window: Arc<winit::window::Window>,
+    ) -> Result<(), crate::WgpuError> {
+        let Some(render_state) = &self.render_state else {
+            return Ok(());
+        };
+        let surface = self.instance.create_surface(window)?;
+        let formats = surface.get_capabilities(&render_state.adapter).formats;
+        if formats.contains(&render_state.target_format) {
+            Ok(())
+        } else {
+            log::warn!(
+                "The adapter cannot present this window in {:?}; supported formats: {formats:?}",
+                render_state.target_format
+            );
+            Err(crate::WgpuError::NoSurfaceFormatsAvailable)
+        }
+    }
+
     async fn add_surface(
         &mut self,
         surface: wgpu::Surface<'static>,
