@@ -47,9 +47,52 @@ impl RootDeadline {
 pub(super) struct FailedOpens {
     blocked: HashSet<ViewportId>,
     pending: Vec<ViewportOpenFailure>,
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    startup_token: Option<winit::window::ActivationToken>,
 }
 
 impl FailedOpens {
+    /// Take the token into the controller before building renderers or calling user code.
+    pub(super) fn for_logical_root(event_loop: &winit::event_loop::ActiveEventLoop) -> Self {
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        {
+            use winit::platform::startup_notify::{
+                EventLoopExtStartupNotify as _, reset_activation_token_env,
+            };
+            use winit::platform::wayland::ActiveEventLoopExtWayland as _;
+            if event_loop.is_wayland() {
+                let startup_token = event_loop.read_token_from_env();
+                // No child process, helper or failed candidate should inherit it.
+                if startup_token.is_some() {
+                    reset_activation_token_env();
+                }
+                return Self {
+                    startup_token,
+                    ..Self::default()
+                };
+            }
+        }
+        let _ = event_loop;
+        Self::default()
+    }
+
+    /// Call only after native/render resources are attached. Explicitly hidden declarations
+    /// leave the token untouched. The compositor alone decides whether to focus the target.
+    pub(super) fn on_document_attached(
+        &mut self,
+        window: &winit::window::Window,
+        initially_visible: bool,
+    ) {
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        if initially_visible && let Some(token) = self.startup_token.take() {
+            use winit::platform::wayland::WindowExtWayland as _;
+            if window.activate_with_token(token).is_err() {
+                log::debug!("Wayland startup activation is unavailable for this window");
+            }
+        }
+        let _ = (window, initially_visible);
+    }
+
     /// Prepare a document in local variables; its caller only commits the returned resources
     /// after every fallible step has succeeded. Failed resources drop before the app is notified.
     pub(super) fn prepare<T>(
@@ -276,13 +319,9 @@ pub(super) fn create_document_window(
     ctx: &egui::Context,
     event_loop: &winit::event_loop::ActiveEventLoop,
     builder: &egui::ViewportBuilder,
-    visible: bool,
 ) -> Result<winit::window::Window, winit::error::OsError> {
-    let attributes = egui_winit::create_winit_window_attributes_with_startup_notify(
-        ctx,
-        builder.clone(),
-        visible,
-    );
+    let attributes =
+        egui_winit::create_winit_window_attributes_with_startup_notify(ctx, builder.clone(), false);
     let attributes =
         egui_winit::apply_monitor_to_window_attributes(attributes, builder, event_loop);
     let window = event_loop.create_window(attributes)?;

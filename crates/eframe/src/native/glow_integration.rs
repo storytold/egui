@@ -1408,6 +1408,8 @@ impl GlutinWindowContext {
         log::debug!("trying to create glutin Display with config: {config_template_builder:?}");
 
         let logical_root = native_options.root_viewport_mode == RootViewportMode::Windowless;
+        let failed_opens =
+            logical_root.then(|| super::windowless_root::FailedOpens::for_logical_root(event_loop));
         let (window, bootstrap_window, gl_config) = if logical_root {
             let (bootstrap, config) =
                 super::windowless_root::glow_config(event_loop, config_template_builder)?;
@@ -1559,7 +1561,7 @@ impl GlutinWindowContext {
             event_loop_proxy,
             accesskit_activation: AccessKitActivation::default(),
             pending_delta: Default::default(),
-            failed_opens: logical_root.then(Default::default),
+            failed_opens,
             #[cfg(target_os = "windows")]
             controller_surface,
             _bootstrap_window: bootstrap_window,
@@ -1682,7 +1684,7 @@ impl GlutinWindowContext {
                 &self.gl_config,
                 &builder,
                 event_loop,
-                visible,
+                false,
             )
             .map_err(|error| (ViewportOpenStage::Window, error))?;
             #[cfg(test)]
@@ -1738,6 +1740,7 @@ impl GlutinWindowContext {
         state.set_clipboard_shortcuts(self.clipboard_shortcuts);
         #[cfg(feature = "accesskit")]
         state.init_accesskit(event_loop, &window, self.event_loop_proxy.clone());
+        failed.on_document_attached(&window, visible);
         self.current_viewport = Some(id);
         self.viewport_from_window.insert(window.id(), id);
         self.window_from_viewport.insert(id, window.id());

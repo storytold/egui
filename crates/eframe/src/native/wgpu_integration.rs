@@ -272,6 +272,9 @@ impl<'app> WgpuWinitApp<'app> {
         builder: ViewportBuilder,
     ) -> crate::Result<&mut WgpuWinitRunning<'app>> {
         profiling::function_scope!();
+        let failed_opens = window
+            .is_none()
+            .then(|| super::windowless_root::FailedOpens::for_logical_root(event_loop));
         // Inject the display handle into the wgpu setup so that wgpu can create
         // surfaces on platforms that require it (e.g. GLES on Wayland).
         let mut wgpu_options = self.native_options.wgpu_options.clone();
@@ -435,7 +438,7 @@ impl<'app> WgpuWinitApp<'app> {
             event_loop_proxy: self.repaint_proxy.lock().clone(),
             accesskit_activation: AccessKitActivation::default(),
             pending_delta: Default::default(),
-            failed_opens: logical_root.then(Default::default),
+            failed_opens,
         }));
 
         {
@@ -1380,14 +1383,10 @@ impl Viewport {
         let id = self.ids.this;
         let builder = self.builder.clone().with_visible(false);
         let Some(window) = failed.prepare(id, || {
-            let window = super::windowless_root::create_document_window(
-                egui_ctx,
-                event_loop,
-                &builder,
-                self.builder.visible != Some(false),
-            )
-            .map(Arc::new)
-            .map_err(|error| (ViewportOpenStage::Window, error.into()))?;
+            let window =
+                super::windowless_root::create_document_window(egui_ctx, event_loop, &builder)
+                    .map(Arc::new)
+                    .map_err(|error| (ViewportOpenStage::Window, error.into()))?;
             #[cfg(test)]
             if let Some(error) = super::windowless_root::failed_surface_for_fixture(id) {
                 return Err((ViewportOpenStage::Surface, error));
@@ -1413,6 +1412,7 @@ impl Viewport {
         let _ = event_loop_proxy;
         egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
         self.show_after_first_paint = self.builder.visible != Some(false);
+        failed.on_document_attached(&window, self.show_after_first_paint);
         windows_id.insert(window.id(), id);
         super::viewport_hooks::with(|hooks| hooks.window_created(id, &window));
         self.window = Some(window);
@@ -2056,5 +2056,159 @@ mod native_fixtures {
         );
         eprintln!("{mode} retained {:?} and exited cleanly", created[0]);
         Ok(())
+    }
+    const ACTIVATION_APP_ID: &str = "com.storytold.WindowlessActivationProbe";
+
+    struct ActivationProbe {
+        logical: bool,
+        launch: Instant,
+        text: [String; 3],
+        focused: [bool; 3],
+        failed_candidates: usize,
+    }
+
+    impl ActivationProbe {
+        fn verify_exit(&self) {
+            assert_eq!(self.failed_candidates, usize::from(self.logical));
+            eprintln!("activation fixture exit");
+        }
+
+        fn draw_document(&mut self, ui: &mut egui::Ui, i: usize, title: &str) {
+            let focused = ui.input(|input| input.focused);
+            let editor = ui.text_edit_singleline(&mut self.text[i]);
+            ui.label(title);
+            if focused && !self.focused[i] {
+                // Only focus the widget once the OS reports that its native window is focused.
+                editor.request_focus();
+                eprintln!("activation fixture keyboard-enter {title}");
+            }
+            self.focused[i] = focused;
+            if editor.changed() {
+                eprintln!(
+                    "activation fixture edit {title} {}",
+                    self.text[i].chars().count()
+                );
+            }
+        }
+    }
+
+    impl App for ActivationProbe {
+        fn ui(&mut self, ui: &mut egui::Ui, frame: &mut crate::Frame) {
+            assert_eq!(frame.winit_window().is_none(), self.logical);
+            let ctx = ui.ctx().clone();
+            if self.logical {
+                for (i, title) in ["Rejected Candidate", "Eligible Document", "Later Document"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if (i == 0 && self.failed_candidates != 0)
+                        || (i == 2 && self.launch.elapsed() < core::time::Duration::from_secs(2))
+                    {
+                        continue;
+                    }
+                    let result = ctx.try_show_viewport_immediate(
+                        ViewportId::from_hash_of(title),
+                        ViewportBuilder::default()
+                            .with_title(title)
+                            .with_app_id(ACTIVATION_APP_ID)
+                            .with_inner_size([430.0, 250.0]),
+                        |ui, class| {
+                            assert!(i != 0 && class == ViewportClass::Immediate);
+                            self.draw_document(ui, i, title);
+                        },
+                    );
+                    assert_eq!(result.is_some(), i != 0);
+                }
+            } else {
+                self.draw_document(ui, 0, "Windowed Control");
+            }
+            if self.launch.elapsed() > core::time::Duration::from_secs(30) {
+                if !ui.input(|input| input.viewport().close_requested()) {
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Close);
+                }
+            } else {
+                ctx.request_repaint_after(core::time::Duration::from_millis(180));
+            }
+        }
+
+        fn on_viewport_open_failed(&mut self, failure: &crate::ViewportOpenFailure) {
+            assert_eq!(
+                failure.viewport_id,
+                ViewportId::from_hash_of("Rejected Candidate")
+            );
+            assert_eq!(failure.stage, ViewportOpenStage::Surface);
+            self.failed_candidates += 1;
+            assert_eq!(self.failed_candidates, 1);
+            eprintln!("activation fixture rejected candidate at surface attach");
+        }
+
+        #[cfg(feature = "glow")]
+        fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+            self.verify_exit();
+        }
+
+        #[cfg(not(feature = "glow"))]
+        fn on_exit(&mut self) {
+            self.verify_exit();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a genuine StartupNotify desktop-entry launch"]
+    fn startup_activation_probe() -> crate::Result<()> {
+        let mode =
+            std::env::var("EFRAME_ACTIVATION_FIXTURE").expect("choose windowed or first-fails");
+        let logical = match mode.as_str() {
+            "windowed" => false,
+            "first-fails" => true,
+            _ => panic!("unknown fixture mode"),
+        };
+        let renderer = match std::env::var("EFRAME_FIXTURE_RENDERER").as_deref() {
+            Ok("wgpu") | Err(_) => crate::Renderer::Wgpu,
+            #[cfg(feature = "glow")]
+            Ok("glow") => crate::Renderer::Glow,
+            _ => panic!("unknown fixture renderer"),
+        };
+        if logical {
+            FAILED_SURFACE_FOR_FIXTURE.with(|selected| {
+                selected.set(Some(ViewportId::from_hash_of("Rejected Candidate")))
+            });
+        }
+        let mut options = NativeOptions {
+            renderer,
+            viewport: ViewportBuilder::default()
+                .with_title("Windowed Control")
+                .with_app_id(ACTIVATION_APP_ID)
+                .with_inner_size([430.0, 250.0]),
+            event_loop_builder: Some(Box::new(|builder| {
+                builder.with_wayland().with_any_thread(true);
+            })),
+            persist_window: false,
+            ..Default::default()
+        };
+        if logical {
+            options.root_viewport_mode = RootViewportMode::Windowless;
+        }
+        crate::run_native(
+            ACTIVATION_APP_ID,
+            options,
+            Box::new(move |cc| {
+                assert_eq!(cc.winit_window().is_none(), logical);
+                if let Some(state) = &cc.wgpu_render_state {
+                    let adapter = state.adapter.get_info();
+                    eprintln!(
+                        "activation fixture adapter {} {:?} {:?}",
+                        adapter.name, adapter.backend, adapter.device_type
+                    );
+                }
+                Ok(Box::new(ActivationProbe {
+                    logical,
+                    launch: Instant::now(),
+                    text: Default::default(),
+                    focused: Default::default(),
+                    failed_candidates: 0,
+                }))
+            }),
+        )
     }
 }
