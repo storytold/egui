@@ -37,6 +37,7 @@ pub mod capture;
 #[cfg(feature = "winit")]
 pub mod winit;
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use epaint::mutex::RwLock;
@@ -128,6 +129,10 @@ pub struct RenderState {
     pub instance: wgpu::Instance,
 
     /// Wgpu device used for rendering, created from the adapter.
+    ///
+    /// To be told when it is lost, use [`Self::set_device_lost_callback`]:
+    /// [`wgpu::Device::set_device_lost_callback`] replaces the callback that keeps
+    /// [`Self::is_device_lost`] up to date.
     pub device: wgpu::Device,
 
     /// Wgpu queue used for rendering, created from the adapter.
@@ -138,6 +143,9 @@ pub struct RenderState {
 
     /// Egui renderer responsible for drawing the UI.
     pub renderer: Arc<RwLock<Renderer>>,
+
+    /// Set when [`Self::device`] is lost.
+    device_lost: Arc<AtomicBool>,
 }
 
 async fn request_adapter(
@@ -293,7 +301,7 @@ impl RenderState {
         // On wasm, depending on feature flags, wgpu objects may or may not implement sync.
         // It doesn't make sense to switch to Rc for that special usecase, so simply disable the lint.
         #[allow(clippy::allow_attributes, clippy::arc_with_non_send_sync)] // For wasm
-        Ok(Self {
+        let render_state = Self {
             instance,
             adapter,
             #[cfg(not(target_arch = "wasm32"))]
@@ -302,7 +310,43 @@ impl RenderState {
             queue,
             target_format,
             renderer: Arc::new(RwLock::new(renderer)),
-        })
+            device_lost: Arc::new(AtomicBool::new(false)),
+        };
+        // A device the app brought may already have a device-lost callback of its own, which
+        // is left in place.
+        if matches!(config.wgpu_setup, WgpuSetup::CreateNew(_)) {
+            render_state.set_device_lost_callback(|_, _| {});
+        }
+        Ok(render_state)
+    }
+
+    /// Whether [`Self::device`] has been lost.
+    ///
+    /// The device-lost callback that [`Self::create`] installs on a device it creates sets this,
+    /// as does every callback installed with [`Self::set_device_lost_callback`]. It stays `false`
+    /// after [`wgpu::Device::set_device_lost_callback`] replaces that callback, and for a device
+    /// passed in with [`WgpuSetup::Existing`] until [`Self::set_device_lost_callback`] is called.
+    ///
+    /// The painter leaks the surfaces of a lost device instead of dropping them: wgpu panics
+    /// when it drops a surface whose frame was presented after the device was lost.
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
+    /// Calls `callback` when [`Self::device`] is lost, after setting [`Self::is_device_lost`].
+    ///
+    /// Replaces the device's earlier device-lost callback, like
+    /// [`wgpu::Device::set_device_lost_callback`].
+    pub fn set_device_lost_callback(
+        &self,
+        callback: impl Fn(wgpu::DeviceLostReason, String) + Send + 'static,
+    ) {
+        let device_lost = Arc::clone(&self.device_lost);
+        self.device
+            .set_device_lost_callback(move |reason, message| {
+                device_lost.store(true, Ordering::Release);
+                callback(reason, message);
+            });
     }
 }
 
@@ -568,5 +612,112 @@ pub fn parse_vendor_id(vendor_id: u32) -> &'static str {
         wgpu::hal::auxil::db::nvidia::VENDOR => "NVIDIA",
         wgpu::hal::auxil::db::qualcomm::VENDOR => "Qualcomm",
         _ => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use super::{RenderState, RendererOptions, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+
+    fn noop_instance_descriptor() -> wgpu::InstanceDescriptor {
+        wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions::enabled(),
+                ..Default::default()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        }
+    }
+
+    fn render_state(wgpu_setup: WgpuSetup) -> RenderState {
+        let config = WgpuConfiguration {
+            wgpu_setup,
+            ..Default::default()
+        };
+        let instance = pollster::block_on(config.wgpu_setup.new_instance());
+        pollster::block_on(RenderState::create(
+            &config,
+            &instance,
+            None,
+            RendererOptions::default(),
+        ))
+        .expect("the noop backend creates a render state")
+    }
+
+    /// Destroys `device` and polls it, which calls its device-lost callback.
+    fn lose(device: &wgpu::Device) {
+        device.destroy();
+        device.poll(wgpu::PollType::Poll).ok();
+    }
+
+    /// Installs a device-lost callback on `device` that counts its calls in the returned counter.
+    fn count_losses(device: &wgpu::Device) -> Arc<AtomicUsize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        device.set_device_lost_callback(move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        calls
+    }
+
+    #[test]
+    fn a_created_device_reports_its_loss() {
+        let render_state = render_state(
+            WgpuSetupCreateNew {
+                instance_descriptor: noop_instance_descriptor(),
+                ..WgpuSetupCreateNew::without_display_handle()
+            }
+            .into(),
+        );
+        assert!(!render_state.is_device_lost(), "a new device is not lost");
+        lose(&render_state.device);
+        assert!(render_state.is_device_lost(), "the loss was not recorded");
+        // Clones share the state.
+        assert!(render_state.clone().is_device_lost(), "a clone missed it");
+    }
+
+    #[test]
+    fn an_app_callback_runs_and_the_loss_is_still_recorded() {
+        let render_state = render_state(
+            WgpuSetupCreateNew {
+                instance_descriptor: noop_instance_descriptor(),
+                ..WgpuSetupCreateNew::without_display_handle()
+            }
+            .into(),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        render_state.set_device_lost_callback(move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        lose(&render_state.device);
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "the callback did not run");
+        assert!(render_state.is_device_lost(), "the loss was not recorded");
+    }
+
+    #[test]
+    fn an_existing_device_keeps_the_apps_callback() {
+        let instance = wgpu::Instance::new(noop_instance_descriptor());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .expect("the noop backend has an adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
+            .expect("the noop adapter creates a device");
+        let calls = count_losses(&device);
+        let render_state = render_state(
+            super::WgpuSetupExisting {
+                instance,
+                adapter,
+                device,
+                queue,
+            }
+            .into(),
+        );
+        lose(&render_state.device);
+        let calls = calls.load(Ordering::Relaxed);
+        assert_eq!(calls, 1, "the callback was replaced");
     }
 }
