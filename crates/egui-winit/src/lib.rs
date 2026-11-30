@@ -2458,10 +2458,15 @@ impl State {
             | WindowEvent::CursorEntered { .. }
             | WindowEvent::Occluded(_)
             | WindowEvent::Resized(_)
-            | WindowEvent::Moved(_)
             | WindowEvent::TouchpadPressure { .. }
             | WindowEvent::CloseRequested => EventResponse {
                 repaint: true,
+                consumed: false,
+            },
+
+            // A move changes nothing egui shows, unless the app says it does.
+            WindowEvent::Moved(_) => EventResponse {
+                repaint: self.egui_ctx.window_move_needs_pass(),
                 consumed: false,
             },
 

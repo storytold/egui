@@ -65,3 +65,33 @@ pub const EMOJI_ICON: &[u8] = include_bytes!("../fonts/emoji-icon-font.ttf");
 ///
 /// See `fonts/egui-icons.txt` for how to regenerate it.
 pub const EGUI_ICONS: &[u8] = include_bytes!("../fonts/egui-icons.ttf");
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod compressed;
+
+// Preserve the existing byte constants for consumers. The default font definitions use these
+// accessors so browser binaries can discard the raw constants and retain only compressed data.
+macro_rules! font_bytes {
+    ($name:ident, $bytes:ident) => {
+        #[doc = concat!("Bytes of [`", stringify!($bytes), "`], decoded once on browser targets.")]
+        pub fn $name() -> &'static [u8] {
+            #[cfg(target_arch = "wasm32")]
+            {
+                static DATA: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+                DATA.get_or_init(|| {
+                    compressed::decode(compressed::$bytes).expect("valid build-generated font data")
+                })
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            $bytes
+        }
+    };
+}
+
+font_bytes!(hack_regular, HACK_REGULAR);
+font_bytes!(ubuntu_light, UBUNTU_LIGHT);
+font_bytes!(egui_icons, EGUI_ICONS);
+#[cfg(feature = "monochrome_emoji_fonts")]
+font_bytes!(noto_emoji_regular, NOTO_EMOJI_REGULAR);
+#[cfg(feature = "monochrome_emoji_fonts")]
+font_bytes!(emoji_icon, EMOJI_ICON);
