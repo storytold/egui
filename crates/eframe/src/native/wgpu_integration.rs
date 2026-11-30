@@ -470,12 +470,16 @@ impl WinitApp for WgpuWinitApp<'_> {
             && self.native_options.root_viewport_mode == RootViewportMode::Windowless
     }
 
-    fn run_logical_root(&mut self, event_loop: &ActiveEventLoop) -> Result<EventResult> {
+    fn run_logical_root(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        mode: PassMode,
+    ) -> Result<EventResult> {
         let Some(running) = &mut self.running else {
             return Ok(EventResult::Wait);
         };
-        let result = running.run_logical_root();
-        if matches!(result, EventResult::Wait) {
+        let result = running.run_logical_root(mode);
+        if mode == PassMode::Full && matches!(result, EventResult::Wait) {
             self.initialized_all_windows(event_loop);
         }
         Ok(result)
@@ -575,7 +579,10 @@ impl WinitApp for WgpuWinitApp<'_> {
         let state = running.shared.borrow();
         let viewport = &state.viewports[&ViewportId::ROOT];
         if state.failed_opens.is_some() {
-            Ok(EventResult::RepaintLogicalRootAt(Instant::now()))
+            Ok(EventResult::RepaintLogicalRootAt(
+                Instant::now(),
+                PassMode::Full,
+            ))
         } else if let Some(window) = &viewport.window {
             Ok(EventResult::RepaintNow(window.id()))
         } else {
@@ -699,7 +706,7 @@ impl WgpuWinitRunning<'_> {
         shared.painter.destroy();
     }
 
-    fn run_logical_root(&mut self) -> EventResult {
+    fn run_logical_root(&mut self, mode: PassMode) -> EventResult {
         let now = Instant::now();
         let (input, failures) = {
             let mut shared = self.shared.borrow_mut();
@@ -726,6 +733,29 @@ impl WgpuWinitRunning<'_> {
             self.app.on_viewport_open_failed(&failure);
         }
         self.integration.pre_update();
+        if mode == PassMode::LogicOnly {
+            let mut output = self.integration.update_logic_only(self.app.as_mut(), input);
+            if self.integration.should_close() {
+                return EventResult::CloseLogicalRoot;
+            }
+            let mut state = self.shared.borrow_mut();
+            let close = super::windowless_root::apply_logic_commands(
+                &mut output.viewport_commands,
+                |id, commands| {
+                    if let Some(viewport) = state.viewports.get_mut(&id) {
+                        viewport.process_commands(&self.integration.egui_ctx, commands);
+                    }
+                },
+            );
+            if let Some(root) = state.viewports.get_mut(&ViewportId::ROOT) {
+                super::windowless_root::queue_close(
+                    &self.integration.egui_ctx,
+                    &mut root.info,
+                    close,
+                );
+            }
+            return EventResult::Wait;
+        }
         // Immediate children can re-enter the renderer. No shared borrow spans user code.
         let FullOutput {
             mut textures_delta,
@@ -839,7 +869,7 @@ impl WgpuWinitRunning<'_> {
                         return Ok(EventResult::RepaintNext(window.id()));
                     }
                     if viewport.ids.parent == ViewportId::ROOT && failed_opens.is_some() {
-                        return Ok(EventResult::RepaintLogicalRootAt(Instant::now()));
+                        return Ok(EventResult::RepaintLogicalRootAt(Instant::now(), mode));
                     }
                     return Ok(EventResult::Wait);
                 }

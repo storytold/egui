@@ -521,11 +521,15 @@ impl WinitApp for GlowWinitApp<'_> {
             && self.native_options.root_viewport_mode == RootViewportMode::Windowless
     }
 
-    fn run_logical_root(&mut self, event_loop: &ActiveEventLoop) -> Result<EventResult> {
+    fn run_logical_root(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        mode: PassMode,
+    ) -> Result<EventResult> {
         self.running
             .as_mut()
             .map_or(Ok(EventResult::Wait), |running| {
-                running.run_logical_root(event_loop)
+                running.run_logical_root(event_loop, mode)
             })
     }
 
@@ -593,7 +597,10 @@ impl WinitApp for GlowWinitApp<'_> {
         };
         let glutin = running.glutin.borrow();
         if glutin.failed_opens.is_some() {
-            Ok(EventResult::RepaintLogicalRootAt(Instant::now()))
+            Ok(EventResult::RepaintLogicalRootAt(
+                Instant::now(),
+                PassMode::Full,
+            ))
         } else {
             Ok(EventResult::RepaintNow(
                 glutin.window_from_viewport[&ViewportId::ROOT],
@@ -682,7 +689,11 @@ impl WinitApp for GlowWinitApp<'_> {
 }
 
 impl GlowWinitRunning<'_> {
-    fn run_logical_root(&mut self, event_loop: &ActiveEventLoop) -> Result<EventResult> {
+    fn run_logical_root(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        mode: PassMode,
+    ) -> Result<EventResult> {
         let now = Instant::now();
         let (input, failures) = {
             let mut glutin = self.glutin.borrow_mut();
@@ -710,6 +721,29 @@ impl GlowWinitRunning<'_> {
             self.app.on_viewport_open_failed(&failure);
         }
         self.integration.pre_update();
+        if mode == PassMode::LogicOnly {
+            let mut output = self.integration.update_logic_only(self.app.as_mut(), input);
+            if self.integration.should_close() {
+                return Ok(EventResult::CloseLogicalRoot);
+            }
+            let mut state = self.glutin.borrow_mut();
+            let close = super::windowless_root::apply_logic_commands(
+                &mut output.viewport_commands,
+                |id, commands| {
+                    if let Some(viewport) = state.viewports.get_mut(&id) {
+                        viewport.process_commands(&self.integration.egui_ctx, commands);
+                    }
+                },
+            );
+            if let Some(root) = state.viewports.get_mut(&ViewportId::ROOT) {
+                super::windowless_root::queue_close(
+                    &self.integration.egui_ctx,
+                    &mut root.info,
+                    close,
+                );
+            }
+            return Ok(EventResult::Wait);
+        }
         let egui::FullOutput {
             mut textures_delta,
             mut viewport_output,
@@ -792,7 +826,7 @@ impl GlowWinitRunning<'_> {
                     return Ok(EventResult::RepaintNext(window.id()));
                 }
                 if viewport.ids.parent == ViewportId::ROOT && glutin.failed_opens.is_some() {
-                    return Ok(EventResult::RepaintLogicalRootAt(Instant::now()));
+                    return Ok(EventResult::RepaintLogicalRootAt(Instant::now(), mode));
                 }
                 return Ok(EventResult::Wait);
             }

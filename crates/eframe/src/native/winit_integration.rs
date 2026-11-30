@@ -122,7 +122,11 @@ pub trait WinitApp {
         false
     }
 
-    fn run_logical_root(&mut self, _event_loop: &ActiveEventLoop) -> crate::Result<EventResult> {
+    fn run_logical_root(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _mode: PassMode,
+    ) -> crate::Result<EventResult> {
         Ok(EventResult::Wait)
     }
 
@@ -168,7 +172,7 @@ pub enum EventResult {
     RepaintAt(WindowId, Instant),
 
     /// Run the controller on its own deadline without manufacturing a native WindowId.
-    RepaintLogicalRootAt(Instant),
+    RepaintLogicalRootAt(Instant, PassMode),
 
     /// Save, drop child surfaces, and exit even when there is no native Destroyed event.
     CloseLogicalRoot,

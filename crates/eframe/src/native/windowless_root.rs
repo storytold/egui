@@ -4,27 +4,39 @@ use std::{collections::HashSet, time::Instant};
 
 use egui::ViewportId;
 
+use super::winit_integration::PassMode;
 use crate::{ViewportOpenFailure, ViewportOpenStage};
 
 #[derive(Default)]
-pub(super) struct RootDeadline(Option<Instant>);
+pub(super) struct RootDeadline {
+    full: Option<Instant>,
+    logic: Option<Instant>,
+}
 
 impl RootDeadline {
-    /// Coalesce requests without imposing the redraw/visibility rules for native windows.
-    pub(super) fn schedule(&mut self, when: Instant) {
-        self.0 = Some(self.0.map_or(when, |previous| previous.min(when)));
+    pub(super) fn schedule(&mut self, when: Instant, mode: PassMode) {
+        let slot = match mode {
+            PassMode::Full => &mut self.full,
+            PassMode::LogicOnly => &mut self.logic,
+        };
+        *slot = Some(slot.map_or(when, |previous| previous.min(when)));
     }
 
     pub(super) fn next(&self) -> Option<Instant> {
-        self.0
+        self.full.into_iter().chain(self.logic).min()
     }
 
-    pub(super) fn take_due(&mut self, now: Instant) -> bool {
-        if self.0.is_some_and(|when| when <= now) {
-            self.0 = None;
-            true
+    pub(super) fn take_due(&mut self, now: Instant) -> Option<PassMode> {
+        let full = self.full.filter(|when| *when <= now).is_some();
+        let logic = self.logic.filter(|when| *when <= now).is_some();
+        if logic {
+            self.logic = None;
+        }
+        if full {
+            self.full = None;
+            Some(PassMode::Full) // A full pass already runs app logic.
         } else {
-            false
+            logic.then_some(PassMode::LogicOnly)
         }
     }
 }
@@ -102,13 +114,29 @@ mod tests {
         let later = now + Duration::from_millis(20);
         let mut deadline = RootDeadline::default();
         assert_eq!(deadline.next(), None);
-        deadline.schedule(later);
-        deadline.schedule(soon);
-        deadline.schedule(later);
+        deadline.schedule(later, PassMode::Full);
+        deadline.schedule(soon, PassMode::Full);
+        deadline.schedule(later, PassMode::Full);
         assert_eq!(deadline.next(), Some(soon));
-        assert!(!deadline.take_due(now));
-        assert!(deadline.take_due(soon));
-        assert!(!deadline.take_due(later));
+        assert_eq!(deadline.take_due(now), None);
+        assert_eq!(deadline.take_due(soon), Some(PassMode::Full));
+        assert_eq!(deadline.take_due(later), None);
+    }
+
+    #[test]
+    fn missed_redraw_does_not_promote_a_later_repaint_or_run_a_second_logic_tick() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let mut deadline = RootDeadline::default();
+        deadline.schedule(later, PassMode::Full);
+        deadline.schedule(now, PassMode::LogicOnly);
+        assert_eq!(deadline.next(), Some(now));
+        assert_eq!(deadline.take_due(now), Some(PassMode::LogicOnly));
+        assert_eq!(deadline.take_due(now), None);
+        assert_eq!(deadline.next(), Some(later));
+        deadline.schedule(later, PassMode::LogicOnly);
+        assert_eq!(deadline.take_due(later), Some(PassMode::Full));
+        assert_eq!(deadline.take_due(later), None);
     }
 
     #[test]
@@ -305,4 +333,27 @@ pub(super) fn failed_surface_for_fixture(id: ViewportId) -> Option<crate::Error>
             "fixture rejected a document surface".into(),
         ))
     })
+}
+
+/// Applies named native viewport commands without treating logic-only output as a snapshot.
+pub(super) fn apply_logic_commands(
+    commands: &mut egui::OrderedViewportIdMap<Vec<egui::ViewportCommand>>,
+    mut process: impl FnMut(ViewportId, Vec<egui::ViewportCommand>),
+) -> bool {
+    let close = commands
+        .remove(&ViewportId::ROOT)
+        .is_some_and(|commands| commands.contains(&egui::ViewportCommand::Close));
+    for (id, commands) in std::mem::take(commands) {
+        process(id, commands);
+    }
+    close
+}
+
+/// Deliver a logical-root Close through the next app pass, so CancelClose still works.
+pub(super) fn queue_close(ctx: &egui::Context, info: &mut egui::ViewportInfo, close: bool) {
+    info.events.clear();
+    if close {
+        info.events.push(egui::ViewportEvent::Close);
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
 }

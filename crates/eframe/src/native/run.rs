@@ -161,8 +161,8 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 );
                 event_result
             }
-            EventResult::RepaintLogicalRootAt(when) => {
-                self.logical_root_deadline.schedule(when);
+            EventResult::RepaintLogicalRootAt(when, mode) => {
+                self.logical_root_deadline.schedule(when, mode);
                 event_result
             }
             EventResult::CloseLogicalRoot => {
@@ -382,7 +382,7 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
                         if viewport_id == egui::ViewportId::ROOT
                             && self.winit_app.has_logical_root()
                         {
-                            Ok(EventResult::RepaintLogicalRootAt(when))
+                            Ok(EventResult::RepaintLogicalRootAt(when, PassMode::Full))
                         } else if let Some(window_id) =
                             self.winit_app.window_id_from_viewport_id(viewport_id)
                         {
@@ -423,9 +423,9 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.logical_root_deadline.take_due(Instant::now()) {
+        if let Some(mode) = self.logical_root_deadline.take_due(Instant::now()) {
             event_loop_context::with_event_loop_context(event_loop, || {
-                let result = self.winit_app.run_logical_root(event_loop);
+                let result = self.winit_app.run_logical_root(event_loop, mode);
                 self.handle_event_result(event_loop, result);
             });
         }
