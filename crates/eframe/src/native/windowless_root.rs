@@ -27,8 +27,8 @@ impl RootDeadline {
     }
 
     pub(super) fn take_due(&mut self, now: Instant) -> Option<PassMode> {
-        let full = self.full.filter(|when| *when <= now).is_some();
-        let logic = self.logic.filter(|when| *when <= now).is_some();
+        let full = self.full.is_some_and(|when| when <= now);
+        let logic = self.logic.is_some_and(|when| when <= now);
         if logic {
             self.logic = None;
         }
@@ -349,7 +349,7 @@ pub(super) fn apply_logic_commands(
     close
 }
 
-/// Deliver a logical-root Close through the next app pass, so CancelClose still works.
+/// Deliver a logical-root Close through the next app pass, so `CancelClose` still works.
 pub(super) fn queue_close(ctx: &egui::Context, info: &mut egui::ViewportInfo, close: bool) {
     info.events.clear();
     if close {
