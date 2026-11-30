@@ -183,6 +183,47 @@ use super::windowless_windows as platform;
 #[cfg(feature = "wgpu_no_default_features")]
 pub(super) use platform::init_wgpu;
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "macos",
+    target_os = "windows"
+))]
+#[cfg(feature = "glow")]
+pub(super) use platform::glow_config;
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "macos",
+    target_os = "windows"
+)))]
+#[cfg(feature = "glow")]
+pub(super) fn glow_config(
+    _event_loop: &winit::event_loop::ActiveEventLoop,
+    _template: glutin::config::ConfigTemplateBuilder,
+) -> crate::Result<(Option<winit::window::Window>, glutin::config::Config)> {
+    Err(crate::Error::UnsupportedConfiguration(
+        "windowless Glow is not supported on this platform".into(),
+    ))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+#[cfg(feature = "glow")]
+pub(super) use platform::make_current_surfaceless;
+
 #[cfg(not(any(
     target_os = "linux",
     target_os = "dragonfly",
@@ -246,4 +287,22 @@ pub(super) fn attach_wgpu_window(
 ) -> crate::Result<()> {
     pollster::block_on(painter.set_window_checked(id, std::sync::Arc::clone(window)))
         .map_err(crate::Error::from)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAILED_SURFACE_FOR_FIXTURE: core::cell::Cell<Option<ViewportId>> = const { core::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn failed_surface_for_fixture(id: ViewportId) -> Option<crate::Error> {
+    FAILED_SURFACE_FOR_FIXTURE.with(|selected| {
+        if selected.get() != Some(id) {
+            return None;
+        }
+        selected.set(None);
+        Some(crate::Error::UnsupportedConfiguration(
+            "fixture rejected a document surface".into(),
+        ))
+    })
 }

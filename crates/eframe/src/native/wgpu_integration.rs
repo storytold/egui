@@ -1359,7 +1359,7 @@ impl Viewport {
             .map(Arc::new)
             .map_err(|error| (ViewportOpenStage::Window, error.into()))?;
             #[cfg(test)]
-            if let Some(error) = failed_surface_for_fixture(id) {
+            if let Some(error) = super::windowless_root::failed_surface_for_fixture(id) {
                 return Err((ViewportOpenStage::Surface, error));
             }
             super::windowless_root::attach_wgpu_window(painter, id, &window)
@@ -1834,27 +1834,10 @@ fn initialize_or_update_viewport<'a>(
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static FAILED_SURFACE_FOR_FIXTURE: core::cell::Cell<Option<ViewportId>> = const { core::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-fn failed_surface_for_fixture(id: ViewportId) -> Option<crate::Error> {
-    FAILED_SURFACE_FOR_FIXTURE.with(|selected| {
-        if selected.get() != Some(id) {
-            return None;
-        }
-        selected.set(None);
-        Some(crate::Error::UnsupportedConfiguration(
-            "fixture rejected a document surface".into(),
-        ))
-    })
-}
-
 #[cfg(all(test, target_os = "linux", feature = "wayland"))]
 mod native_fixtures {
     use super::*;
+    use crate::native::windowless_root::FAILED_SURFACE_FOR_FIXTURE;
 
     use std::sync::atomic::{AtomicU8, Ordering};
     use winit::platform::wayland::EventLoopBuilderExtWayland as _;
@@ -1913,36 +1896,46 @@ mod native_fixtures {
                 self.observed.phase.store(4, Ordering::Relaxed);
             } else if self.observed.phase.load(Ordering::Relaxed) < 4 {
                 let phase_at_start = self.observed.phase.load(Ordering::Relaxed);
-                assert_eq!(ctx.try_show_viewport_immediate(
-                    first_document(),
-                    ViewportBuilder::default().with_title("Windowless fixture A").with_inner_size([400.0, 240.0]),
-                    |ui, class| {
-                        assert!(class == ViewportClass::Immediate);
-                        let editor = ui.text_edit_singleline(&mut self.text);
-                        match phase_at_start {
-                            0 => {
-                                editor.request_focus();
-                                self.observed.phase.store(1, Ordering::Relaxed);
+                assert_eq!(
+                    ctx.try_show_viewport_immediate(
+                        first_document(),
+                        ViewportBuilder::default()
+                            .with_title("Windowless fixture A")
+                            .with_inner_size([400.0, 240.0]),
+                        |ui, class| {
+                            assert!(class == ViewportClass::Immediate);
+                            let editor = ui.text_edit_singleline(&mut self.text);
+                            match phase_at_start {
+                                0 => {
+                                    editor.request_focus();
+                                    self.observed.phase.store(1, Ordering::Relaxed);
+                                }
+                                1 => {
+                                    assert_eq!(self.text, "unsaved");
+                                    self.observed.phase.store(2, Ordering::Relaxed);
+                                }
+                                3 => {
+                                    assert_eq!(self.text, "unsaved continued");
+                                    self.observed.phase.store(4, Ordering::Relaxed);
+                                }
+                                _ => {}
                             }
-                            1 => {
-                                assert_eq!(self.text, "unsaved");
-                                self.observed.phase.store(2, Ordering::Relaxed);
-                            }
-                            3 => {
-                                assert_eq!(self.text, "unsaved continued");
-                                self.observed.phase.store(4, Ordering::Relaxed);
-                            }
-                            _ => {}
-                        }
-                    },
-                ), Some(()));
+                        },
+                    ),
+                    Some(())
+                );
                 if phase_at_start == 2 {
                     assert_eq!(self.text, "unsaved");
-                    assert!(ctx.try_show_viewport_immediate(
-                        second_document(),
-                        ViewportBuilder::default().with_title("Windowless fixture B").with_inner_size([400.0, 240.0]),
-                        |_, _| panic!("a failed surface must not run the second document"),
-                    ).is_none());
+                    assert!(
+                        ctx.try_show_viewport_immediate(
+                            second_document(),
+                            ViewportBuilder::default()
+                                .with_title("Windowless fixture B")
+                                .with_inner_size([400.0, 240.0]),
+                            |_, _| panic!("a failed surface must not run the second document"),
+                        )
+                        .is_none()
+                    );
                 }
             }
             if self.observed.phase.load(Ordering::Relaxed) == 4 && !closing {
@@ -1966,12 +1959,13 @@ mod native_fixtures {
     #[test]
     #[ignore = "requires an isolated native Wayland session"]
     fn windowed_or_dirty_survivor() -> crate::Result<()> {
-        let mode = std::env::var("EFRAME_WINDOWLESS_FIXTURE").expect("choose windowed-wgpu, windowed-glow, or dirty-survivor");
-        let logical = mode == "dirty-survivor";
+        let mode = std::env::var("EFRAME_WINDOWLESS_FIXTURE")
+            .expect("choose windowed-wgpu, windowed-glow, or dirty-survivor");
+        let logical = mode.starts_with("dirty-survivor");
         let renderer = match mode.as_str() {
             "windowed-wgpu" | "dirty-survivor" => crate::Renderer::Wgpu,
             #[cfg(feature = "glow")]
-            "windowed-glow" => crate::Renderer::Glow,
+            "windowed-glow" | "dirty-survivor-glow" => crate::Renderer::Glow,
             other => panic!("unrecognized case {other}"),
         };
         let observed = Arc::new(Observations::default());
@@ -1981,7 +1975,9 @@ mod native_fixtures {
         let capture = Arc::clone(&observed);
         let mut options = NativeOptions {
             renderer,
-            viewport: ViewportBuilder::default().with_title("Windowless fixture controller").with_inner_size([400.0, 240.0]),
+            viewport: ViewportBuilder::default()
+                .with_title("Windowless fixture controller")
+                .with_inner_size([400.0, 240.0]),
             event_loop_builder: Some(Box::new(|builder| {
                 builder.with_wayland().with_any_thread(true);
             })),
@@ -1993,18 +1989,41 @@ mod native_fixtures {
         if logical {
             options.root_viewport_mode = RootViewportMode::Windowless;
         }
-        crate::run_native("windowless fixture", options, Box::new(move |cc| {
-            assert_eq!(cc.winit_window().is_none(), logical);
-            if let Some(state) = &cc.wgpu_render_state {
-                let adapter = state.adapter.get_info();
-                eprintln!("fixture adapter: {} {:?} {:?}", adapter.name, adapter.backend, adapter.device_type);
-            }
-            Ok(Box::new(Probe { logical, observed: capture, text: String::new(), failure_count: 0 }))
-        }))?;
+        crate::run_native(
+            "windowless fixture",
+            options,
+            Box::new(move |cc| {
+                assert_eq!(cc.winit_window().is_none(), logical);
+                if let Some(state) = &cc.wgpu_render_state {
+                    let adapter = state.adapter.get_info();
+                    eprintln!(
+                        "fixture adapter: {} {:?} {:?}",
+                        adapter.name, adapter.backend, adapter.device_type
+                    );
+                }
+                Ok(Box::new(Probe {
+                    logical,
+                    observed: capture,
+                    text: String::new(),
+                    failure_count: 0,
+                }))
+            }),
+        )?;
         assert_eq!(observed.phase.load(Ordering::Relaxed), 4);
         let created = observed.created.lock();
-        assert_eq!(created.len(), 1, "no new root/sibling viewport or survivor recreation: {created:?}");
-        assert_eq!(created[0].0, if logical { first_document() } else { ViewportId::ROOT });
+        assert_eq!(
+            created.len(),
+            1,
+            "no new root/sibling viewport or survivor recreation: {created:?}"
+        );
+        assert_eq!(
+            created[0].0,
+            if logical {
+                first_document()
+            } else {
+                ViewportId::ROOT
+            }
+        );
         eprintln!("{mode} retained {:?} and exited cleanly", created[0]);
         Ok(())
     }
