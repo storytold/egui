@@ -67,6 +67,10 @@ impl FailedOpens {
         self.blocked.retain(|id| is_declared(*id));
     }
 
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub(super) fn take_pending(&mut self) -> Vec<ViewportOpenFailure> {
         std::mem::take(&mut self.pending)
     }
@@ -145,4 +149,101 @@ mod tests {
                 .is_some()
         );
     }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+#[cfg(any(feature = "wgpu_no_default_features", feature = "glow"))]
+use super::windowless_linux as platform;
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "wgpu_no_default_features", feature = "glow")
+))]
+use super::windowless_macos as platform;
+#[cfg(all(
+    target_os = "windows",
+    any(feature = "wgpu_no_default_features", feature = "glow")
+))]
+use super::windowless_windows as platform;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "macos",
+    target_os = "windows"
+))]
+#[cfg(feature = "wgpu_no_default_features")]
+pub(super) use platform::init_wgpu;
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "macos",
+    target_os = "windows"
+)))]
+#[cfg(feature = "wgpu_no_default_features")]
+pub(super) fn init_wgpu(
+    _painter: &mut egui_wgpu::winit::Painter,
+    _event_loop: &winit::event_loop::ActiveEventLoop,
+) -> crate::Result<()> {
+    Err(crate::Error::UnsupportedConfiguration(
+        "windowless wgpu is not supported on this platform".into(),
+    ))
+}
+
+#[cfg(any(feature = "wgpu_no_default_features", feature = "glow"))]
+pub(super) fn create_document_window(
+    ctx: &egui::Context,
+    event_loop: &winit::event_loop::ActiveEventLoop,
+    builder: &egui::ViewportBuilder,
+    visible: bool,
+) -> Result<winit::window::Window, winit::error::OsError> {
+    let attributes = egui_winit::create_winit_window_attributes_with_startup_notify(
+        ctx,
+        builder.clone(),
+        visible,
+    );
+    let attributes =
+        egui_winit::apply_monitor_to_window_attributes(attributes, builder, event_loop);
+    let window = event_loop.create_window(attributes)?;
+    egui_winit::apply_viewport_builder_to_window(ctx, &window, builder);
+    Ok(window)
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+#[cfg(feature = "wgpu_no_default_features")]
+pub(super) use platform::attach_wgpu_window;
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+)))]
+#[cfg(feature = "wgpu_no_default_features")]
+pub(super) fn attach_wgpu_window(
+    painter: &mut egui_wgpu::winit::Painter,
+    id: ViewportId,
+    window: &std::sync::Arc<winit::window::Window>,
+) -> crate::Result<()> {
+    pollster::block_on(painter.set_window_checked(id, std::sync::Arc::clone(window)))
+        .map_err(crate::Error::from)
 }

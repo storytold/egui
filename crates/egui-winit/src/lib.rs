@@ -4885,6 +4885,18 @@ pub fn create_winit_window_attributes(
     egui_ctx: &egui::Context,
     viewport_builder: ViewportBuilder,
 ) -> winit::window::WindowAttributes {
+    create_winit_window_attributes_with_startup_notify(egui_ctx, viewport_builder, true)
+}
+
+/// Build native attributes, optionally consuming the launcher's startup activation token.
+/// Renderer helper windows and initially hidden windowless documents must not consume it.
+#[doc(hidden)]
+pub fn create_winit_window_attributes_with_startup_notify(
+    egui_ctx: &egui::Context,
+    viewport_builder: ViewportBuilder,
+    startup_notify: bool,
+) -> winit::window::WindowAttributes {
+    let _ = startup_notify;
     profiling::function_scope!();
 
     let ViewportBuilder {
@@ -5041,7 +5053,7 @@ pub fn create_winit_window_attributes(
     // spec: a token is single-use, and leaving it in the environment would
     // have every later window — and every child process — replay it.
     #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
-    {
+    if startup_notify {
         use winit::platform::startup_notify::{
             WindowAttributesExtStartupNotify as _, reset_activation_token_env,
         };
