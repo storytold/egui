@@ -1226,17 +1226,8 @@ impl PasteBridge {
     /// The request is bound to this state's viewport, current window and input generation. Its
     /// waker must request a repaint of that viewport; workers never inspect egui state. Regular
     /// reads are composed: a raw completion may submit PNG decode without waiting for a UI poll.
+    /// An application identifier, when present, survives transfer, decode and cancellation.
     #[allow(clippy::allow_attributes, dead_code)] // Non-Wayland platforms keep their synchronous clipboard path.
-    pub(crate) fn begin_regular<T: ClipboardTransport>(
-        &mut self,
-        transport: &T,
-        focused_widget: Option<Id>,
-        waker: CompletionWaker,
-    ) -> Result<(), PasteError> {
-        self.begin_regular_with_id(transport, focused_widget, waker, None)
-    }
-
-    /// Identified requests retain their application token through transfer, decode and cancellation.
     pub(crate) fn begin_regular_with_id<T: ClipboardTransport>(
         &mut self,
         transport: &T,
@@ -1837,7 +1828,7 @@ mod tests {
         let focused = Some(Id::unique("field"));
         let wakes = Arc::new(AtomicUsize::new(0));
         bridge
-            .begin_regular(&transport, focused, counting_waker(&wakes))
+            .begin_regular_with_id(&transport, focused, counting_waker(&wakes), None)
             .unwrap();
 
         assert!(bridge.drain(WindowId::from(1), focused).is_empty());
@@ -1904,7 +1895,7 @@ mod tests {
         let second_wakes = Arc::new(AtomicUsize::new(0));
 
         first
-            .begin_regular(&transport, first_focus, counting_waker(&first_wakes))
+            .begin_regular_with_id(&transport, first_focus, counting_waker(&first_wakes), None)
             .unwrap();
         second
             .begin_primary(
@@ -1940,7 +1931,7 @@ mod tests {
             let mut bridge = bridge(1, 1);
             let focused = Some(Id::unique("field"));
             bridge
-                .begin_regular(&transport, focused, noop_waker())
+                .begin_regular_with_id(&transport, focused, noop_waker(), None)
                 .unwrap();
 
             bridge.note_input(invalidation);
@@ -1954,7 +1945,7 @@ mod tests {
         let mut bridge = bridge(1, 1);
         let focused = Some(Id::unique("field"));
         bridge
-            .begin_regular(&transport, focused, noop_waker())
+            .begin_regular_with_id(&transport, focused, noop_waker(), None)
             .unwrap();
         transport
             .slot(0)
@@ -1997,7 +1988,7 @@ mod tests {
         let focused = Some(Id::unique("field"));
         let wakes = Arc::new(AtomicUsize::new(0));
         bridge
-            .begin_regular(&transport, focused, counting_waker(&wakes))
+            .begin_regular_with_id(&transport, focused, counting_waker(&wakes), None)
             .unwrap();
 
         bridge.note_input(InputKind::Close);
@@ -2008,7 +1999,7 @@ mod tests {
         assert_eq!(wakes.load(Ordering::Acquire), 0);
 
         bridge
-            .begin_regular(&transport, focused, counting_waker(&wakes))
+            .begin_regular_with_id(&transport, focused, counting_waker(&wakes), None)
             .unwrap();
         bridge.set_target_window(WindowId::from(2));
         transport
@@ -2024,7 +2015,7 @@ mod tests {
         let mut bridge = bridge(1, 1);
         let focused = Some(Id::unique("field"));
         bridge
-            .begin_regular(&transport, focused, noop_waker())
+            .begin_regular_with_id(&transport, focused, noop_waker(), None)
             .unwrap();
 
         bridge.note_input(InputKind::NonInvalidating);
@@ -2042,7 +2033,7 @@ mod tests {
         let focused = Some(Id::unique("field"));
         for _ in 0..3 {
             bridge
-                .begin_regular(&transport, focused, noop_waker())
+                .begin_regular_with_id(&transport, focused, noop_waker(), None)
                 .unwrap();
         }
 
@@ -2347,7 +2338,7 @@ mod tests {
         let mut bridge = bridge(1, 1);
         let focused = Some(Id::unique("field"));
         bridge
-            .begin_regular(&transport, focused, noop_waker())
+            .begin_regular_with_id(&transport, focused, noop_waker(), None)
             .unwrap();
         bridge
             .begin_primary(&transport, focused, Pos2::new(5.0, 6.0), None, noop_waker())
@@ -2409,7 +2400,7 @@ mod tests {
         let editor = LayerId::new(egui::Order::Middle, Id::unique("editor"));
         let modal = LayerId::new(egui::Order::Foreground, Id::unique("modal"));
         bridge
-            .begin_regular(&transport, focused, noop_waker())
+            .begin_regular_with_id(&transport, focused, noop_waker(), None)
             .unwrap();
         bridge
             .begin_primary(
@@ -2672,7 +2663,7 @@ mod tests {
         let focused = Some(Id::unique("field"));
         let wakes = Arc::new(AtomicUsize::new(0));
         bridge
-            .begin_regular(&transport, focused, counting_waker(&wakes))
+            .begin_regular_with_id(&transport, focused, counting_waker(&wakes), None)
             .unwrap();
 
         bridge.note_input(InputKind::Close);
@@ -2696,7 +2687,7 @@ mod tests {
         let focused = Some(Id::unique("field"));
         let wakes = Arc::new(AtomicUsize::new(0));
         bridge
-            .begin_regular(&transport, focused, counting_waker(&wakes))
+            .begin_regular_with_id(&transport, focused, counting_waker(&wakes), None)
             .unwrap();
 
         transport
@@ -2739,7 +2730,7 @@ mod tests {
         let focused = Some(Id::unique("field"));
         let wakes = Arc::new(AtomicUsize::new(0));
         bridge
-            .begin_regular(&transport, focused, counting_waker(&wakes))
+            .begin_regular_with_id(&transport, focused, counting_waker(&wakes), None)
             .expect("immediate completion does not fail admission");
         assert_eq!(wakes.load(Ordering::Acquire), 1);
 
@@ -2760,7 +2751,7 @@ mod tests {
         let focused = Some(Id::unique("field"));
         let wakes = Arc::new(AtomicUsize::new(0));
         bridge
-            .begin_regular(&transport, focused, counting_waker(&wakes))
+            .begin_regular_with_id(&transport, focused, counting_waker(&wakes), None)
             .unwrap();
 
         transport
@@ -2890,7 +2881,7 @@ mod tests {
         let focused = Some(Id::unique("field"));
         let wakes = Arc::new(AtomicUsize::new(0));
         bridge
-            .begin_regular(&transport, focused, counting_waker(&wakes))
+            .begin_regular_with_id(&transport, focused, counting_waker(&wakes), None)
             .unwrap();
 
         transport
@@ -2932,7 +2923,7 @@ mod tests {
 
         bridge.note_input(InputKind::KeyPress);
         bridge
-            .begin_regular(&transport, None, noop_waker())
+            .begin_regular_with_id(&transport, None, noop_waker(), None)
             .unwrap();
         transport
             .slot(1)
@@ -2955,7 +2946,7 @@ mod tests {
             .unwrap();
         bridge.note_input(InputKind::KeyPress);
         bridge
-            .begin_regular(&transport, None, noop_waker())
+            .begin_regular_with_id(&transport, None, noop_waker(), None)
             .unwrap();
         transport
             .slot(0)
