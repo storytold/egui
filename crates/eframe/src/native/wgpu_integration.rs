@@ -1849,3 +1849,161 @@ fn failed_surface_for_fixture(id: ViewportId) -> Option<crate::Error> {
         ))
     })
 }
+
+#[cfg(all(test, target_os = "linux", feature = "wayland"))]
+mod native_fixtures {
+    use super::*;
+
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use winit::platform::wayland::EventLoopBuilderExtWayland as _;
+
+    fn first_document() -> ViewportId {
+        ViewportId::from_hash_of("windowless fixture A")
+    }
+
+    fn second_document() -> ViewportId {
+        ViewportId::from_hash_of("windowless fixture B")
+    }
+
+    #[derive(Default)]
+    struct Observations {
+        // 0: wait for initial pass, 1: dirty the first document, 2: open second,
+        // 3: edit the first after the failure, 4: success.
+        phase: AtomicU8,
+        created: Mutex<Vec<(ViewportId, WindowId)>>,
+    }
+
+    impl crate::ViewportHooks for Observations {
+        fn window_created(&self, id: ViewportId, window: &Window) {
+            self.created.lock().push((id, window.id()));
+        }
+
+        fn raw_input(&self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+            if input.viewport_id != first_document() {
+                return;
+            }
+            let inject = match self.phase.load(Ordering::Relaxed) {
+                1 => "unsaved",
+                3 => " continued",
+                _ => return,
+            };
+            // Deliberately inject at the document raw-input boundary. This checks the
+            // document's real widget/input path, not physical keyboard or compositor focus.
+            input.focused = true;
+            input.events.push(egui::Event::Text(inject.to_owned()));
+        }
+    }
+
+    struct Probe {
+        logical: bool,
+        observed: Arc<Observations>,
+        text: String,
+        failure_count: usize,
+    }
+
+    impl App for Probe {
+        fn ui(&mut self, ui: &mut egui::Ui, frame: &mut crate::Frame) {
+            let ctx = ui.ctx().clone();
+            assert_eq!(frame.winit_window().is_none(), self.logical);
+            let closing = ui.input(|input| input.viewport().close_requested());
+            if !self.logical {
+                ui.label("Windowed control");
+                self.observed.phase.store(4, Ordering::Relaxed);
+            } else if self.observed.phase.load(Ordering::Relaxed) < 4 {
+                let phase_at_start = self.observed.phase.load(Ordering::Relaxed);
+                assert_eq!(ctx.try_show_viewport_immediate(
+                    first_document(),
+                    ViewportBuilder::default().with_title("Windowless fixture A").with_inner_size([400.0, 240.0]),
+                    |ui, class| {
+                        assert_eq!(class, ViewportClass::Immediate);
+                        let editor = ui.text_edit_singleline(&mut self.text);
+                        match phase_at_start {
+                            0 => {
+                                editor.request_focus();
+                                self.observed.phase.store(1, Ordering::Relaxed);
+                            }
+                            1 => {
+                                assert_eq!(self.text, "unsaved");
+                                self.observed.phase.store(2, Ordering::Relaxed);
+                            }
+                            3 => {
+                                assert_eq!(self.text, "unsaved continued");
+                                self.observed.phase.store(4, Ordering::Relaxed);
+                            }
+                            _ => {}
+                        }
+                    },
+                ), Some(()));
+                if phase_at_start == 2 {
+                    assert_eq!(self.text, "unsaved");
+                    assert!(ctx.try_show_viewport_immediate(
+                        second_document(),
+                        ViewportBuilder::default().with_title("Windowless fixture B").with_inner_size([400.0, 240.0]),
+                        |_, _| panic!("a failed surface must not run the second document"),
+                    ).is_none());
+                }
+            }
+            if self.observed.phase.load(Ordering::Relaxed) == 4 && !closing {
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Close);
+            } else if !closing {
+                ctx.request_repaint_after(core::time::Duration::from_millis(40));
+            }
+        }
+
+        fn on_viewport_open_failed(&mut self, failure: &crate::ViewportOpenFailure) {
+            self.failure_count += 1;
+            assert_eq!(self.failure_count, 1);
+            assert_eq!(failure.viewport_id, second_document());
+            assert_eq!(failure.stage, ViewportOpenStage::Surface);
+            assert_eq!(self.text, "unsaved");
+            assert_eq!(self.observed.phase.load(Ordering::Relaxed), 2);
+            self.observed.phase.store(3, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native Wayland session"]
+    fn windowed_or_dirty_survivor() -> crate::Result<()> {
+        let mode = std::env::var("EFRAME_WINDOWLESS_FIXTURE").expect("choose windowed-wgpu, windowed-glow, or dirty-survivor");
+        let logical = mode == "dirty-survivor";
+        let renderer = match mode.as_str() {
+            "windowed-wgpu" | "dirty-survivor" => crate::Renderer::Wgpu,
+            #[cfg(feature = "glow")]
+            "windowed-glow" => crate::Renderer::Glow,
+            other => panic!("unrecognized case {other}"),
+        };
+        let observed = Arc::new(Observations::default());
+        if logical {
+            FAILED_SURFACE_FOR_FIXTURE.with(|selected| selected.set(Some(second_document())));
+        }
+        let capture = Arc::clone(&observed);
+        let mut options = NativeOptions {
+            renderer,
+            viewport: ViewportBuilder::default().with_title("Windowless fixture controller").with_inner_size([400.0, 240.0]),
+            event_loop_builder: Some(Box::new(|builder| {
+                builder.with_wayland().with_any_thread(true);
+            })),
+            viewport_hooks: Some(Arc::clone(&observed) as Arc<dyn crate::ViewportHooks>),
+            persistence_path: None,
+            persist_window: false,
+            ..Default::default()
+        };
+        if logical {
+            options.root_viewport_mode = RootViewportMode::Windowless;
+        }
+        crate::run_native("windowless fixture", options, Box::new(move |cc| {
+            assert_eq!(cc.winit_window().is_none(), logical);
+            if let Some(state) = &cc.wgpu_render_state {
+                let adapter = state.adapter.get_info();
+                eprintln!("fixture adapter: {} {:?} {:?}", adapter.name, adapter.backend, adapter.device_type);
+            }
+            Ok(Box::new(Probe { logical, observed: capture, text: String::new(), failure_count: 0 }))
+        }))?;
+        assert_eq!(observed.phase.load(Ordering::Relaxed), 4);
+        let created = observed.created.lock();
+        assert_eq!(created.len(), 1, "no new root/sibling viewport or survivor recreation: {created:?}");
+        assert_eq!(created[0].0, if logical { first_document() } else { ViewportId::ROOT });
+        eprintln!("{mode} retained {:?} and exited cleanly", created[0]);
+        Ok(())
+    }
+}
