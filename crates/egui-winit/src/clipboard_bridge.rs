@@ -657,6 +657,11 @@ pub(crate) enum PasteOutcome {
         pos: Pos2,
         result: Result<String, PasteError>,
     },
+    /// A terminal response to an application-identified request, including cancellation.
+    Requested {
+        request_id: u64,
+        result: egui::ClipboardPasteResult,
+    },
 }
 
 /// Fields shared by every pending request and used for delivery fences.
@@ -679,6 +684,7 @@ struct PendingPaste {
 
 struct PendingRegular {
     common: PendingCommon,
+    request_id: Option<u64>,
     composed: ComposedRegular,
 }
 
@@ -709,10 +715,16 @@ impl PendingRequest {
         }
     }
 
-    fn cancel(self) {
+    fn cancel(self) -> Option<u64> {
         match self {
-            Self::Raw(request) => request.handle.cancel(),
-            Self::Regular(request) => request.composed.cancel(),
+            Self::Raw(request) => {
+                request.handle.cancel();
+                None
+            }
+            Self::Regular(request) => {
+                request.composed.cancel();
+                request.request_id
+            }
         }
     }
 }
@@ -1085,6 +1097,7 @@ pub(crate) struct PasteBridge {
     generation: u64,
     next_request_id: u64,
     pending: BTreeMap<u64, PendingRequest>,
+    cancelled_requests: Vec<u64>,
     deferred_primary: Option<DeferredPrimary>,
     image_decoder: Option<Arc<dyn ImagePasteDecoder>>,
 }
@@ -1097,6 +1110,7 @@ impl PasteBridge {
             generation: 0,
             next_request_id: 0,
             pending: BTreeMap::new(),
+            cancelled_requests: Vec::new(),
             deferred_primary: None,
             image_decoder: None,
         }
@@ -1177,6 +1191,17 @@ impl PasteBridge {
         focused_widget: Option<Id>,
         waker: CompletionWaker,
     ) -> Result<(), PasteError> {
+        self.begin_regular_with_id(transport, focused_widget, waker, None)
+    }
+
+    /// Identified requests retain their application token through transfer, decode and cancellation.
+    pub(crate) fn begin_regular_with_id<T: ClipboardTransport>(
+        &mut self,
+        transport: &T,
+        focused_widget: Option<Id>,
+        waker: CompletionWaker,
+        request_id: Option<u64>,
+    ) -> Result<(), PasteError> {
         let target_window = self.target_window.ok_or_else(|| {
             PasteError::new(
                 PasteErrorKind::Disconnected,
@@ -1200,11 +1225,15 @@ impl PasteBridge {
         let handle =
             transport.begin_load(PasteKind::Regular, target_window, generation, raw_waker)?;
         composed.attach(handle);
-        let request_id = self.next_request_id;
+        let bridge_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1);
         self.pending.insert(
-            request_id,
-            PendingRequest::Regular(PendingRegular { common, composed }),
+            bridge_id,
+            PendingRequest::Regular(PendingRegular {
+                common,
+                request_id,
+                composed,
+            }),
         );
         Ok(())
     }
@@ -1333,7 +1362,14 @@ impl PasteBridge {
         current_focused_widget: Option<Id>,
         current_layer_at: impl Fn(Pos2) -> Option<LayerId>,
     ) -> Vec<PasteOutcome> {
-        let mut outcomes = Vec::new();
+        let mut outcomes: Vec<_> = self
+            .cancelled_requests
+            .drain(..)
+            .map(|request_id| PasteOutcome::Requested {
+                request_id,
+                result: egui::ClipboardPasteResult::Cancelled,
+            })
+            .collect();
         let request_ids: Vec<u64> = self.pending.keys().copied().collect();
 
         for request_id in request_ids {
@@ -1352,8 +1388,13 @@ impl PasteBridge {
             );
 
             if !is_current {
-                if let Some(request) = self.pending.remove(&request_id) {
-                    request.cancel();
+                if let Some(request) = self.pending.remove(&request_id)
+                    && let Some(request_id) = request.cancel()
+                {
+                    outcomes.push(PasteOutcome::Requested {
+                        request_id,
+                        result: egui::ClipboardPasteResult::Cancelled,
+                    });
                 }
                 continue;
             }
@@ -1383,9 +1424,26 @@ impl PasteBridge {
                     let Some(result) = request.composed.try_take_terminal() else {
                         continue;
                     };
+                    let application_id = request.request_id;
                     let Some(_request) = self.pending.remove(&request_id) else {
                         continue;
                     };
+                    if let Some(request_id) = application_id {
+                        let result = match result {
+                            Ok(RegularPasteResult::Text(text)) if text.is_empty() => {
+                                egui::ClipboardPasteResult::Empty
+                            }
+                            Ok(RegularPasteResult::Text(text)) => {
+                                egui::ClipboardPasteResult::Text(text.replace("\r\n", "\n"))
+                            }
+                            Ok(RegularPasteResult::Image(decoded)) => {
+                                egui::ClipboardPasteResult::Image(Arc::new(decoded.image))
+                            }
+                            Err(_) => egui::ClipboardPasteResult::Failed,
+                        };
+                        outcomes.push(PasteOutcome::Requested { request_id, result });
+                        continue;
+                    }
                     outcomes.push(match result {
                         Ok(RegularPasteResult::Text(text)) => {
                             PasteOutcome::Regular(Ok(text.to_string()))
@@ -1451,8 +1509,10 @@ impl PasteBridge {
             .map(|(request_id, _)| *request_id)
             .collect();
         for request_id in request_ids {
-            if let Some(request) = self.pending.remove(&request_id) {
-                request.cancel();
+            if let Some(request) = self.pending.remove(&request_id)
+                && let Some(request_id) = request.cancel()
+            {
+                self.cancelled_requests.push(request_id);
             }
         }
     }
@@ -1460,7 +1520,9 @@ impl PasteBridge {
     fn cancel_all(&mut self) {
         self.deferred_primary = None;
         for request in core::mem::take(&mut self.pending).into_values() {
-            request.cancel();
+            if let Some(request_id) = request.cancel() {
+                self.cancelled_requests.push(request_id);
+            }
         }
     }
 }
@@ -2801,5 +2863,186 @@ mod tests {
             other => panic!("unexpected outcome: {other:?}"),
         }
         assert!(bridge.drain(WindowId::from(1), focused).is_empty());
+    }
+
+    #[test]
+    fn identified_empty_request_completes_before_an_independent_keyboard_image_paste() {
+        let transport = MockTransport::default();
+        let decoder = Arc::new(MockDecoder::default());
+        let mut bridge = bridge(1, 1);
+        bridge.set_image_decoder(Some(Arc::clone(&decoder) as Arc<dyn ImagePasteDecoder>));
+        bridge
+            .begin_regular_with_id(&transport, None, noop_waker(), Some(41))
+            .unwrap();
+        transport
+            .slot(0)
+            .complete(Ok(PasteContent::Text(Arc::from(""))));
+        let outcomes = bridge.drain(WindowId::from(1), None);
+        assert!(matches!(
+            outcomes.as_slice(),
+            [PasteOutcome::Requested {
+                request_id: 41,
+                result: egui::ClipboardPasteResult::Empty,
+            }]
+        ));
+
+        bridge.note_input(InputKind::KeyPress);
+        bridge
+            .begin_regular(&transport, None, noop_waker())
+            .unwrap();
+        transport
+            .slot(1)
+            .complete(Ok(PasteContent::ImagePng(Arc::new(MockPng(vec![1, 2, 3])))));
+        decoder.complete(Ok(sample_image()));
+        let outcomes = bridge.drain(WindowId::from(1), None);
+        assert!(
+            matches!(outcomes.as_slice(), [PasteOutcome::RegularImage(_)]),
+            "the unrelated keyboard image must not inherit the identified request"
+        );
+        assert!(bridge.drain(WindowId::from(1), None).is_empty());
+    }
+
+    #[test]
+    fn cancelled_identified_request_cannot_steal_a_later_keyboard_paste() {
+        let transport = MockTransport::default();
+        let mut bridge = bridge(1, 1);
+        bridge
+            .begin_regular_with_id(&transport, None, noop_waker(), Some(42))
+            .unwrap();
+        bridge.note_input(InputKind::KeyPress);
+        bridge
+            .begin_regular(&transport, None, noop_waker())
+            .unwrap();
+        transport
+            .slot(0)
+            .complete(Ok(PasteContent::Text(Arc::from("stale"))));
+        transport
+            .slot(1)
+            .complete(Ok(PasteContent::Text(Arc::from("keyboard"))));
+        let outcomes = bridge.drain(WindowId::from(1), None);
+        assert!(matches!(outcomes.as_slice(), [
+            PasteOutcome::Requested { request_id: 42, result: egui::ClipboardPasteResult::Cancelled },
+            PasteOutcome::Regular(Ok(text)),
+        ] if text == "keyboard"));
+        assert!(bridge.drain(WindowId::from(1), None).is_empty());
+    }
+
+    #[test]
+    fn identified_results_preserve_provenance_through_text_decode_and_failure() {
+        for image in [false, true] {
+            let transport = MockTransport::default();
+            let decoder = Arc::new(MockDecoder::default());
+            let mut bridge = bridge(1, 1);
+            bridge.set_image_decoder(Some(Arc::clone(&decoder) as Arc<dyn ImagePasteDecoder>));
+            bridge
+                .begin_regular_with_id(&transport, None, noop_waker(), Some(43))
+                .unwrap();
+            if image {
+                transport
+                    .slot(0)
+                    .complete(Ok(PasteContent::ImagePng(Arc::new(MockPng(vec![1, 2, 3])))));
+                assert!(
+                    bridge.drain(WindowId::from(1), None).is_empty(),
+                    "decode is not completion"
+                );
+                decoder.complete(Ok(sample_image()));
+            } else {
+                transport
+                    .slot(0)
+                    .complete(Ok(PasteContent::Text(Arc::from("first\r\nsecond"))));
+            }
+            let outcomes = bridge.drain(WindowId::from(1), None);
+            match outcomes.as_slice() {
+                [
+                    PasteOutcome::Requested {
+                        request_id: 43,
+                        result: egui::ClipboardPasteResult::Image(pasted),
+                    },
+                ] if image => {
+                    assert_eq!(pasted.size, sample_image().size);
+                }
+                [
+                    PasteOutcome::Requested {
+                        request_id: 43,
+                        result: egui::ClipboardPasteResult::Text(text),
+                    },
+                ] if !image => {
+                    assert_eq!(text, "first\nsecond");
+                }
+                other => panic!("lost request provenance: {other:?}"),
+            }
+            assert!(bridge.drain(WindowId::from(1), None).is_empty());
+
+            bridge
+                .begin_regular_with_id(&transport, None, noop_waker(), Some(44))
+                .unwrap();
+            transport
+                .slot(1)
+                .complete(Err(PasteError::new(PasteErrorKind::Absent, "no selection")));
+            let outcomes = bridge.drain(WindowId::from(1), None);
+            assert!(matches!(
+                outcomes.as_slice(),
+                [PasteOutcome::Requested {
+                    request_id: 44,
+                    result: egui::ClipboardPasteResult::Failed,
+                }]
+            ));
+            assert!(bridge.drain(WindowId::from(1), None).is_empty());
+        }
+    }
+
+    #[test]
+    fn identified_request_cancellation_is_terminal_for_input_focus_and_window_changes() {
+        for input in [
+            InputKind::Focus,
+            InputKind::Hide,
+            InputKind::Close,
+            InputKind::Edit,
+        ] {
+            let transport = MockTransport::default();
+            let mut bridge = bridge(1, 1);
+            bridge
+                .begin_regular_with_id(&transport, None, noop_waker(), Some(45))
+                .unwrap();
+            bridge.note_input(input);
+            let outcomes = bridge.drain(WindowId::from(1), None);
+            assert!(
+                matches!(
+                    outcomes.as_slice(),
+                    [PasteOutcome::Requested {
+                        request_id: 45,
+                        result: egui::ClipboardPasteResult::Cancelled,
+                    }]
+                ),
+                "{input:?}: {outcomes:?}"
+            );
+            assert!(bridge.drain(WindowId::from(1), None).is_empty());
+        }
+        let transport = MockTransport::default();
+        let mut bridge = bridge(1, 1);
+        bridge
+            .begin_regular_with_id(&transport, None, noop_waker(), Some(46))
+            .unwrap();
+        let outcomes = bridge.drain(WindowId::from(1), Some(Id::new("different target")));
+        assert!(matches!(
+            outcomes.as_slice(),
+            [PasteOutcome::Requested {
+                request_id: 46,
+                result: egui::ClipboardPasteResult::Cancelled,
+            }]
+        ));
+        bridge
+            .begin_regular_with_id(&transport, None, noop_waker(), Some(47))
+            .unwrap();
+        bridge.set_target_window(WindowId::from(2));
+        let outcomes = bridge.drain(WindowId::from(2), None);
+        assert!(matches!(
+            outcomes.as_slice(),
+            [PasteOutcome::Requested {
+                request_id: 47,
+                result: egui::ClipboardPasteResult::Cancelled,
+            }]
+        ));
+        assert!(bridge.drain(WindowId::from(2), None).is_empty());
     }
 }

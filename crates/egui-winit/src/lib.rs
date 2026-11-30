@@ -773,7 +773,14 @@ impl State {
     /// platforms keep their synchronous compatibility behavior.
     pub fn request_paste(&mut self, window: &Window) {
         self.rebind_clipboard_target(window);
-        self.begin_regular_clipboard_paste();
+        self.begin_regular_clipboard_paste(None);
+    }
+
+    /// Request clipboard content with an application identifier. Completion, including failure
+    /// or cancellation, arrives only as [`egui::Event::PasteCompleted`].
+    pub fn request_paste_with_id(&mut self, window: &Window, request_id: u64) {
+        self.rebind_clipboard_target(window);
+        self.begin_regular_clipboard_paste(Some(request_id));
     }
 
     /// Forward an app-requested cut (`ViewportCommand::RequestCut`) through the normal egui path.
@@ -1515,7 +1522,7 @@ impl State {
 
     /// Start a non-blocking regular-clipboard paste on Wayland, or use the platform's
     /// synchronous compatibility path elsewhere.
-    fn begin_regular_clipboard_paste(&mut self) {
+    fn begin_regular_clipboard_paste(&mut self, request_id: Option<u64>) {
         #[cfg(all(
             feature = "clipboard",
             feature = "wayland",
@@ -1529,10 +1536,11 @@ impl State {
         ))]
         if let Some(transport) = self.clipboard.wayland_transport() {
             let focused = self.focused_widget_id();
-            match self.clipboard_paste.begin_regular(
+            match self.clipboard_paste.begin_regular_with_id(
                 &transport,
                 focused,
                 std::sync::Arc::clone(&self.clipboard_repaint_waker),
+                request_id,
             ) {
                 Ok(()) => {}
                 Err(err) => {
@@ -1541,6 +1549,12 @@ impl State {
                     // regular offer (including `InvalidData` from a stale self-source) is a
                     // failed paste, never a synchronous arboard read on the event path.
                     self.record_clipboard_failure("regular paste request", &err.to_io_error());
+                    if let Some(request_id) = request_id {
+                        self.egui_input.events.push(egui::Event::PasteCompleted {
+                            request_id,
+                            result: egui::ClipboardPasteResult::Failed,
+                        });
+                    }
                 }
             }
             return;
@@ -1562,23 +1576,42 @@ impl State {
             // blocking arboard/data-control read on the Wayland event path.
             self.clipboard_failures = self.clipboard_failures.wrapping_add(1);
             log::warn!("winit Wayland clipboard is unavailable; ignoring paste request");
+            if let Some(request_id) = request_id {
+                self.egui_input.events.push(egui::Event::PasteCompleted {
+                    request_id,
+                    result: egui::ClipboardPasteResult::Failed,
+                });
+            }
             return;
         }
 
         // Non-Wayland platforms retain their existing synchronous clipboard behavior.
-        if let Some(contents) = self.clipboard.get() {
+        let result = if let Some(contents) = self.clipboard.get() {
             let contents = contents.replace("\r\n", "\n");
-            if !contents.is_empty() {
-                self.egui_input.events.push(egui::Event::Paste(contents));
+            if contents.is_empty() {
+                egui::ClipboardPasteResult::Empty
+            } else {
+                egui::ClipboardPasteResult::Text(contents)
             }
         } else if let Some(image) = self.clipboard.get_image() {
-            // No usable text on the clipboard (e.g. an image was copied with
-            // mspaint/Snipping Tool, which never puts a text representation
-            // alongside it) — fall back to an image paste rather than doing
-            // nothing, mirroring `Event::Copy`/`OutputCommand::CopyImage`.
+            egui::ClipboardPasteResult::Image(std::sync::Arc::new(image))
+        } else {
+            egui::ClipboardPasteResult::Empty
+        };
+        if let Some(request_id) = request_id {
             self.egui_input
                 .events
-                .push(egui::Event::PasteImage(std::sync::Arc::new(image)));
+                .push(egui::Event::PasteCompleted { request_id, result });
+        } else {
+            match result {
+                egui::ClipboardPasteResult::Text(text) => {
+                    self.egui_input.events.push(egui::Event::Paste(text))
+                }
+                egui::ClipboardPasteResult::Image(image) => {
+                    self.egui_input.events.push(egui::Event::PasteImage(image))
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1647,6 +1680,11 @@ impl State {
         };
         for outcome in outcomes {
             match outcome {
+                clipboard_bridge::PasteOutcome::Requested { request_id, result } => {
+                    self.egui_input
+                        .events
+                        .push(egui::Event::PasteCompleted { request_id, result });
+                }
                 clipboard_bridge::PasteOutcome::Regular(Ok(text)) => {
                     // A present empty text is a successful read. Preserve egui's existing
                     // no-op-for-empty paste behavior without treating it as absent content.
@@ -3135,7 +3173,7 @@ impl State {
         } else if is_paste_command(self.modifiers, active_key) {
             // On Wayland this only starts a transfer and requests a viewport repaint on
             // completion; it never blocks the event path on the clipboard peer.
-            self.begin_regular_clipboard_paste();
+            self.begin_regular_clipboard_paste(None);
         } else {
             return false;
         }
@@ -4315,6 +4353,8 @@ pub enum ActionRequested {
     Cut,
     Copy,
     Paste,
+    /// An application-owned clipboard request, distinct from keyboard paste events.
+    PasteWithId(u64),
 
     /// Run `App::ui` and paint a frame even while the window is hidden (minimized or occluded).
     ///
@@ -4631,6 +4671,9 @@ fn process_viewport_command(
         }
         ViewportCommand::RequestPaste => {
             actions_requested.push(ActionRequested::Paste);
+        }
+        ViewportCommand::RequestPasteWithId(request_id) => {
+            actions_requested.push(ActionRequested::PasteWithId(request_id));
         }
     }
 }
