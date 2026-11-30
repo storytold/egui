@@ -1444,8 +1444,9 @@ impl GlutinWindowContext {
         let not_current_gl_context = Some(gl_context);
         #[cfg(target_os = "windows")]
         let controller_surface = if logical_root {
-            let attributes = glutin::surface::SurfaceAttributesBuilder::new()
-                .build(NonZeroU32::MIN, NonZeroU32::MIN);
+            let attributes =
+                glutin::surface::SurfaceAttributesBuilder::<glutin::surface::PbufferSurface>::new()
+                    .build(NonZeroU32::MIN, NonZeroU32::MIN);
             // SAFETY: this display owns this config, which supports both window surfaces and pbuffers.
             Some(unsafe { gl_display.create_pbuffer_surface(&gl_config, &attributes)? })
         } else {
@@ -1659,11 +1660,13 @@ impl GlutinWindowContext {
                 surface_error(crate::Error::UnsupportedConfiguration(error.to_string()))
             })?;
             let size = window.inner_size();
-            let attributes = glutin::surface::SurfaceAttributesBuilder::new().build(
-                handle.as_raw(),
-                NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN),
-                NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN),
-            );
+            let attributes =
+                glutin::surface::SurfaceAttributesBuilder::<glutin::surface::WindowSurface>::new()
+                    .build(
+                        handle.as_raw(),
+                        NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN),
+                        NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN),
+                    );
             // SAFETY: this window stays owned alongside the surface, and outlives it.
             let surface = unsafe {
                 self.gl_config
