@@ -222,8 +222,8 @@ impl RenderState {
     /// native adapter selector are respected). `target_format` then picks the render target
     /// format from the selected adapter, because every later surface must accept that format.
     ///
-    /// Selection cannot consider presentation support. Check each later window, e.g. with the
-    /// winit `Painter::check_window_compatibility`, before handing it to the painter.
+    /// Selection cannot consider presentation support. Attach each later window with a check,
+    /// e.g. the winit `Painter::set_window_checked`.
     ///
     /// # Errors
     /// Wgpu initialization may fail due to incompatible hardware or driver for a given config.

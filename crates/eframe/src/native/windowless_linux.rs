@@ -5,8 +5,8 @@
 //! it, and it would take the launcher's activation token. Both renderers are therefore set up from
 //! the event loop's `wl_display` alone, before the app exists and before any document window:
 //!
-//! - wgpu: the device is created with no surface ([`init_wgpu`]); each document window is checked
-//!   against it before use ([`check_wgpu_window`]).
+//! - wgpu: the device is created with no surface ([`init_wgpu`]); each document window is attached
+//!   with a compatibility check ([`attach_wgpu_window`]).
 //! - Glow: an EGL display and config are chosen with no window ([`glow_config`]); the shared
 //!   context is bound with no surface (`EGL_KHR_surfaceless_context`, [`make_current_surfaceless`]).
 //!
@@ -50,7 +50,7 @@ fn wayland_display(event_loop: &ActiveEventLoop) -> crate::Result<RawDisplayHand
 ///
 /// Vulkan: every Wayland compositor accepts `ARGB8888` buffers, which Vulkan's Wayland WSI
 /// exposes as `B8G8R8A8`. wgpu's GL backend offers RGBA surface formats only.
-/// [`check_wgpu_window`] verifies the choice against each real window.
+/// [`attach_wgpu_window`] verifies the choice against each real window.
 #[cfg(feature = "wgpu_no_default_features")]
 fn wgpu_target_format(adapter: &egui_wgpu::wgpu::AdapterInfo) -> egui_wgpu::wgpu::TextureFormat {
     target_format_for_backend(adapter.backend)
@@ -89,17 +89,17 @@ pub(super) fn init_wgpu(
     Ok(())
 }
 
-/// Checks a new document window against the surface-free device before it is used.
+/// Attaches a document window to the surface-free device, checking compatibility first.
 ///
 /// Returns an error for that document, rather than a panic, when the chosen adapter cannot
-/// present to the window in the chosen format.
+/// present to the window in the chosen format; nothing is kept for `viewport_id` then.
 #[cfg(feature = "wgpu_no_default_features")]
-pub(super) fn check_wgpu_window(
-    painter: &egui_wgpu::winit::Painter,
+pub(super) fn attach_wgpu_window(
+    painter: &mut egui_wgpu::winit::Painter,
+    viewport_id: egui::ViewportId,
     window: &std::sync::Arc<winit::window::Window>,
 ) -> crate::Result<()> {
-    painter
-        .check_window_compatibility(std::sync::Arc::clone(window))
+    pollster::block_on(painter.set_window_checked(viewport_id, std::sync::Arc::clone(window)))
         .map_err(crate::Error::from)
 }
 
