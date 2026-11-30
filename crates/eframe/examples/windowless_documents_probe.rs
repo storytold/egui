@@ -39,6 +39,7 @@ mod native {
         saved_text: String,
         open: bool,
         confirm_close: bool,
+        focused: bool,
         rect: Option<egui::Rect>,
     }
 
@@ -51,6 +52,7 @@ mod native {
                 saved_text: String::new(),
                 open: true,
                 confirm_close: false,
+                focused: false,
                 rect: None,
             }
         }
@@ -61,8 +63,14 @@ mod native {
                 "the document must not be embedded in the controller"
             );
             ui.heading(self.title);
-            let changed = ui.text_edit_singleline(&mut self.text).changed();
-            if changed {
+            let editor = ui.text_edit_singleline(&mut self.text);
+            let focused = ui.input(|input| input.focused);
+            if focused && !self.focused {
+                editor.request_focus();
+                eprintln!("fixture keyboard-enter {:?} {}", self.id, self.title);
+            }
+            self.focused = focused;
+            if editor.changed() {
                 eprintln!(
                     "fixture edit {:?}: {} chars (dirty={})",
                     self.id,
@@ -217,6 +225,23 @@ mod native {
         }
     }
 
+    #[cfg(feature = "glow")]
+    #[expect(
+        unsafe_code,
+        reason = "the creation callback owns the current renderer context"
+    )]
+    fn log_gl_renderer(gl: &eframe::glow::Context) {
+        use eframe::glow::{HasContext as _, RENDERER, VERSION};
+        // SAFETY: this runs inside AppCreator while eframe's Glow context is current.
+        let (renderer, version) = unsafe {
+            (
+                gl.get_parameter_string(RENDERER),
+                gl.get_parameter_string(VERSION),
+            )
+        };
+        eprintln!("fixture Glow renderer {renderer}; GL version {version}");
+    }
+
     pub fn run() -> Result<(), Box<dyn core::error::Error>> {
         let mut args = std::env::args().skip(1);
         let renderer = match args.next().as_deref() {
@@ -255,6 +280,10 @@ mod native {
                     "fixture wgpu adapter {} {:?} {:?}",
                     adapter.name, adapter.backend, adapter.device_type
                 );
+            }
+            #[cfg(feature = "glow")]
+            if let Some(gl) = &cc.gl {
+                log_gl_renderer(gl);
             }
             Ok(Box::new(Probe {
                 logical,
