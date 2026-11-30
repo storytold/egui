@@ -1915,7 +1915,7 @@ mod native_fixtures {
                     first_document(),
                     ViewportBuilder::default().with_title("Windowless fixture A").with_inner_size([400.0, 240.0]),
                     |ui, class| {
-                        assert_eq!(class, ViewportClass::Immediate);
+                        assert!(class == ViewportClass::Immediate);
                         let editor = ui.text_edit_singleline(&mut self.text);
                         match phase_at_start {
                             0 => {
