@@ -84,13 +84,13 @@ impl FailedOpens {
     }
 
     pub(super) fn take_pending(&mut self) -> Vec<ViewportOpenFailure> {
-        std::mem::take(&mut self.pending)
+        core::mem::take(&mut self.pending)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, time::Duration};
+    use core::{cell::Cell, time::Duration};
 
     use super::*;
 
@@ -271,7 +271,7 @@ pub(super) fn init_wgpu(
     ))
 }
 
-#[cfg(any(feature = "wgpu_no_default_features", feature = "glow"))]
+#[cfg(feature = "wgpu_no_default_features")]
 pub(super) fn create_document_window(
     ctx: &egui::Context,
     event_loop: &winit::event_loop::ActiveEventLoop,
@@ -343,7 +343,7 @@ pub(super) fn apply_logic_commands(
     let close = commands
         .remove(&ViewportId::ROOT)
         .is_some_and(|commands| commands.contains(&egui::ViewportCommand::Close));
-    for (id, commands) in std::mem::take(commands) {
+    for (id, commands) in core::mem::take(commands) {
         process(id, commands);
     }
     close

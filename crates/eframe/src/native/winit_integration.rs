@@ -171,7 +171,7 @@ pub enum EventResult {
 
     RepaintAt(WindowId, Instant),
 
-    /// Run the controller on its own deadline without manufacturing a native WindowId.
+    /// Run the controller on its own deadline without manufacturing a native `WindowId`.
     RepaintLogicalRootAt(Instant, PassMode),
 
     /// Save, drop child surfaces, and exit even when there is no native Destroyed event.

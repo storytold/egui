@@ -188,10 +188,10 @@ impl<'app> WgpuWinitApp<'app> {
                         event_loop_proxy,
                         failed,
                     );
-                    if let Some(window) = &viewport.window {
-                        if viewport.show_after_first_paint {
-                            window.request_redraw();
-                        }
+                    if let Some(window) = &viewport.window
+                        && viewport.show_after_first_paint
+                    {
+                        window.request_redraw();
                     }
                 }
                 continue;
