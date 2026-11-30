@@ -258,6 +258,10 @@ pub struct State {
     /// Only one touch will be interpreted as pointer at any time.
     pointer_touch_id: Option<u64>,
 
+    /// The mouse buttons held right now, whatever `simulate_touch_screen` says. A move while one is held
+    /// is a drag and always gets a pass; the pointer-move gate only sees moves with none held.
+    held_mouse_buttons: HeldMouseButtons,
+
     #[cfg(feature = "accesskit")]
     pub accesskit: Option<accesskit_winit::Adapter>,
 
@@ -394,6 +398,7 @@ enum OutputClaimOrigins {
     /// No winit Wayland transport is available for this output.
     #[default]
     NotWayland,
+
     /// One captured-or-fallback origin per selected clipboard family.
     #[cfg(all(
         feature = "clipboard",
@@ -415,6 +420,7 @@ enum OutputClaimOrigin {
     /// No winit Wayland transport is available for this output.
     #[default]
     NotWayland,
+
     /// The exact token or permitted fallback to use for this family.
     #[cfg(all(
         feature = "clipboard",
@@ -428,6 +434,7 @@ enum OutputClaimOrigin {
         ),
     ))]
     Ready(winit::platform::wayland::InputOriginToken),
+
     /// The family must fail explicitly without consulting another origin.
     #[cfg(all(
         feature = "clipboard",
@@ -648,6 +655,7 @@ impl State {
 
             simulate_touch_screen: false,
             pointer_touch_id: None,
+            held_mouse_buttons: HeldMouseButtons::default(),
 
             #[cfg(feature = "accesskit")]
             accesskit: None,
@@ -2224,9 +2232,13 @@ impl State {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                let from = self.pointer_pos_in_points;
                 self.on_cursor_moved(window, *position);
+                let repaint = self
+                    .pointer_pos_in_points
+                    .is_none_or(|to| self.pointer_move_needs_repaint(from, to));
                 EventResponse {
-                    repaint: true,
+                    repaint,
                     consumed: self.egui_ctx.egui_is_using_pointer(),
                 }
             }
@@ -2345,6 +2357,8 @@ impl State {
                     // Avoid sticky modifiers when focus is lost (egui clears its own copy too).
                     self.modifiers = egui::Modifiers::default();
                     self.held_keys.clear();
+                    // A release that happens while another window has focus may never reach this one.
+                    self.held_mouse_buttons.clear();
                     #[cfg(target_os = "windows")]
                     self.pressed_processed_physical_keys.clear();
                     #[cfg(all(
@@ -2440,6 +2454,7 @@ impl State {
             WindowEvent::Destroyed => {
                 self.ime_reset.invalidate();
                 self.held_keys.clear();
+                self.held_mouse_buttons.clear();
                 self.modifiers = egui::Modifiers::default();
                 self.egui_input.focused = false;
                 self.egui_input
@@ -2481,10 +2496,15 @@ impl State {
             | WindowEvent::CursorEntered { .. }
             | WindowEvent::Occluded(_)
             | WindowEvent::Resized(_)
-            | WindowEvent::Moved(_)
             | WindowEvent::TouchpadPressure { .. }
             | WindowEvent::CloseRequested => EventResponse {
                 repaint: true,
+                consumed: false,
+            },
+
+            // A move changes nothing egui shows, unless the app says it does.
+            WindowEvent::Moved(_) => EventResponse {
+                repaint: self.egui_ctx.window_move_needs_pass(),
                 consumed: false,
             },
 
@@ -2589,7 +2609,7 @@ impl State {
             // (I can't find a documentation page dedicated to this value.)
             //
             // Keep this defensive code while any supported `winit` build can
-            // still emit IME-processed presses. If a pin drops that behaviour
+            // still emit IME-processed presses. If a pin drops that behavior
             // entirely, `pressed_processed_physical_keys` and this method can
             // be removed.
             //
@@ -2887,6 +2907,30 @@ impl State {
         true
     }
 
+    /// Whether raw mouse motion that [`Self::on_mouse_motion`] sent to egui needs a repaint of its own.
+    ///
+    /// With a held mouse button (a drag), with `simulate_touch_screen`, with the pointer outside the window
+    /// or with no [pointer-move gate](egui::Context::set_pointer_move_gate) it does, as before. Otherwise the
+    /// gate decides, asked with the pointer's current position as both the last and the new one: the
+    /// `CursorMoved` that usually comes with the motion asks it with the real positions. An app that locks the
+    /// pointer and reads [`egui::InputState::pointer`]'s motion lets such moves through in its gate.
+    pub fn mouse_motion_needs_repaint(&self) -> bool {
+        self.pointer_pos_in_points
+            .is_none_or(|pos| self.pointer_move_needs_repaint(Some(pos), pos))
+    }
+
+    /// Whether a pointer move from `from` to `to` needs a repaint: always with a held mouse button or
+    /// `simulate_touch_screen`, else when the app's pointer-move gate (if it set one) says so.
+    fn pointer_move_needs_repaint(&self, from: Option<egui::Pos2>, to: egui::Pos2) -> bool {
+        pointer_move_needs_repaint(
+            &self.egui_ctx,
+            self.viewport_id,
+            self.held_mouse_buttons.any() || self.simulate_touch_screen,
+            from,
+            to,
+        )
+    }
+
     /// Returns `true` when the pointer is currently inside the window.
     pub fn is_pointer_in_window(&self) -> bool {
         self.pointer_pos_in_points.is_some()
@@ -2912,6 +2956,9 @@ impl State {
         state: winit::event::ElementState,
         button: winit::event::MouseButton,
     ) {
+        // Also outside the window: a drag that leaves it keeps the button held.
+        self.held_mouse_buttons
+            .set(button, state == winit::event::ElementState::Pressed);
         if let Some(pos) = self.pointer_pos_in_points
             && let Some(button) = translate_mouse_button(button)
         {
@@ -3183,6 +3230,43 @@ impl State {
         true
     }
 
+    /// Emit the key events for a key going down or up, given the egui key its layout
+    /// produced (if any).
+    ///
+    /// Returns `false` if a press was consumed as a clipboard shortcut.
+    fn key_input(
+        &mut self,
+        physical: winit::keyboard::PhysicalKey,
+        logical_key: Option<egui::Key>,
+        pressed: bool,
+    ) -> bool {
+        // "Logical OR physical key" is a fallback mechanism for keyboard layouts without Latin characters: it lets them
+        // emit events as if the corresponding keys from the Latin layout were pressed. In this case, clipboard shortcuts
+        // are mapped to the physical keys that normally contain C, X, V, etc.
+        // See also: https://github.com/emilk/egui/issues/3653
+        // The physical side of the fallback keeps its pre-`Key::Numpad*` identity: an
+        // unidentified numpad key fell back to its collapsed main-row logical, and
+        // consumers matching that must not start receiving `Numpad*` instead.
+        let (physical_key, fallback_key) = match physical {
+            winit::keyboard::PhysicalKey::Code(keycode) => (
+                key_from_key_code(keycode),
+                logical_fallback_key_from_key_code(keycode),
+            ),
+            winit::keyboard::PhysicalKey::Unidentified(_) => (None, None),
+        };
+        let translated = logical_key.or(fallback_key);
+        if pressed {
+            if self.try_clipboard_shortcut(physical, translated) {
+                return false;
+            }
+
+            let _ = self.press_keyboard_input(physical, physical_key, translated);
+        } else {
+            self.release_keyboard_input(physical);
+        }
+        true
+    }
+
     fn on_keyboard_input(&mut self, event: &winit::event::KeyEvent) {
         let winit::event::KeyEvent {
             // Represents the position of a key independent of the currently active layout.
@@ -3251,19 +3335,8 @@ impl State {
             physical_key
         );
 
-        // "Logical OR physical key" is a fallback mechanism for keyboard layouts without Latin characters: it lets them
-        // emit events as if the corresponding keys from the Latin layout were pressed. In this case, clipboard shortcuts
-        // are mapped to the physical keys that normally contain C, X, V, etc.
-        // See also: https://github.com/emilk/egui/issues/3653
-        let translated = logical_key.or(physical_key);
-        if pressed {
-            if self.try_clipboard_shortcut(event.physical_key, translated) {
-                return;
-            }
-
-            let _ = self.press_keyboard_input(event.physical_key, physical_key, translated);
-        } else {
-            self.release_keyboard_input(event.physical_key);
+        if !self.key_input(event.physical_key, logical_key, pressed) {
+            return;
         }
 
         if let Some(text) = text
@@ -3815,6 +3888,59 @@ fn is_paste_command(modifiers: egui::Modifiers, keycode: egui::Key) -> bool {
         || (cfg!(target_os = "windows") && modifiers.shift && keycode == egui::Key::Insert)
 }
 
+/// Whether a pointer move needs a repaint: always while a button is held (`bypass_gate`), else as the
+/// context's pointer-move gate answers.
+fn pointer_move_needs_repaint(
+    ctx: &egui::Context,
+    viewport_id: ViewportId,
+    bypass_gate: bool,
+    from: Option<egui::Pos2>,
+    to: egui::Pos2,
+) -> bool {
+    bypass_gate || ctx.pointer_move_needs_pass(viewport_id, from, to)
+}
+
+/// The mouse buttons held down: one bit per named button, and a count of the `Other` buttons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HeldMouseButtons {
+    named: u8,
+    other: u16,
+}
+
+impl HeldMouseButtons {
+    fn set(&mut self, button: winit::event::MouseButton, pressed: bool) {
+        use winit::event::MouseButton;
+        let bit = match button {
+            MouseButton::Left => 1,
+            MouseButton::Right => 1 << 1,
+            MouseButton::Middle => 1 << 2,
+            MouseButton::Back => 1 << 3,
+            MouseButton::Forward => 1 << 4,
+            MouseButton::Other(_) => {
+                self.other = if pressed {
+                    self.other.saturating_add(1)
+                } else {
+                    self.other.saturating_sub(1)
+                };
+                return;
+            }
+        };
+        if pressed {
+            self.named |= bit;
+        } else {
+            self.named &= !bit;
+        }
+    }
+
+    fn any(self) -> bool {
+        self.named != 0 || self.other != 0
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 fn translate_mouse_button(button: winit::event::MouseButton) -> Option<egui::PointerButton> {
     match button {
         winit::event::MouseButton::Left => Some(egui::PointerButton::Primary),
@@ -3979,18 +4105,22 @@ fn latin_key(
 }
 
 /// The character of a key that types exactly one.
+// Unused where `latin_key` has no layout to read, except by the tests.
 #[cfg_attr(
-    not(any(
-        target_os = "macos",
-        all(
-            unix,
-            not(target_vendor = "apple"),
-            not(target_os = "android"),
-            not(target_os = "emscripten"),
-            not(target_os = "redox"),
-            any(feature = "x11", feature = "wayland")
-        )
-    )),
+    all(
+        not(test),
+        not(any(
+            target_os = "macos",
+            all(
+                unix,
+                not(target_vendor = "apple"),
+                not(target_os = "android"),
+                not(target_os = "emscripten"),
+                not(target_os = "redox"),
+                any(feature = "x11", feature = "wayland")
+            )
+        ))
+    ),
     expect(dead_code)
 )]
 fn key_char(key: &winit::keyboard::Key) -> Option<char> {
@@ -4138,7 +4268,7 @@ fn key_from_key_code(key: winit::keyboard::KeyCode) -> Option<egui::Key> {
         KeyCode::Escape => Key::Escape,
         KeyCode::Tab => Key::Tab,
         KeyCode::Backspace => Key::Backspace,
-        KeyCode::Enter | KeyCode::NumpadEnter => Key::Enter,
+        KeyCode::Enter => Key::Enter,
 
         KeyCode::Insert => Key::Insert,
         KeyCode::Delete => Key::Delete,
@@ -4154,7 +4284,7 @@ fn key_from_key_code(key: winit::keyboard::KeyCode) -> Option<egui::Key> {
         // KeyCode::Colon => Key::Colon, // NOTE: there is no physical colon key on an american keyboard
         KeyCode::Semicolon => Key::Semicolon,
         KeyCode::Backslash => Key::Backslash,
-        KeyCode::Slash | KeyCode::NumpadDivide => Key::Slash,
+        KeyCode::Slash => Key::Slash,
         KeyCode::BracketLeft => Key::OpenBracket,
         KeyCode::BracketRight => Key::CloseBracket,
         KeyCode::Backquote => Key::Backtick,
@@ -4163,20 +4293,40 @@ fn key_from_key_code(key: winit::keyboard::KeyCode) -> Option<egui::Key> {
         KeyCode::Cut => Key::Cut,
         KeyCode::Copy => Key::Copy,
         KeyCode::Paste => Key::Paste,
-        KeyCode::Minus | KeyCode::NumpadSubtract => Key::Minus,
-        KeyCode::NumpadAdd => Key::Plus,
+        KeyCode::Minus => Key::Minus,
         KeyCode::Equal => Key::Equals,
 
-        KeyCode::Digit0 | KeyCode::Numpad0 => Key::Num0,
-        KeyCode::Digit1 | KeyCode::Numpad1 => Key::Num1,
-        KeyCode::Digit2 | KeyCode::Numpad2 => Key::Num2,
-        KeyCode::Digit3 | KeyCode::Numpad3 => Key::Num3,
-        KeyCode::Digit4 | KeyCode::Numpad4 => Key::Num4,
-        KeyCode::Digit5 | KeyCode::Numpad5 => Key::Num5,
-        KeyCode::Digit6 | KeyCode::Numpad6 => Key::Num6,
-        KeyCode::Digit7 | KeyCode::Numpad7 => Key::Num7,
-        KeyCode::Digit8 | KeyCode::Numpad8 => Key::Num8,
-        KeyCode::Digit9 | KeyCode::Numpad9 => Key::Num9,
+        KeyCode::Digit0 => Key::Num0,
+        KeyCode::Digit1 => Key::Num1,
+        KeyCode::Digit2 => Key::Num2,
+        KeyCode::Digit3 => Key::Num3,
+        KeyCode::Digit4 => Key::Num4,
+        KeyCode::Digit5 => Key::Num5,
+        KeyCode::Digit6 => Key::Num6,
+        KeyCode::Digit7 => Key::Num7,
+        KeyCode::Digit8 => Key::Num8,
+        KeyCode::Digit9 => Key::Num9,
+
+        // Numpad keys keep their physical identity so apps can bind
+        // numpad-specific shortcuts (e.g. Pro Tools' Transport mode).
+        KeyCode::NumpadEnter => Key::NumpadEnter,
+        KeyCode::Numpad0 => Key::Numpad0,
+        KeyCode::Numpad1 => Key::Numpad1,
+        KeyCode::Numpad2 => Key::Numpad2,
+        KeyCode::Numpad3 => Key::Numpad3,
+        KeyCode::Numpad4 => Key::Numpad4,
+        KeyCode::Numpad5 => Key::Numpad5,
+        KeyCode::Numpad6 => Key::Numpad6,
+        KeyCode::Numpad7 => Key::Numpad7,
+        KeyCode::Numpad8 => Key::Numpad8,
+        KeyCode::Numpad9 => Key::Numpad9,
+        KeyCode::NumpadAdd => Key::NumpadAdd,
+        KeyCode::NumpadSubtract => Key::NumpadSubtract,
+        KeyCode::NumpadMultiply => Key::NumpadMultiply,
+        KeyCode::NumpadDivide => Key::NumpadDivide,
+        KeyCode::NumpadDecimal => Key::NumpadDecimal,
+        KeyCode::NumpadComma => Key::NumpadComma,
+        KeyCode::NumpadEqual => Key::NumpadEqual,
 
         KeyCode::KeyA => Key::A,
         KeyCode::KeyB => Key::B,
@@ -4299,6 +4449,40 @@ fn key_from_key_code(key: winit::keyboard::KeyCode) -> Option<egui::Key> {
             return None;
         }
     })
+}
+
+/// The key a physical code contributed to `Event::Key`'s "logical or physical"
+/// fallback before `Key::Numpad*` existed: a numpad key with an unrecognized
+/// logical identity fell back to its collapsed main-row logical (`Numpad1` →
+/// `Num1`, `NumpadEnter` → `Enter`), and the codes nothing mapped to
+/// (`NumpadDecimal`, `NumpadComma`, `NumpadEqual`) stayed unmapped — they get no
+/// new logical alias. `NumpadMultiply` is the exception: `*` has no egui `Key`,
+/// so it falls back to its physical identity like every other code, otherwise no
+/// `Event::Key` would ever fire for it; it is the one numpad key whose logical
+/// `key` is a `Key::Numpad*` variant. `physical_key` still reports the real
+/// `Numpad*` identity for consumers that opt into it.
+fn logical_fallback_key_from_key_code(key: winit::keyboard::KeyCode) -> Option<egui::Key> {
+    use egui::Key;
+    use winit::keyboard::KeyCode;
+
+    match key {
+        KeyCode::NumpadEnter => Some(Key::Enter),
+        KeyCode::NumpadDivide => Some(Key::Slash),
+        KeyCode::NumpadSubtract => Some(Key::Minus),
+        KeyCode::NumpadAdd => Some(Key::Plus),
+        KeyCode::Numpad0 => Some(Key::Num0),
+        KeyCode::Numpad1 => Some(Key::Num1),
+        KeyCode::Numpad2 => Some(Key::Num2),
+        KeyCode::Numpad3 => Some(Key::Num3),
+        KeyCode::Numpad4 => Some(Key::Num4),
+        KeyCode::Numpad5 => Some(Key::Num5),
+        KeyCode::Numpad6 => Some(Key::Num6),
+        KeyCode::Numpad7 => Some(Key::Num7),
+        KeyCode::Numpad8 => Some(Key::Num8),
+        KeyCode::Numpad9 => Some(Key::Num9),
+        KeyCode::NumpadDecimal | KeyCode::NumpadComma | KeyCode::NumpadEqual => None,
+        _ => key_from_key_code(key),
+    }
 }
 
 fn translate_cursor(cursor_icon: egui::CursorIcon) -> Option<winit::window::CursorIcon> {
@@ -5187,6 +5371,112 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
 mod tests {
     use super::*;
 
+    mod pointer_move_gate {
+        use super::*;
+
+        struct NoDisplay;
+
+        impl HasDisplayHandle for NoDisplay {
+            fn display_handle(
+                &self,
+            ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError>
+            {
+                Err(raw_window_handle::HandleError::Unavailable)
+            }
+        }
+
+        /// A `State` whose context has a gate that holds back every move.
+        fn gated_state() -> State {
+            let ctx = egui::Context::default();
+            ctx.set_pointer_move_gate(Some(std::sync::Arc::new(
+                |_: &egui::Context, _: ViewportId, _: Option<egui::Pos2>, _: egui::Pos2| false,
+            )));
+            let mut state = State::new(ctx, ViewportId::ROOT, &NoDisplay, Some(1.0), None, None);
+            state.pointer_pos_in_points = Some(egui::pos2(10.0, 10.0));
+            state
+        }
+
+        fn press(state: &mut State, button: winit::event::MouseButton, pressed: bool) {
+            let element = if pressed {
+                winit::event::ElementState::Pressed
+            } else {
+                winit::event::ElementState::Released
+            };
+            state.on_mouse_button_input(element, button);
+        }
+
+        fn cursor_move_repaints(state: &State) -> bool {
+            state.pointer_move_needs_repaint(Some(egui::pos2(10.0, 10.0)), egui::pos2(11.0, 10.0))
+        }
+
+        #[test]
+        fn a_move_with_no_button_held_follows_the_gate_on_both_paths() {
+            let state = gated_state();
+            assert!(!cursor_move_repaints(&state), "CursorMoved asks the gate");
+            assert!(
+                !state.mouse_motion_needs_repaint(),
+                "raw MouseMotion asks the gate too"
+            );
+        }
+
+        #[test]
+        fn a_drag_bypasses_the_gate_on_both_paths_without_touch_simulation() {
+            use winit::event::MouseButton;
+            let mut state = gated_state();
+            assert!(!state.simulate_touch_screen);
+            press(&mut state, MouseButton::Left, true);
+            assert!(cursor_move_repaints(&state), "CursorMoved while dragging");
+            assert!(
+                state.mouse_motion_needs_repaint(),
+                "raw MouseMotion while dragging"
+            );
+
+            // Two buttons held, one released: still a drag.
+            press(&mut state, MouseButton::Right, true);
+            press(&mut state, MouseButton::Left, false);
+            assert!(cursor_move_repaints(&state), "one of two buttons released");
+            press(&mut state, MouseButton::Right, false);
+            assert!(!cursor_move_repaints(&state), "every button released");
+
+            // The same for a button egui has no name for.
+            press(&mut state, MouseButton::Other(7), true);
+            assert!(state.mouse_motion_needs_repaint(), "an extra button held");
+            press(&mut state, MouseButton::Other(7), false);
+            assert!(
+                !state.mouse_motion_needs_repaint(),
+                "the extra button released"
+            );
+        }
+
+        #[test]
+        fn a_press_outside_the_window_still_counts_as_held() {
+            let mut state = gated_state();
+            state.pointer_pos_in_points = None;
+            press(&mut state, winit::event::MouseButton::Left, true);
+            state.pointer_pos_in_points = Some(egui::pos2(10.0, 10.0));
+            assert!(cursor_move_repaints(&state));
+        }
+
+        #[test]
+        fn without_a_gate_or_with_touch_simulation_every_move_repaints() {
+            let mut state = gated_state();
+            state.simulate_touch_screen = true;
+            assert!(cursor_move_repaints(&state));
+            assert!(state.mouse_motion_needs_repaint());
+
+            state.simulate_touch_screen = false;
+            state.egui_ctx.set_pointer_move_gate(None);
+            assert!(cursor_move_repaints(&state));
+            assert!(state.mouse_motion_needs_repaint());
+
+            state.pointer_pos_in_points = None;
+            assert!(
+                state.mouse_motion_needs_repaint(),
+                "motion with the pointer outside the window keeps its repaint"
+            );
+        }
+    }
+
     #[test]
     fn destroyed_window_resets_ime_cursor_purpose_and_allow_on_every_platform() {
         let mut allow_ime = true;
@@ -5425,5 +5715,93 @@ mod tests {
         let enter_vk = windows_virtual_letter(Some(VK_RETURN));
         assert_eq!(letter_key(enter, enter_vk, false), Some(Key::Enter));
         assert_eq!(letter_key(enter, None, true), Some(Key::Enter));
+    }
+
+    #[test]
+    fn numpad_keys_keep_distinct_physical_keys() {
+        use egui::Key;
+        use winit::keyboard::KeyCode;
+
+        let numpad = [
+            (KeyCode::NumpadEnter, Key::NumpadEnter),
+            (KeyCode::Numpad0, Key::Numpad0),
+            (KeyCode::Numpad1, Key::Numpad1),
+            (KeyCode::Numpad2, Key::Numpad2),
+            (KeyCode::Numpad3, Key::Numpad3),
+            (KeyCode::Numpad4, Key::Numpad4),
+            (KeyCode::Numpad5, Key::Numpad5),
+            (KeyCode::Numpad6, Key::Numpad6),
+            (KeyCode::Numpad7, Key::Numpad7),
+            (KeyCode::Numpad8, Key::Numpad8),
+            (KeyCode::Numpad9, Key::Numpad9),
+            (KeyCode::NumpadAdd, Key::NumpadAdd),
+            (KeyCode::NumpadSubtract, Key::NumpadSubtract),
+            (KeyCode::NumpadMultiply, Key::NumpadMultiply),
+            (KeyCode::NumpadDivide, Key::NumpadDivide),
+            (KeyCode::NumpadDecimal, Key::NumpadDecimal),
+            (KeyCode::NumpadComma, Key::NumpadComma),
+            (KeyCode::NumpadEqual, Key::NumpadEqual),
+        ];
+        for (code, expected) in numpad {
+            assert_eq!(key_from_key_code(code), Some(expected), "physical {code:?}");
+        }
+
+        // Main-row keys still map to the shared logical variants.
+        assert_eq!(key_from_key_code(KeyCode::Enter), Some(Key::Enter));
+        assert_eq!(key_from_key_code(KeyCode::Digit0), Some(Key::Num0));
+        assert_eq!(key_from_key_code(KeyCode::Digit9), Some(Key::Num9));
+        assert_eq!(key_from_key_code(KeyCode::Minus), Some(Key::Minus));
+        assert_eq!(key_from_key_code(KeyCode::Slash), Some(Key::Slash));
+        assert_eq!(key_from_key_code(KeyCode::Equal), Some(Key::Equals));
+    }
+
+    #[test]
+    fn numpad_logical_fallback_keeps_pre_numpad_variants() {
+        use egui::Key;
+        use winit::keyboard::KeyCode;
+
+        // An unrecognized logical key with an identified numpad code emits the
+        // collapsed main-row logical it had before `Key::Numpad*` existed, while
+        // `physical_key` still reports the real numpad identity.
+        let collapsed = [
+            (KeyCode::NumpadEnter, Key::Enter, Key::NumpadEnter),
+            (KeyCode::Numpad0, Key::Num0, Key::Numpad0),
+            (KeyCode::Numpad1, Key::Num1, Key::Numpad1),
+            (KeyCode::Numpad9, Key::Num9, Key::Numpad9),
+            (KeyCode::NumpadDivide, Key::Slash, Key::NumpadDivide),
+            (KeyCode::NumpadSubtract, Key::Minus, Key::NumpadSubtract),
+            (KeyCode::NumpadAdd, Key::Plus, Key::NumpadAdd),
+        ];
+        for (code, logical, physical) in collapsed {
+            assert_eq!(
+                logical_fallback_key_from_key_code(code),
+                Some(logical),
+                "logical fallback {code:?}"
+            );
+            assert_eq!(key_from_key_code(code), Some(physical), "physical {code:?}");
+        }
+
+        // Codes that mapped to nothing stay unmapped — no invented logical alias.
+        for code in [
+            KeyCode::NumpadDecimal,
+            KeyCode::NumpadComma,
+            KeyCode::NumpadEqual,
+        ] {
+            assert_eq!(logical_fallback_key_from_key_code(code), None, "{code:?}");
+        }
+
+        // `NumpadMultiply` is the exception: `*` has no egui `Key`, so nothing
+        // would emit an `Event::Key` for it. Like every other unidentified code
+        // it falls back to its physical identity, on press and release.
+        assert_eq!(
+            logical_fallback_key_from_key_code(KeyCode::NumpadMultiply),
+            Some(Key::NumpadMultiply)
+        );
+
+        // Non-numpad codes still fall back to their (unchanged) physical identity.
+        assert_eq!(
+            logical_fallback_key_from_key_code(KeyCode::KeyC),
+            Some(Key::C)
+        );
     }
 }
