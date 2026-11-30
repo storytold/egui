@@ -1865,11 +1865,19 @@ fn initialize_or_update_viewport<'a>(
 }
 
 #[cfg(all(test, target_os = "linux", feature = "wayland"))]
+#[expect(
+    clippy::print_stderr,
+    reason = "native QA collects only explicit non-secret fixture markers"
+)]
+#[expect(
+    clippy::missing_assert_message,
+    reason = "the fixture's assertions include test names and values"
+)]
 mod native_fixtures {
     use super::*;
     use crate::native::windowless_root::FAILED_SURFACE_FOR_FIXTURE;
 
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use core::sync::atomic::{AtomicU8, Ordering};
     use winit::platform::wayland::EventLoopBuilderExtWayland as _;
 
     fn first_document() -> ViewportId {
@@ -2171,7 +2179,7 @@ mod native_fixtures {
         };
         if logical {
             FAILED_SURFACE_FOR_FIXTURE.with(|selected| {
-                selected.set(Some(ViewportId::from_hash_of("Rejected Candidate")))
+                selected.set(Some(ViewportId::from_hash_of("Rejected Candidate")));
             });
         }
         let mut options = NativeOptions {

@@ -10,7 +10,7 @@
 //! - Glow: an EGL display and config are chosen with no window ([`glow_config`]); the shared
 //!   context is bound with no surface (`EGL_KHR_surfaceless_context`, [`make_current_surfaceless`]).
 //!
-//! X11 and XWayland are rejected explicitly. Nothing here changes the display server, renderer,
+//! X11 and `XWayland` are rejected explicitly. Nothing here changes the display server, renderer,
 //! backend or adapter the caller configured, and nothing falls back to another strategy.
 
 use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
@@ -26,13 +26,13 @@ fn is_supported_display(display: &RawDisplayHandle) -> bool {
     matches!(display, RawDisplayHandle::Wayland(_))
 }
 
-/// The event loop's Wayland display, or an error for any other session (X11, XWayland).
+/// The event loop's Wayland display, or an error for any other session (X11, `XWayland`).
 ///
 /// Decided from the backend winit actually connected to, never from environment variables.
 fn wayland_display(event_loop: &ActiveEventLoop) -> crate::Result<RawDisplayHandle> {
     let display = event_loop
         .display_handle()
-        .map_err(|_| unsupported("the event loop has no display handle"))?
+        .map_err(|err| unsupported(&format!("the event loop has no display handle: {err}")))?
         .as_raw();
     if is_supported_display(&display) {
         Ok(display)
@@ -129,7 +129,12 @@ pub(super) fn glow_config(
     let raw_display = wayland_display(event_loop)?;
     // SAFETY: the Wayland connection belongs to the event loop, which outlives all GL objects.
     let display = unsafe { Display::new(raw_display, DisplayApiPreference::Egl)? };
-    #[allow(clippy::allow_attributes, unreachable_patterns)]
+    #[allow(
+        clippy::allow_attributes,
+        unreachable_patterns,
+        clippy::match_wildcard_for_single_variants,
+        reason = "glutin enables different display backends per target and feature set"
+    )]
     let surfaceless = match &display {
         Display::Egl(egl) => egl.extensions().contains(SURFACELESS_EXTENSION),
         _ => false,
@@ -172,13 +177,23 @@ pub(super) fn make_current_surfaceless(
 
     let not_egl = || unsupported("Glow on Wayland requires an EGL context");
     if let Some(context) = current.as_ref() {
-        #[allow(clippy::allow_attributes, unreachable_patterns)]
+        #[allow(
+            clippy::allow_attributes,
+            unreachable_patterns,
+            clippy::match_wildcard_for_single_variants,
+            reason = "glutin enables different display backends per target and feature set"
+        )]
         match context {
             PossiblyCurrentContext::Egl(context) => context.make_current_surfaceless()?,
             _ => return Err(not_egl()),
         }
     } else if let Some(context) = not_current.take() {
-        #[allow(clippy::allow_attributes, unreachable_patterns)]
+        #[allow(
+            clippy::allow_attributes,
+            unreachable_patterns,
+            clippy::match_wildcard_for_single_variants,
+            reason = "glutin enables different display backends per target and feature set"
+        )]
         let context = match context {
             NotCurrentContext::Egl(context) => context.make_current_surfaceless()?,
             other => {
@@ -197,7 +212,7 @@ mod tests {
 
     #[test]
     fn only_wayland_displays_are_supported() {
-        let wayland = raw_window_handle::WaylandDisplayHandle::new(std::ptr::NonNull::dangling());
+        let wayland = raw_window_handle::WaylandDisplayHandle::new(core::ptr::NonNull::dangling());
         assert!(is_supported_display(&RawDisplayHandle::Wayland(wayland)));
         let xlib = raw_window_handle::XlibDisplayHandle::new(None, 0);
         assert!(!is_supported_display(&RawDisplayHandle::Xlib(xlib)));

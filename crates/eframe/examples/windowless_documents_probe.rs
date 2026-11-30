@@ -4,6 +4,10 @@
     not(target_arch = "wasm32"),
     any(feature = "glow", feature = "wgpu_no_default_features")
 ))]
+#[expect(
+    clippy::print_stderr,
+    reason = "native QA uses these fixture markers without logging user text or token values"
+)]
 mod native {
     use std::{sync::Arc, time::Instant};
 
