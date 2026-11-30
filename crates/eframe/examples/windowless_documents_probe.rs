@@ -56,10 +56,10 @@ mod native {
         }
 
         fn ui(&mut self, ui: &mut egui::Ui, class: ViewportClass, parent: &Context) {
-            assert!(matches!(
-                class,
-                ViewportClass::Immediate | ViewportClass::Deferred
-            ));
+            assert!(
+                matches!(class, ViewportClass::Immediate | ViewportClass::Deferred),
+                "the document must not be embedded in the controller"
+            );
             ui.heading(self.title);
             let changed = ui.text_edit_singleline(&mut self.text).changed();
             if changed {
@@ -120,7 +120,11 @@ mod native {
 
     impl App for Probe {
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame) {
-            assert_eq!(frame.winit_window().is_none(), self.logical);
+            assert_eq!(
+                frame.winit_window().is_none(),
+                self.logical,
+                "root frame handles must match its configured mode"
+            );
             if !self.logical {
                 ui.heading("Ordinary root control");
             }
@@ -239,7 +243,11 @@ mod native {
             _ => None,
         };
         let creator = move |cc: &CreationContext<'_>| -> Result<Box<dyn App>, _> {
-            assert_eq!(cc.winit_window().is_none(), logical);
+            assert_eq!(
+                cc.winit_window().is_none(),
+                logical,
+                "root creation handles must match its configured mode"
+            );
             #[cfg(feature = "wgpu_no_default_features")]
             if let Some(state) = &cc.wgpu_render_state {
                 let adapter = state.adapter.get_info();
