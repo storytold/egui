@@ -728,11 +728,13 @@ impl WgpuWinitRunning<'_> {
         self.integration.pre_update();
         // Immediate children can re-enter the renderer. No shared borrow spans user code.
         let FullOutput {
-            textures_delta,
+            mut textures_delta,
             mut viewport_output,
             ..
         } = self.integration.update(self.app.as_mut(), None, input);
         if self.integration.should_close() {
+            // No child can paint again after the application has accepted shutdown.
+            textures_delta.clear();
             return EventResult::CloseLogicalRoot;
         }
         let mut shared = self.shared.borrow_mut();
