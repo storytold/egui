@@ -91,6 +91,7 @@ struct WinitAppWrapper<T: WinitApp> {
 
     /// Windows we asked to redraw, and when to give up waiting for their `RedrawRequested`.
     windows_redraw_deadlines: HashMap<WindowId, Instant>,
+    logical_root_deadline: super::windowless_root::RootDeadline,
 
     winit_app: T,
     return_result: Result<(), crate::Error>,
@@ -102,6 +103,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         Self {
             windows_next_repaint_times: HashMap::default(),
             windows_redraw_deadlines: HashMap::default(),
+            logical_root_deadline: Default::default(),
             winit_app,
             return_result: Ok(()),
             run_and_return,
@@ -157,6 +159,15 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                         .get(&window_id)
                         .map_or(repaint_time, |last| (*last).min(repaint_time)),
                 );
+                event_result
+            }
+            EventResult::RepaintLogicalRootAt(when) => {
+                self.logical_root_deadline.schedule(when);
+                event_result
+            }
+            EventResult::CloseLogicalRoot => {
+                self.winit_app.save_and_destroy();
+                exit = true;
                 event_result
             }
             EventResult::Save => {
@@ -292,8 +303,9 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             self.windows_next_repaint_times.values(),
             self.windows_redraw_deadlines.values(),
         )
-        .min()
-        .copied();
+        .copied()
+        .chain(self.logical_root_deadline.next())
+        .min();
         event_loop.set_control_flow(match next_repaint_time {
             Some(next_repaint_time) => ControlFlow::WaitUntil(next_repaint_time),
             None => ControlFlow::Wait,
@@ -367,7 +379,11 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
                         || current_pass_nr == cumulative_pass_nr + 1
                     {
                         log::trace!("UserEvent::RequestRepaint scheduling repaint at {when:?}");
-                        if let Some(window_id) =
+                        if viewport_id == egui::ViewportId::ROOT
+                            && self.winit_app.has_logical_root()
+                        {
+                            Ok(EventResult::RepaintLogicalRootAt(when))
+                        } else if let Some(window_id) =
                             self.winit_app.window_id_from_viewport_id(viewport_id)
                         {
                             // Throttle repaints for invisible windows to prevent
@@ -404,6 +420,15 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
         }
 
         self.check_redraw_requests(event_loop);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.logical_root_deadline.take_due(Instant::now()) {
+            event_loop_context::with_event_loop_context(event_loop, || {
+                let result = self.winit_app.run_logical_root(event_loop);
+                self.handle_event_result(event_loop, result);
+            });
+        }
     }
 
     fn window_event(

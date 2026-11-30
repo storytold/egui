@@ -525,6 +525,9 @@ pub enum Error {
     /// Something went wrong in user code when creating the app.
     AppCreation(Box<dyn core::error::Error + Send + Sync>),
 
+    /// A requested native mode is not supported on this platform or renderer.
+    UnsupportedConfiguration(String),
+
     /// An error from [`winit`].
     #[cfg(not(target_arch = "wasm32"))]
     Winit(winit::error::OsError),
@@ -596,6 +599,9 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::AppCreation(err) => write!(f, "app creation error: {err}"),
+            Self::UnsupportedConfiguration(reason) => {
+                write!(f, "unsupported configuration: {reason}")
+            }
 
             #[cfg(not(target_arch = "wasm32"))]
             Self::Winit(err) => {
