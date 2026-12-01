@@ -149,6 +149,64 @@ fn text_edit_harness_with_width(
 }
 
 #[test]
+fn secondary_pointer_preserves_selection_from_keys_clicks_and_drags() {
+    for selection in ["keyboard", "double-click", "drag"] {
+        let (mut harness, char_pos) = text_edit_harness("alpha beta gamma delta");
+        let pos = |index: usize| char_pos.borrow()[index];
+        match selection {
+            "keyboard" => {
+                click(&mut harness, pos(0));
+                for _ in 0..5 {
+                    harness.key_press_modifiers(Modifiers::SHIFT, egui::Key::ArrowRight);
+                    harness.step();
+                }
+            }
+            "double-click" => {
+                click(&mut harness, pos(2));
+                click(&mut harness, pos(2));
+            }
+            _ => {
+                press(&mut harness, pos(0));
+                drag_to(&mut harness, pos(5));
+                release(&mut harness, pos(5));
+            }
+        }
+        assert_eq!(copied_text(&mut harness).as_deref(), Some("alpha"));
+        harness.event(Event::PointerMoved(pos(2)));
+        harness.event(Event::PointerButton {
+            pos: pos(2),
+            button: PointerButton::Secondary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        harness.step();
+        assert_eq!(
+            copied_text(&mut harness).as_deref(),
+            Some("alpha"),
+            "{selection}: secondary press"
+        );
+        drag_to(&mut harness, pos(11));
+        assert_eq!(
+            copied_text(&mut harness).as_deref(),
+            Some("alpha"),
+            "{selection}: secondary drag"
+        );
+        harness.event(Event::PointerButton {
+            pos: pos(11),
+            button: PointerButton::Secondary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        harness.step();
+        assert_eq!(
+            copied_text(&mut harness).as_deref(),
+            Some("alpha"),
+            "{selection}: secondary release"
+        );
+    }
+}
+
+#[test]
 fn double_click_drag_should_select_words_forward() {
     let (mut harness, char_pos) = text_edit_harness("alpha beta gamma delta");
     let pos = |i: usize| char_pos.borrow()[i];
