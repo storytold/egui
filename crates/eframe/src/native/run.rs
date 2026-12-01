@@ -455,6 +455,55 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
     }
 }
 
+// ----------------------------------------------------------------------------
+
+/// The documents a logical (windowless) root still publishes when its app has accepted quitting.
+///
+/// A renderer's teardown calls this once, after [`EventResult::CloseLogicalRoot`], while it
+/// borrows its own state. A document is published once eframe reported its window through
+/// [`crate::ViewportHooks::window_created`], which is exactly when it enters
+/// `viewport_from_window`; rejected candidates never do, and pruned documents already left it
+/// together with their `window_destroyed` call. Taking the entries out of that map makes a repeated
+/// call return nothing, so each document is reported at most once. Returns nothing (and leaves the
+/// map untouched) for an ordinary windowed root or a quit the app did not accept.
+///
+/// The documents come back in `viewport_order`; report them with [`notify_documents_destroyed`]
+/// after releasing the renderer borrow.
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+pub(super) fn take_quit_documents<W, S: core::hash::BuildHasher>(
+    logical_root: bool,
+    quit_accepted: bool,
+    viewport_order: impl IntoIterator<Item = egui::ViewportId>,
+    viewport_from_window: &mut std::collections::HashMap<W, egui::ViewportId, S>,
+) -> Vec<egui::ViewportId> {
+    if !logical_root || !quit_accepted {
+        return Vec::new();
+    }
+    let mut published = std::collections::BTreeSet::new();
+    viewport_from_window.retain(|_, id| {
+        if *id == egui::ViewportId::ROOT {
+            return true;
+        }
+        published.insert(*id);
+        false
+    });
+    viewport_order
+        .into_iter()
+        .filter(|id| *id != egui::ViewportId::ROOT && published.contains(id))
+        .collect()
+}
+
+/// Calls [`crate::ViewportHooks::window_destroyed`] for each document, in order.
+///
+/// Call with no renderer state borrowed, before the app's exit callbacks and before any document
+/// window or surface is dropped, so hooks see the same order as an ordinary document close.
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+pub(super) fn notify_documents_destroyed(documents: Vec<egui::ViewportId>) {
+    for id in documents {
+        super::viewport_hooks::with(|hooks| hooks.window_destroyed(id));
+    }
+}
+
 #[cfg(not(target_os = "ios"))]
 fn run_and_return(event_loop: &mut EventLoop<UserEvent>, winit_app: impl WinitApp) -> Result {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
@@ -658,4 +707,50 @@ pub enum EframePumpStatus {
 
     /// The exit code for the application
     Exit(i32),
+}
+
+#[cfg(test)]
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+mod tests {
+    use std::collections::HashMap;
+
+    use egui::ViewportId;
+
+    use super::take_quit_documents;
+
+    #[test]
+    fn accepted_logical_quit_reports_each_published_document_once() {
+        let red = ViewportId::from_hash_of("red document");
+        let blue = ViewportId::from_hash_of("blue document");
+        let rejected = ViewportId::from_hash_of("rejected candidate");
+        let pruned = ViewportId::from_hash_of("pruned document");
+        let order = [ViewportId::ROOT, red, rejected, blue];
+        // Window keys are opaque to the helper. The rejected candidate never got a window, and a
+        // stale entry for a document that is no longer a viewport must not be reported either.
+        let mut published = HashMap::from([(1_u32, blue), (2, red), (3, pruned)]);
+
+        assert!(
+            take_quit_documents(false, true, order, &mut published).is_empty(),
+            "an ordinary windowed root keeps its shutdown unchanged"
+        );
+        assert!(
+            take_quit_documents(true, false, order, &mut published).is_empty(),
+            "a quit the app has not accepted reports nothing"
+        );
+        assert_eq!(
+            published.len(),
+            3,
+            "unaccepted calls leave the map untouched"
+        );
+
+        assert_eq!(
+            take_quit_documents(true, true, order, &mut published),
+            vec![red, blue],
+            "published documents come back once each, in viewport order"
+        );
+        assert!(
+            take_quit_documents(true, true, order, &mut published).is_empty(),
+            "a repeated teardown reports nothing again"
+        );
+    }
 }

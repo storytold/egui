@@ -696,6 +696,25 @@ impl WgpuWinitRunning<'_> {
     fn save_and_destroy(&mut self) {
         profiling::function_scope!();
 
+        // An accepted logical-root quit skips the pruning pass, so report the documents it still
+        // publishes here, without a shared borrow and before any exit callback or drop.
+        let documents = {
+            let mut shared = self.shared.borrow_mut();
+            let SharedState {
+                viewports,
+                viewport_from_window,
+                failed_opens,
+                ..
+            } = &mut *shared;
+            super::run::take_quit_documents(
+                failed_opens.is_some(),
+                self.integration.should_close(),
+                viewports.keys().copied(),
+                viewport_from_window,
+            )
+        };
+        super::run::notify_documents_destroyed(documents);
+
         self.integration.egui_ctx.on_exit();
         self.save();
 

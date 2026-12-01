@@ -662,6 +662,20 @@ impl WinitApp for GlowWinitApp<'_> {
         if let Some(mut running) = self.running.take() {
             profiling::function_scope!();
 
+            // An accepted logical-root quit skips the pruning pass, so report the documents it
+            // still publishes here, without a glutin borrow and before any exit callback or drop.
+            let documents = {
+                let mut glutin = running.glutin.borrow_mut();
+                let glutin = &mut *glutin;
+                super::run::take_quit_documents(
+                    glutin.failed_opens.is_some(),
+                    running.integration.should_close(),
+                    glutin.viewports.keys().copied(),
+                    &mut glutin.viewport_from_window,
+                )
+            };
+            super::run::notify_documents_destroyed(documents);
+
             running.integration.egui_ctx.on_exit();
             let window = running.glutin.borrow().window_opt(ViewportId::ROOT);
             running
