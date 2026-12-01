@@ -191,6 +191,13 @@ impl PaintStats {
 
     fn add(&mut self, shape: &Shape) {
         match shape {
+            Shape::PaintChunk(shapes) => {
+                self.shapes += AllocInfo::from_slice(shapes);
+                self.shape_vec += AllocInfo::from_slice(shapes);
+                for clipped in shapes.iter() {
+                    self.add(&clipped.shape);
+                }
+            }
             Shape::Vec(shapes) => {
                 // self += PaintStats::from_shapes(&shapes); // TODO(emilk)
                 self.shapes += AllocInfo::from_slice(shapes);

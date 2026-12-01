@@ -209,14 +209,10 @@ pub(crate) fn on_keydown(event: web_sys::KeyboardEvent, runner: &mut AppRunner) 
         query_layout_map: _, // handled by `key_down`
     } = runner.input.keys.key_down(&event);
 
-    if let Some(active_key) = logical_key {
-        let egui_event = egui::Event::Key {
-            key: active_key,
-            physical_key,
-            pressed: true,
-            repeat: false, // egui will fill this in for us!
-            modifiers,
-        };
+    if let Some(active_key) = logical_key
+        && let Some(egui_event) =
+            crate::web_keys::key_event(logical_key, physical_key, true, modifiers)
+    {
         let should_stop_propagation = (runner.web_options.should_stop_propagation)(&egui_event);
         runner.input.raw.events.push(egui_event);
         runner.needs_repaint.repaint_asap();
@@ -301,14 +297,9 @@ pub(crate) fn on_keyup(event: web_sys::KeyboardEvent, runner: &mut AppRunner) {
 
     let (logical_key, physical_key) = runner.input.keys.key_up(&event);
 
-    if let Some(active_key) = logical_key {
-        let egui_event = egui::Event::Key {
-            key: active_key,
-            physical_key,
-            pressed: false,
-            repeat: false,
-            modifiers,
-        };
+    if let Some(egui_event) =
+        crate::web_keys::key_event(logical_key, physical_key, false, modifiers)
+    {
         should_stop_propagation &= (runner.web_options.should_stop_propagation)(&egui_event);
         runner.input.raw.events.push(egui_event);
     }
@@ -515,7 +506,11 @@ fn install_color_scheme_change_event(
                 |_event, runner| {
                     if let Some(theme) = super::system_theme() {
                         runner.input.raw.system_theme = Some(theme);
-                        runner.input.raw.events.push(egui::Event::SystemTheme(theme));
+                        runner
+                            .input
+                            .raw
+                            .events
+                            .push(egui::Event::SystemTheme(theme));
                         runner.needs_repaint.repaint_asap();
                     }
                 },

@@ -1481,12 +1481,22 @@ impl Tessellator {
         clipped_shape: ClippedShape,
         out_primitives: &mut Vec<ClippedPrimitive>,
     ) {
-        let ClippedShape {
-            clip_rect,
-            shape,
-            transform_after_tessellation: transform,
-        } = clipped_shape;
+        self.tessellate_shape_in(
+            clipped_shape.clip_rect,
+            &clipped_shape.shape,
+            clipped_shape.transform_after_tessellation,
+            out_primitives,
+        );
+        drop(clipped_shape); // Preserve the consuming public API and release its paint records.
+    }
 
+    fn tessellate_shape_in(
+        &mut self,
+        clip_rect: Rect,
+        shape: &Shape,
+        transform: TSTransform,
+        out_primitives: &mut Vec<ClippedPrimitive>,
+    ) {
         if !clip_rect.is_positive() {
             return; // skip empty clip rectangles
         }
@@ -1497,19 +1507,25 @@ impl Tessellator {
 
         if let Shape::Vec(shapes) = shape {
             for shape in shapes {
-                self.tessellate_clipped_shape(
-                    ClippedShape {
-                        clip_rect,
-                        shape,
-                        transform_after_tessellation: transform,
-                    },
+                self.tessellate_shape_in(clip_rect, shape, transform, out_primitives);
+            }
+            return;
+        }
+
+        if let Shape::PaintChunk(shapes) = shape {
+            for clipped in shapes.iter() {
+                self.tessellate_shape_in(
+                    clip_rect.intersect(transform * clipped.clip_rect),
+                    &clipped.shape,
+                    transform * clipped.transform_after_tessellation,
                     out_primitives,
                 );
             }
             return;
         }
 
-        if let Shape::Callback(mut callback) = shape {
+        if let Shape::Callback(callback) = shape {
+            let mut callback = callback.clone();
             callback.rect = transform * callback.rect;
             out_primitives.push(ClippedPrimitive {
                 clip_rect,
@@ -1544,7 +1560,7 @@ impl Tessellator {
         if let Primitive::Mesh(out_mesh) = &mut out.primitive {
             if transform == TSTransform::IDENTITY {
                 self.clip_rect = clip_rect;
-                self.tessellate_shape(shape, out_mesh);
+                self.tessellate_shape_ref(shape, out_mesh);
             } else {
                 // Tessellate in the shape's own coordinate space, so that everything lands on the
                 // pixel grid there, and only then move the finished vertices into place.
@@ -1552,7 +1568,7 @@ impl Tessellator {
                 self.clip_rect = transform.inverse() * clip_rect;
 
                 let vertex_start = out_mesh.vertices.len();
-                self.tessellate_shape(shape, out_mesh);
+                self.tessellate_shape_ref(shape, out_mesh);
                 for vertex in &mut out_mesh.vertices[vertex_start..] {
                     vertex.pos = transform * vertex.pos;
                 }
@@ -1564,23 +1580,28 @@ impl Tessellator {
 
     /// Tessellate a single [`Shape`] into a [`Mesh`].
     ///
-    /// This call can panic the given shape is of [`Shape::Vec`] or [`Shape::Callback`].
+    /// This call can panic if the shape needs multiple clips, callbacks, or textures.
     /// For that, use [`Self::tessellate_clipped_shape`] instead.
     /// * `shape`: the shape to tessellate.
     /// * `out`: triangles are appended to this.
     pub fn tessellate_shape(&mut self, shape: Shape, out: &mut Mesh) {
+        self.tessellate_shape_ref(&shape, out);
+        drop(shape); // The public entry point takes ownership; internal replay borrows instead.
+    }
+
+    fn tessellate_shape_ref(&mut self, shape: &Shape, out: &mut Mesh) {
         match shape {
             Shape::Noop => {}
             Shape::Vec(vec) => {
                 for shape in vec {
-                    self.tessellate_shape(shape, out);
+                    self.tessellate_shape_ref(shape, out);
                 }
             }
             Shape::Circle(circle) => {
-                self.tessellate_circle(circle, out);
+                self.tessellate_circle(*circle, out);
             }
             Shape::Ellipse(ellipse) => {
-                self.tessellate_ellipse(ellipse, out);
+                self.tessellate_ellipse(*ellipse, out);
             }
             Shape::Mesh(mesh) => {
                 profiling::scope!("mesh");
@@ -1597,19 +1618,19 @@ impl Tessellator {
                     return;
                 }
 
-                out.append_ref(&mesh);
+                out.append_ref(mesh);
             }
             Shape::LineSegment { points, stroke } => {
-                self.tessellate_line_segment(points, stroke, out);
+                self.tessellate_line_segment(*points, *stroke, out);
             }
             Shape::Path(path_shape) => {
-                self.tessellate_path(&path_shape, out);
+                self.tessellate_path(path_shape, out);
             }
             Shape::Band(band_shape) => {
-                self.tessellate_band(&band_shape, out);
+                self.tessellate_band(band_shape, out);
             }
             Shape::Rect(rect_shape) => {
-                self.tessellate_rect(&rect_shape, out);
+                self.tessellate_rect(rect_shape, out);
             }
             Shape::Text(text_shape) => {
                 if self.options.debug_paint_text_rects {
@@ -1619,12 +1640,15 @@ impl Tessellator {
                         out,
                     );
                 }
-                self.tessellate_text(&text_shape, out);
+                self.tessellate_text(text_shape, out);
             }
             Shape::QuadraticBezier(quadratic_shape) => {
-                self.tessellate_quadratic_bezier(&quadratic_shape, out);
+                self.tessellate_quadratic_bezier(quadratic_shape, out);
             }
-            Shape::CubicBezier(cubic_shape) => self.tessellate_cubic_bezier(&cubic_shape, out),
+            Shape::CubicBezier(cubic_shape) => self.tessellate_cubic_bezier(cubic_shape, out),
+            Shape::PaintChunk(_) => {
+                panic!("Shape::PaintChunk requires tessellate_clipped_shape");
+            }
             Shape::Callback(_) => {
                 panic!("Shape::Callback passed to Tessellator");
             }
@@ -2549,7 +2573,10 @@ impl Tessellator {
         // and allocations that is only worth it for large shapes.
         fn should_parallelize(shape: &Shape) -> bool {
             match shape {
-                Shape::Vec(shapes) => 4 < shapes.len() || shapes.iter().any(should_parallelize),
+                Shape::Vec(shapes) => {
+                    !shapes.iter().any(has_paint_chunk)
+                        && (4 < shapes.len() || shapes.iter().any(should_parallelize))
+                }
 
                 Shape::Path(path_shape) => 32 < path_shape.points.len(),
 
@@ -2558,12 +2585,22 @@ impl Tessellator {
                 Shape::QuadraticBezier(_) | Shape::CubicBezier(_) | Shape::Ellipse(_) => true,
 
                 Shape::Noop
+                | Shape::PaintChunk(_)
                 | Shape::Text(_)
                 | Shape::Circle(_)
                 | Shape::Mesh(_)
                 | Shape::LineSegment { .. }
                 | Shape::Rect(_)
                 | Shape::Callback(_) => false,
+            }
+        }
+
+        // A single Mesh cannot represent the different clips inside a chunk.
+        fn has_paint_chunk(shape: &Shape) -> bool {
+            match shape {
+                Shape::PaintChunk(_) => true,
+                Shape::Vec(shapes) => shapes.iter().any(has_paint_chunk),
+                _ => false,
             }
         }
 
