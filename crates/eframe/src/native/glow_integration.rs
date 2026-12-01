@@ -166,6 +166,13 @@ struct Viewport {
 
     /// The window was created hidden and is shown once the viewport has painted.
     show_after_first_paint: bool,
+
+    /// The transparency last given to winit for the current window, at creation or through
+    /// [`egui::ViewportCommand::Transparent`]. Meaningless while there is no window.
+    ///
+    /// On Wayland, winit turns this into the surface's opaque region, which the compositor applies
+    /// with the next surface commit: for us, the next buffer swap.
+    transparent_hint: bool,
 }
 
 impl Viewport {
@@ -194,14 +201,118 @@ impl Viewport {
             return;
         };
 
+        let commands = core::mem::take(&mut self.deferred_commands);
+        if let Some(transparent) = last_transparent_command(&commands) {
+            self.transparent_hint = transparent;
+        }
         egui_winit::process_viewport_commands(
             egui_ctx,
             &mut self.info,
-            core::mem::take(&mut self.deferred_commands),
+            commands,
             window,
             state,
             &mut self.actions_requested,
         );
+    }
+}
+
+/// The value of the last [`egui::ViewportCommand::Transparent`], which is the one winit keeps.
+fn last_transparent_command(commands: &[egui::ViewportCommand]) -> Option<bool> {
+    commands.iter().rev().find_map(|command| match command {
+        egui::ViewportCommand::Transparent(transparent) => Some(*transparent),
+        _ => None,
+    })
+}
+
+fn is_wayland_window(window: &Window) -> bool {
+    window.window_handle().is_ok_and(|handle| {
+        matches!(
+            handle.as_raw(),
+            raw_window_handle::RawWindowHandle::Wayland(_)
+        )
+    })
+}
+
+/// Set the alpha of every pixel in the default framebuffer to one, keeping its color.
+///
+/// For a window winit declares opaque, so that the buffer we submit is opaque too. Restores the
+/// color mask, scissor test, clear color and draw framebuffer binding it changes, so a paint
+/// callback that left another framebuffer bound still finds it bound.
+#[expect(
+    unsafe_code,
+    reason = "the caller has made the immediate child's GL surface current"
+)]
+fn make_default_framebuffer_opaque(gl: &glow::Context) {
+    use glow::HasContext as _;
+
+    profiling::function_scope!();
+    let version = gl.version();
+    let gl3 = version.major >= 3;
+    let indexed_mask = gl3 && (!version.is_embedded || (version.major, version.minor) >= (3, 2));
+    let framebuffer_target = if gl3 {
+        glow::DRAW_FRAMEBUFFER
+    } else {
+        glow::FRAMEBUFFER
+    };
+    let has_framebuffers = gl3
+        || version.is_embedded
+        || gl
+            .supported_extensions()
+            .contains("GL_ARB_framebuffer_object")
+        || gl
+            .supported_extensions()
+            .contains("GL_EXT_framebuffer_object");
+    // SAFETY: this window's surface and the painter's context are current. Only the default
+    // draw buffer is alpha-cleared, with the temporary state restored before returning.
+    unsafe {
+        let framebuffer = has_framebuffers
+            .then(|| gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING))
+            .flatten();
+        if framebuffer.is_some() {
+            gl.bind_framebuffer(framebuffer_target, None);
+        }
+        let [red, green, blue, alpha] = gl.get_parameter_bool_array(glow::COLOR_WRITEMASK);
+        let scissor_test = gl.is_enabled(glow::SCISSOR_TEST);
+        let discard = gl3 && gl.is_enabled(glow::RASTERIZER_DISCARD);
+        if scissor_test {
+            gl.disable(glow::SCISSOR_TEST);
+        }
+        if discard {
+            gl.disable(glow::RASTERIZER_DISCARD);
+        }
+        if indexed_mask {
+            gl.color_mask_draw_buffer(0, false, false, false, true);
+        } else {
+            gl.color_mask(false, false, false, true);
+        }
+        if gl3 {
+            gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 1.0]);
+        } else {
+            let mut clear_color = [0.0_f32; 4];
+            gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut clear_color);
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.clear_color(
+                clear_color[0],
+                clear_color[1],
+                clear_color[2],
+                clear_color[3],
+            );
+        }
+        if indexed_mask {
+            gl.color_mask_draw_buffer(0, red, green, blue, alpha);
+        } else {
+            gl.color_mask(red, green, blue, alpha);
+        }
+        if discard {
+            gl.enable(glow::RASTERIZER_DISCARD);
+        }
+        if scissor_test {
+            gl.enable(glow::SCISSOR_TEST);
+        }
+        if framebuffer.is_some() {
+            gl.bind_framebuffer(framebuffer_target, framebuffer);
+        }
     }
 }
 
@@ -1523,6 +1634,7 @@ impl GlutinWindowContext {
         }
 
         let mut viewports = OrderedViewportIdMap::default();
+        let transparent_hint = viewport_builder.transparent.unwrap_or(false);
         viewports.insert(
             ViewportId::ROOT,
             Viewport {
@@ -1537,6 +1649,7 @@ impl GlutinWindowContext {
                 window: window.map(Arc::new),
                 egui_winit: None,
                 show_after_first_paint: false,
+                transparent_hint,
             },
         );
 
@@ -1750,6 +1863,7 @@ impl GlutinWindowContext {
         viewport.gl_surface = Some(surface);
         viewport.window = Some(window);
         viewport.show_after_first_paint = visible;
+        viewport.transparent_hint = builder.transparent.unwrap_or(false);
     }
 
     /// Create a surface, window, and winit integration for the viewport, if missing.
@@ -1784,6 +1898,7 @@ impl GlutinWindowContext {
             )?;
             viewport.info = viewport_info;
             viewport.show_after_first_paint = viewport.builder.visible != Some(false);
+            viewport.transparent_hint = viewport.builder.transparent.unwrap_or(false);
             viewport.window.insert(window)
         };
 
@@ -2084,6 +2199,7 @@ fn initialize_or_update_viewport<'a>(
                 egui_winit: None,
                 gl_surface: None,
                 show_after_first_paint: false,
+                transparent_hint: false,
             })
         }
 
@@ -2250,6 +2366,7 @@ fn render_immediate_viewport(
 
     viewport.info.events.clear(); // they should have been processed
 
+    let transparent_hint = viewport.transparent_hint;
     let (Some(egui_winit), Some(window), Some(gl_surface)) = (
         &mut viewport.egui_winit,
         &viewport.window,
@@ -2290,6 +2407,17 @@ fn render_immediate_viewport(
         &clipped_primitives,
         pending_delta,
     );
+
+    // On Wayland, winit declares every window that is not transparent fully opaque. This pass
+    // cleared to transparent black and painted on top of that, so the buffer still has alpha
+    // below one wherever nothing opaque was painted. Some compositors then show stale pixels of
+    // whatever was beneath the window there, so make the buffer as opaque as its declaration.
+    // The swap below commits the opaque region last given to winit, which `transparent_hint`
+    // follows as each command is applied. `Transparent` commands from this pass are applied
+    // after the swap, so like the region they take effect with the next frame.
+    if !transparent_hint && is_wayland_window(window) {
+        make_default_framebuffer_opaque(painter.borrow().gl());
+    }
 
     {
         profiling::scope!("swap_buffers");
@@ -2400,7 +2528,33 @@ fn save_screenshot_and_exit(
 
 #[cfg(test)]
 mod tests {
-    use super::{context_attributes_to_try, create_first_context};
+    use super::{context_attributes_to_try, create_first_context, last_transparent_command};
+    use egui::ViewportCommand;
+
+    #[test]
+    fn last_transparent_command_wins() {
+        assert_eq!(last_transparent_command(&[]), None);
+        assert_eq!(
+            last_transparent_command(&[ViewportCommand::Title("a".to_owned())]),
+            None
+        );
+        assert_eq!(
+            last_transparent_command(&[
+                ViewportCommand::Transparent(true),
+                ViewportCommand::Title("a".to_owned()),
+                ViewportCommand::Transparent(false),
+                ViewportCommand::Visible(true),
+            ]),
+            Some(false)
+        );
+        assert_eq!(
+            last_transparent_command(&[
+                ViewportCommand::Transparent(false),
+                ViewportCommand::Transparent(true),
+            ]),
+            Some(true)
+        );
+    }
 
     #[test]
     fn context_attributes_end_with_compatibility_profile() {
