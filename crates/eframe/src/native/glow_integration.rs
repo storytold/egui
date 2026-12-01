@@ -2076,10 +2076,20 @@ impl GlutinWindowContext {
             self.current_viewport = None;
         }
 
-        // GC old viewports
+        // A windowless declaration may have been rejected before window_created. The
+        // routing map records publication, even while a published window is being recreated.
+        let published_only = self.failed_opens.is_some();
+        let mut published = None::<egui::ViewportIdSet>;
         self.viewports.retain(|id, _| {
             let keep = viewport_output.contains_key(id);
-            if !keep {
+            if !keep
+                && (!published_only
+                    || published
+                        .get_or_insert_with(|| {
+                            self.viewport_from_window.values().copied().collect()
+                        })
+                        .contains(id))
+            {
                 super::viewport_hooks::with(|hooks| hooks.window_destroyed(*id));
             }
             keep

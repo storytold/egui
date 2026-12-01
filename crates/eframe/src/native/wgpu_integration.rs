@@ -825,7 +825,7 @@ impl WgpuWinitRunning<'_> {
             painter,
             viewport_from_window,
             accesskit_activation,
-            true,
+            PruneViewports::PublishedOnly,
         );
         if close_again {
             egui_ctx.request_repaint_of(ViewportId::ROOT);
@@ -1040,6 +1040,7 @@ impl WgpuWinitRunning<'_> {
                 viewport_from_window,
                 accesskit_activation,
                 &viewport_output,
+                false,
             );
         }
 
@@ -1145,7 +1146,7 @@ impl WgpuWinitRunning<'_> {
             painter,
             viewport_from_window,
             accesskit_activation,
-            prune,
+            PruneViewports::windowed(prune),
         );
 
         // Prune dead viewports only from a complete declaration snapshot.
@@ -1705,24 +1706,43 @@ fn render_immediate_viewport(
         painter,
         viewport_from_window,
         accesskit_activation,
-        prune,
+        PruneViewports::windowed(prune),
     );
 }
 
-pub(crate) fn remove_viewports_not_in(
+#[derive(Clone, Copy)]
+enum PruneViewports {
+    Skip,
+    Windowed,
+    PublishedOnly,
+}
+
+impl PruneViewports {
+    fn windowed(prune: bool) -> Self {
+        if prune { Self::Windowed } else { Self::Skip }
+    }
+}
+
+fn remove_viewports_not_in(
     egui_ctx: &egui::Context,
     viewports: &mut Viewports,
     painter: &mut egui_wgpu::winit::Painter,
     viewport_from_window: &mut HashMap<WindowId, ViewportId>,
     accesskit_activation: &mut AccessKitActivation,
     viewport_output: &OrderedViewportIdMap<ViewportOutput>,
+    published_only: bool,
 ) {
     let active_viewports_ids: ViewportIdSet = viewport_output.keys().copied().collect();
-
-    // Prune dead viewports:
+    // The logical root can withdraw an unpublished declaration after a rejected attach.
+    let mut published = None::<ViewportIdSet>;
     viewports.retain(|id, _| {
         let keep = active_viewports_ids.contains(id);
-        if !keep {
+        if !keep
+            && (!published_only
+                || published
+                    .get_or_insert_with(|| viewport_from_window.values().copied().collect())
+                    .contains(id))
+        {
             super::viewport_hooks::with(|hooks| hooks.window_destroyed(*id));
         }
         keep
@@ -1740,7 +1760,7 @@ fn handle_viewport_output(
     painter: &mut egui_wgpu::winit::Painter,
     viewport_from_window: &mut HashMap<WindowId, ViewportId>,
     accesskit_activation: &mut AccessKitActivation,
-    prune: bool,
+    prune: PruneViewports,
 ) {
     for (
         viewport_id,
@@ -1780,7 +1800,7 @@ fn handle_viewport_output(
         }
     }
 
-    if prune {
+    if !matches!(prune, PruneViewports::Skip) {
         remove_viewports_not_in(
             egui_ctx,
             viewports,
@@ -1788,6 +1808,7 @@ fn handle_viewport_output(
             viewport_from_window,
             accesskit_activation,
             viewport_output,
+            matches!(prune, PruneViewports::PublishedOnly),
         );
     }
 }
