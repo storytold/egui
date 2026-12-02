@@ -114,6 +114,9 @@ pub struct Painter {
     depth_texture_view: ViewportIdMap<wgpu::TextureView>,
     msaa_texture_view: ViewportIdMap<wgpu::TextureView>,
     surfaces: ViewportIdMap<SurfaceState>,
+
+    /// [`opaque_alpha_pipeline`], made the first time a surface needs it.
+    opaque_alpha: Option<wgpu::RenderPipeline>,
 }
 
 impl Painter {
@@ -149,6 +152,7 @@ impl Painter {
 
             depth_texture_view: Default::default(),
             surfaces: Default::default(),
+            opaque_alpha: None,
             msaa_texture_view: Default::default(),
         }
     }
@@ -378,9 +382,8 @@ impl Painter {
                 .render_state
                 .as_ref()
                 .expect("install_surface called before render_state initialization");
+            let supported_alpha_modes = surface.get_capabilities(&render_state.adapter).alpha_modes;
             if self.support_transparent_backbuffer {
-                let supported_alpha_modes =
-                    surface.get_capabilities(&render_state.adapter).alpha_modes;
                 // Prefer pre multiplied over post multiplied!
                 if supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
                     wgpu::CompositeAlphaMode::PreMultiplied
@@ -393,10 +396,20 @@ impl Painter {
                     );
                     wgpu::CompositeAlphaMode::Auto
                 }
+            } else if cfg!(windows)
+                && render_state.adapter.get_info().backend == wgpu::Backend::Dx12
+                && supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+            {
+                // A DirectComposition swapchain (`WgpuSetupCreateNew`'s default on Windows). With
+                // an opaque alpha mode DWM may still hand it to the display directly, and the
+                // driver then runs it with a variable refresh rate; premultiplied keeps it composed.
+                // `paint_and_update_textures` clears it opaque, so it looks the same.
+                wgpu::CompositeAlphaMode::PreMultiplied
             } else {
                 wgpu::CompositeAlphaMode::Auto
             }
         };
+        log::debug!("Surface for {viewport_id:?}: alpha mode {alpha_mode:?}");
         // Store the fitted size, so nothing configures the window's own.
         // `render_scale` starts at 1 so that the resize below, which sets it, logs the fit once.
         let (fit_width, fit_height, _) = surface_fit(width, height, self.max_surface_side());
@@ -670,6 +683,15 @@ impl Painter {
         let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
             return vsync_sec;
         };
+        // A surface that is premultiplied only so the compositor takes it (`install_surface`)
+        // stays opaque, as it would be with an opaque alpha mode.
+        let keep_opaque = surface_state.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied
+            && !self.support_transparent_backbuffer;
+        let clear_color = if keep_opaque {
+            [clear_color[0], clear_color[1], clear_color[2], 1.0]
+        } else {
+            clear_color
+        };
 
         let mut encoder =
             render_state
@@ -854,11 +876,28 @@ impl Painter {
             // Forgetting the pass' lifetime means that we are no longer compile-time protected from
             // runtime errors caused by accessing the parent encoder before the render pass is dropped.
             // Since we don't pass it on to the renderer, we should be perfectly safe against this mistake here!
-            renderer.render(
-                &mut render_pass.forget_lifetime(),
-                clipped_primitives,
-                &screen_descriptor,
-            );
+            let mut render_pass = render_pass.forget_lifetime();
+            renderer.render(&mut render_pass, clipped_primitives, &screen_descriptor);
+            // egui's blending keeps the opaque clear's alpha at 1, but a paint callback can write
+            // less, and the compositor would show what is behind the window there.
+            if keep_opaque
+                && clipped_primitives
+                    .iter()
+                    .any(|p| matches!(p.primitive, epaint::Primitive::Callback(_)))
+            {
+                let pipeline = self.opaque_alpha.get_or_insert_with(|| {
+                    opaque_alpha_pipeline(
+                        &render_state.device,
+                        render_state.target_format,
+                        &self.options,
+                    )
+                });
+                let [width, height] = screen_descriptor.size_in_pixels;
+                render_pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+                render_pass.set_pipeline(pipeline);
+                render_pass.draw(0..3, 0..1);
+            }
+            drop(render_pass);
 
             if capture && let Some(capture_state) = &mut self.screen_capture_state {
                 capture_buffer = Some(capture_state.copy_textures(
@@ -932,9 +971,161 @@ impl Painter {
     }
 }
 
+/// A pipeline for egui's render pass that sets alpha to 1 across the viewport and leaves the
+/// colour as it is: one triangle covering the target, writing alpha only.
+fn opaque_alpha_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    options: &RendererOptions,
+) -> wgpu::RenderPipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("egui_opaque_alpha"),
+        source: wgpu::ShaderSource::Wgsl(
+            "@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+            }
+            @fragment fn fs_main() -> @location(0) vec4<f32> {
+                return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            }"
+            .into(),
+        ),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("egui_opaque_alpha"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        // The same attachments as egui's own pipeline (`Renderer::new`), so it fits its pass.
+        depth_stencil: options
+            .depth_stencil_format
+            .map(|format| wgpu::DepthStencilState {
+                format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+        multisample: wgpu::MultisampleState {
+            count: options.msaa_samples.max(1),
+            ..Default::default()
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALPHA,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::surface_fit;
+
+    /// What a paint callback can leave behind (colour with alpha 0) comes out opaque, colour kept.
+    #[test]
+    fn opaque_alpha_makes_every_pixel_opaque_and_keeps_its_colour() {
+        let setup = crate::WgpuSetup::from(crate::WgpuSetupCreateNew::without_display_handle());
+        let instance = pollster::block_on(setup.new_instance());
+        let config = crate::WgpuConfiguration {
+            wgpu_setup: setup,
+            ..Default::default()
+        };
+        let options = crate::RendererOptions::default();
+        let state = pollster::block_on(crate::RenderState::create(
+            &config, &instance, None, options,
+        ))
+        .expect("a wgpu adapter");
+        let (device, queue) = (&state.device, &state.queue);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let size = 64; // 64 pixels × 4 bytes: a row is exactly wgpu's copy alignment.
+        let extent = wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(size * size * 4),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let pipeline = super::opaque_alpha_pipeline(device, format, &options);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.2,
+                            g: 0.6,
+                            b: 0.4,
+                            a: 0.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size * 4),
+                    rows_per_image: None,
+                },
+            },
+            extent,
+        );
+        queue.submit([encoder.finish()]);
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the copy finishes");
+        let pixels = readback
+            .slice(..)
+            .get_mapped_range()
+            .expect("the buffer is mapped");
+        let first = [pixels[0], pixels[1], pixels[2]];
+        assert!(
+            first[1] > first[0] && first[1] > first[2],
+            "the cleared colour survives: {first:?}"
+        );
+        for px in pixels.chunks_exact(4) {
+            assert_eq!(px[3], 255, "every pixel is opaque");
+            assert_eq!(px[..3], first, "the colour is untouched everywhere");
+        }
+    }
 
     #[test]
     fn surface_fit_keeps_windows_within_the_limit() {

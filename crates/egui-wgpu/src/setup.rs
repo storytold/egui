@@ -238,6 +238,16 @@ impl WgpuSetupCreateNew {
     ///
     /// `eframe` 's winit & web integrations will attempt to fill the display handle automatically if it is left empty.
     pub fn without_display_handle() -> Self {
+        let mut backend_options = wgpu::BackendOptions::from_env_or_default();
+        // Windows: DX12 presents through DirectComposition unless `WGPU_DX12_PRESENTATION_SYSTEM`
+        // names another way (`hwnd` for RenderDoc, which can't capture it). A swapchain on the HWND
+        // can skip the compositor, and the GPU driver then treats the window as full screen and
+        // runs it with a variable refresh rate (G-SYNC, FreeSync) even when that is set to full
+        // screen only: every repaint on input swings the refresh rate, and VA and OLED panels
+        // flicker with it (storytold/photocraft#5736). A composed window never skips DWM.
+        if cfg!(windows) && wgpu::Dx12SwapchainKind::from_env().is_none() {
+            backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        }
         Self {
             instance_descriptor: wgpu::InstanceDescriptor {
                 // Add GL backend, primarily because WebGPU is not stable enough yet.
@@ -245,7 +255,7 @@ impl WgpuSetupCreateNew {
                 backends: wgpu::Backends::from_env()
                     .unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL),
                 flags: wgpu::InstanceFlags::from_build_config().with_env(),
-                backend_options: wgpu::BackendOptions::from_env_or_default(),
+                backend_options,
                 memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
                 display: None,
             },
