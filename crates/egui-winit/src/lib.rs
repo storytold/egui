@@ -135,12 +135,12 @@ pub struct State {
     current_cursor_icon: Option<egui::CursorIcon>,
 
     /// Cached `CustomCursor` for the last RGBA bitmap pushed through
-    /// `PlatformOutput::cursor_image`. We dedupe by `Arc::as_ptr` so the
+    /// `PlatformOutput::cursor_image`. We dedupe by `Arc::ptr_eq` so the
     /// integration only re-uploads the bitmap to the OS when the app
-    /// switches sprite, not every frame the cursor moves. `usize` is the
-    /// raw pointer of the source `Arc<[u8]>` — opaque, only used as a
-    /// cache key.
-    current_custom_cursor: Option<(usize, CustomCursor)>,
+    /// switches sprite, not every frame the cursor moves. The source
+    /// `Arc<[u8]>` is held, so its address cannot be reused by a new image
+    /// while it keys the cache.
+    current_custom_cursor: Option<(std::sync::Arc<[u8]>, CustomCursor)>,
 
     clipboard: clipboard::Clipboard,
 
@@ -3644,36 +3644,37 @@ impl State {
         // dropped and we fall through to the icon path — this is the
         // documented fallback for integrations that didn't opt in.
         if let (Some(image), Some(event_loop)) = (cursor_image, event_loop) {
-            let key = std::sync::Arc::as_ptr(&image.rgba).cast::<u8>() as usize;
-            let cached = self
+            // The cached cursor is the one the window shows: every other path that changes the window's cursor drops
+            // the cache first. Setting it again each frame cost Windows a round of cursor calls per frame.
+            if self
                 .current_custom_cursor
                 .as_ref()
-                .filter(|(k, _)| *k == key)
-                .map(|(_, c)| c.clone());
+                .is_some_and(|(shown, _)| std::sync::Arc::ptr_eq(shown, &image.rgba))
+            {
+                return;
+            }
 
-            let custom = match cached {
-                Some(c) => c,
-                None => match winit::window::CustomCursor::from_rgba(
-                    image.rgba.to_vec(),
-                    image.size[0],
-                    image.size[1],
-                    image.hotspot[0],
-                    image.hotspot[1],
-                ) {
-                    Ok(source) => {
-                        let c = event_loop.create_custom_cursor(source);
-                        self.current_custom_cursor = Some((key, c.clone()));
-                        c
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "egui-winit: invalid cursor bitmap, falling back to cursor_icon: {err:?}"
-                        );
-                        self.current_custom_cursor = None;
-                        self.set_cursor_icon_inner(window, cursor_icon);
-                        return;
-                    }
-                },
+            let custom = match winit::window::CustomCursor::from_rgba(
+                image.rgba.to_vec(),
+                image.size[0],
+                image.size[1],
+                image.hotspot[0],
+                image.hotspot[1],
+            ) {
+                Ok(source) => {
+                    let c = event_loop.create_custom_cursor(source);
+                    self.current_custom_cursor =
+                        Some((std::sync::Arc::clone(&image.rgba), c.clone()));
+                    c
+                }
+                Err(err) => {
+                    log::warn!(
+                        "egui-winit: invalid cursor bitmap, falling back to cursor_icon: {err:?}"
+                    );
+                    self.current_custom_cursor = None;
+                    self.set_cursor_icon_inner(window, cursor_icon);
+                    return;
+                }
             };
 
             window.set_cursor_visible(true);
@@ -4795,7 +4796,11 @@ fn process_viewport_command(
                 log::warn!("{command:?}: {err}");
             }
         }
-        ViewportCommand::CursorVisible(v) => window.set_cursor_visible(v),
+        ViewportCommand::CursorVisible(v) => {
+            window.set_cursor_visible(v);
+            // A cursor image is shown again on the next frame, as before it was skipped while unchanged.
+            state.current_custom_cursor = None;
+        }
         ViewportCommand::MousePassthrough(passthrough) => {
             if let Err(err) = window.set_cursor_hittest(!passthrough) {
                 log::warn!("{command:?}: {err}");
