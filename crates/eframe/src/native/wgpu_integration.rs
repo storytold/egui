@@ -1432,6 +1432,7 @@ impl Viewport {
         let _ = event_loop_proxy;
         egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
         self.show_after_first_paint = self.builder.visible != Some(false);
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
         failed.on_document_attached(&window, self.show_after_first_paint);
         windows_id.insert(window.id(), id);
         super::viewport_hooks::with(|hooks| hooks.window_created(id, &window));

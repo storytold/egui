@@ -1867,6 +1867,7 @@ impl GlutinWindowContext {
         state.set_clipboard_shortcuts(self.clipboard_shortcuts);
         #[cfg(feature = "accesskit")]
         state.init_accesskit(event_loop, &window, self.event_loop_proxy.clone());
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
         failed.on_document_attached(&window, visible);
         self.current_viewport = Some(id);
         self.viewport_from_window.insert(window.id(), id);

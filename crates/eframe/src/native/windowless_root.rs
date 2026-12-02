@@ -78,19 +78,18 @@ impl FailedOpens {
 
     /// Call only after native/render resources are attached. Explicitly hidden declarations
     /// leave the token untouched. The compositor alone decides whether to focus the target.
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
     pub(super) fn on_document_attached(
         &mut self,
         window: &winit::window::Window,
         initially_visible: bool,
     ) {
-        #[cfg(all(target_os = "linux", feature = "wayland"))]
         if initially_visible && let Some(token) = self.startup_token.take() {
             use winit::platform::wayland::WindowExtWayland as _;
             if window.activate_with_token(token).is_err() {
                 log::debug!("Wayland startup activation is unavailable for this window");
             }
         }
-        let _ = (window, initially_visible);
     }
 
     /// Prepare a document in local variables; its caller only commits the returned resources
