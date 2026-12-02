@@ -451,6 +451,9 @@ struct ContextImpl {
     /// Asked by an integration whether a pointer move needs a pass ([`Context::set_pointer_move_gate`]).
     pointer_move_gate: Option<PointerMoveGate>,
 
+    /// A move of a window runs no pass by itself ([`Context::set_window_move_needs_pass`]).
+    window_move_skips_pass: bool,
+
     /// A pass whose only input was pointer moves leaves its follow-up repaint to the gate: the viewport and the
     /// pointer's place before and after the moves. [`Context::begin_pass`] asks the gate once the context is unlocked.
     pending_move_check: Option<(ViewportId, Option<Pos2>, Pos2)>,
@@ -2424,6 +2427,23 @@ impl Context {
     /// With no gate (the default) every move needs a pass, as before. `None` removes the gate.
     pub fn set_pointer_move_gate(&self, gate: Option<PointerMoveGate>) {
         self.write(|ctx| ctx.pointer_move_gate = gate);
+    }
+
+    /// For integrations and apps: whether a move of a window, with its size unchanged, needs a pass.
+    ///
+    /// An integration that supports it (egui-winit) requests no repaint for a window move when this is `false`. The
+    /// window's new place is still part of the input ([`crate::ViewportInfo::outer_rect`]), so the next pass sees it.
+    /// Turn it off when nothing the app shows depends on where its windows are between passes: a pass per move is
+    /// then wasted work, and on Windows it slows the system's move loop, so a dragged window trails the pointer.
+    ///
+    /// `true` by default, as before.
+    pub fn set_window_move_needs_pass(&self, needs_pass: bool) {
+        self.write(|ctx| ctx.window_move_skips_pass = !needs_pass);
+    }
+
+    /// Whether a move of a window needs a pass, as set with [`Self::set_window_move_needs_pass`].
+    pub fn window_move_needs_pass(&self) -> bool {
+        self.read(|ctx| !ctx.window_move_skips_pass)
     }
 
     /// Whether a pointer move from `from` to `to` in `viewport`, with no button held, needs a pass: the answer of the
@@ -4579,17 +4599,12 @@ impl Context {
                     let from = PassMark::at(&mark.shapes, layer);
                     Some((
                         layer,
-                        graphics
-                            .get(layer)?
-                            .all_entries()
-                            .skip(from)
-                            // An empty shape paints nothing: a slot no one filled, or an invisible painter's add.
-                            .filter(|shape| !matches!(shape.shape, epaint::Shape::Noop))
-                            .cloned()
-                            .collect(),
+                        crate::pass_records::collect_shapes(
+                            graphics.get(layer)?.all_entries().skip(from),
+                        ),
                     ))
                 })
-                .filter(|(_, shapes): &(LayerId, Vec<ClippedShape>)| !shapes.is_empty())
+                .filter(|(_, shapes)| !shapes.is_empty())
                 .collect();
             shapes.sort_by_key(|(layer, _)| by_layer(layer));
             let this_pass = &viewport.this_pass.widgets;
@@ -4624,12 +4639,7 @@ impl Context {
                     }
                 }
             }
-            crate::PassRecords {
-                shapes,
-                widgets,
-                nodes,
-                parents,
-            }
+            crate::PassRecords::new(shapes, widgets, nodes, parents)
         })
     }
 
@@ -4643,16 +4653,23 @@ impl Context {
             "a paint callback is replayed where it was made"
         );
         let same = shift.is_none();
+        let retain_paint = same && !records.paints_callback();
         self.write(|ctx| {
             let viewport = ctx.viewport();
             for (layer, shapes) in &records.shapes {
                 let list = viewport.graphics.entry(*layer);
-                for shape in shapes {
-                    if same {
-                        list.add(shape.clip_rect, shape.shape.clone());
-                    } else {
-                        let moved = shift.shape(shape);
-                        list.add(moved.clip_rect, moved.shape);
+                if retain_paint {
+                    list.add(
+                        Rect::EVERYTHING,
+                        epaint::Shape::PaintChunk(Arc::clone(shapes)),
+                    );
+                } else {
+                    for shape in shapes.iter() {
+                        list.add_clipped(if same {
+                            shape.clone()
+                        } else {
+                            shift.shape(shape)
+                        });
                     }
                 }
             }
