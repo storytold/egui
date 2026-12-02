@@ -129,6 +129,11 @@ pub struct Viewport {
     /// The window was created hidden and is shown once the viewport has painted.
     show_after_first_paint: bool,
 
+    requested_visible: Option<bool>,
+
+    /// The visibility of a window that was closed to be created again, for its replacement.
+    recreated_visible: Option<bool>,
+
     /// The size and position of a window that was closed to be created again, for its replacement.
     restore_geometry: Option<egui_winit::RecreatedWindowBounds>,
 }
@@ -381,6 +386,8 @@ impl<'app> WgpuWinitApp<'app> {
                 window: Some(window),
                 egui_winit: Some(egui_winit),
                 show_after_first_paint: false,
+                requested_visible: Some(true),
+                recreated_visible: None,
                 restore_geometry: None,
             },
         );
@@ -915,7 +922,18 @@ impl WgpuWinitRunning<'_> {
 
             integration.post_rendering(window);
             if core::mem::take(&mut viewport.show_after_first_paint) {
-                window.set_visible(true);
+                let visible = egui_winit::replacement_window_visibility(
+                    viewport.requested_visible,
+                    None,
+                    viewport.deferred_commands.iter().chain(
+                        viewport_output
+                            .get(&viewport_id)
+                            .into_iter()
+                            .flat_map(|output| &output.commands),
+                    ),
+                ) != Some(false);
+                window.set_visible(visible);
+                viewport.requested_visible = Some(visible);
             }
 
             vsync_secs
@@ -1169,6 +1187,11 @@ impl Viewport {
             &mut self.restore_geometry,
             &self.deferred_commands,
         );
+        self.requested_visible = egui_winit::replacement_window_visibility(
+            self.requested_visible,
+            None,
+            &self.deferred_commands,
+        );
         egui_winit::process_viewport_commands(
             egui_ctx,
             &mut self.info,
@@ -1243,7 +1266,12 @@ impl Viewport {
                 self.egui_winit = Some(egui_winit);
 
                 egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
-                self.show_after_first_paint = self.builder.visible != Some(false);
+                self.show_after_first_paint = self
+                    .recreated_visible
+                    .take()
+                    .or(self.requested_visible)
+                    .or(self.builder.visible)
+                    != Some(false);
                 self.window = Some(window);
             }
             Err(err) => {
@@ -1418,7 +1446,18 @@ fn render_immediate_viewport(
         window,
     );
     if core::mem::take(&mut viewport.show_after_first_paint) {
-        window.set_visible(true);
+        let visible = egui_winit::replacement_window_visibility(
+            viewport.requested_visible,
+            None,
+            viewport.deferred_commands.iter().chain(
+                viewport_output
+                    .get(&ids.this)
+                    .into_iter()
+                    .flat_map(|output| &output.commands),
+            ),
+        ) != Some(false);
+        window.set_visible(visible);
+        viewport.requested_visible = Some(visible);
     }
 
     // As in the regular frame path, an `IMEAllowed` command must take effect before this
@@ -1574,6 +1613,7 @@ fn initialize_or_update_viewport<'a>(
             entry.insert(Viewport {
                 ids,
                 class,
+                requested_visible: Some(builder.visible.unwrap_or(true)),
                 builder,
                 deferred_commands: vec![],
                 info: Default::default(),
@@ -1582,6 +1622,7 @@ fn initialize_or_update_viewport<'a>(
                 window: None,
                 egui_winit: None,
                 show_after_first_paint: false,
+                recreated_visible: None,
                 restore_geometry: None,
             })
         }
@@ -1615,6 +1656,13 @@ fn initialize_or_update_viewport<'a>(
                         &viewport.builder,
                     );
                 }
+                viewport.recreated_visible = viewport.window.as_deref().and_then(|window| {
+                    egui_winit::replacement_window_visibility(
+                        viewport.requested_visible,
+                        window.is_visible(),
+                        viewport.deferred_commands.iter().chain(&delta_commands),
+                    )
+                });
                 viewport.window = None;
                 viewport.egui_winit = None;
                 if let Err(err) = pollster::block_on(painter.set_window(viewport.ids.this, None)) {
