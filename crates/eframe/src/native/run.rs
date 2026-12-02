@@ -126,13 +126,23 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             && let Ok(EventResult::RepaintNow(window_id)) = event_result
         {
             log::trace!("RepaintNow of {window_id:?}");
-            self.windows_next_repaint_times
-                .insert(window_id, Instant::now());
-
+            let painted_at = Instant::now();
             // Fix flickering on Windows, see https://github.com/emilk/egui/pull/2280
             event_result = self
                 .winit_app
                 .run_ui_and_paint(event_loop, window_id, PassMode::Full);
+            // That paint was the window's repaint, and any repaint that was due by then: leave
+            // none of those behind, or `check_redraw_requests` paints the window a second time
+            // with no new input (twice per `WM_SIZE` while the window is resized). A repaint
+            // scheduled for later stays; one the paint asks for comes back in its result or
+            // through the repaint callback.
+            if self
+                .windows_next_repaint_times
+                .get(&window_id)
+                .is_some_and(|due| *due <= painted_at)
+            {
+                self.windows_next_repaint_times.remove(&window_id);
+            }
         }
 
         let combined_result = event_result.map(|event_result| match event_result {
