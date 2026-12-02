@@ -328,11 +328,13 @@ impl RenderState {
     /// backends (native and WebGL), and for a device passed in with [`WgpuSetup::Existing`] until
     /// [`Self::set_device_lost_callback`] is called.
     ///
-    /// The painter leaks the surfaces of a lost device instead of dropping them: wgpu's Vulkan
-    /// backend panics when it drops a surface whose frame was presented after the device was lost. An app that
-    /// sets its own device-lost callback on wgpu-core backends (native and WebGL) must use
-    /// [`Self::set_device_lost_callback`], not [`wgpu::Device::set_device_lost_callback`], or the
-    /// painter drops those surfaces and the panic can still happen.
+    /// The winit painter leaks the surfaces of a lost device instead of dropping them. wgpu's Vulkan
+    /// backend panics when it drops a surface whose frame was presented after the device was lost.
+    ///
+    /// On wgpu-core backends (native and WebGL), an app that sets its own device-lost callback must
+    /// use [`Self::set_device_lost_callback`], not [`wgpu::Device::set_device_lost_callback`].
+    /// Otherwise this flag stays `false`, the winit painter drops those surfaces, and the Vulkan
+    /// backend can still panic.
     pub fn is_device_lost(&self) -> bool {
         self.device_lost.load(Ordering::Acquire)
     }
