@@ -115,6 +115,20 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         event_loop: &ActiveEventLoop,
         event_result: Result<EventResult>,
     ) {
+        self.handle_event_result_inner(
+            event_loop,
+            event_result,
+            #[cfg(target_os = "windows")]
+            false,
+        );
+    }
+
+    fn handle_event_result_inner(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event_result: Result<EventResult>,
+        #[cfg(target_os = "windows")] native_repaint: bool,
+    ) {
         let mut exit = false;
         let mut save = false;
 
@@ -143,6 +157,16 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             {
                 self.windows_next_repaint_times.remove(&window_id);
             }
+        }
+
+        #[cfg(target_os = "windows")]
+        if native_repaint {
+            event_result = paint_due_logical_root_from_native_callback(
+                event_result,
+                &mut self.logical_root_deadline,
+                Instant::now(),
+                || self.winit_app.run_logical_root(event_loop, PassMode::Full),
+            );
         }
 
         let combined_result = event_result.map(|event_result| match event_result {
@@ -451,6 +475,11 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
 
         // Nb: Make sure this guard is dropped after this function returns.
         event_loop_context::with_event_loop_context(event_loop, move || {
+            #[cfg(target_os = "windows")]
+            let native_repaint = matches!(
+                event,
+                winit::event::WindowEvent::Resized(_) | winit::event::WindowEvent::RedrawRequested
+            );
             let event_result = match event {
                 winit::event::WindowEvent::RedrawRequested => {
                     self.windows_redraw_deadlines.remove(&window_id);
@@ -460,8 +489,34 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
                 _ => self.winit_app.window_event(event_loop, window_id, event),
             };
 
-            self.handle_event_result(event_loop, event_result);
+            self.handle_event_result_inner(
+                event_loop,
+                event_result,
+                #[cfg(target_os = "windows")]
+                native_repaint,
+            );
         });
+    }
+}
+
+// During Windows' native move/size loop, WM_SIZE/WM_PAINT can call us but AboutToWait
+// cannot. An immediate child has no native parent to repaint: run its logical root
+// inline, after the renderer has handed off and released its borrow.
+#[cfg(any(target_os = "windows", test))]
+fn paint_due_logical_root_from_native_callback(
+    event_result: Result<EventResult>,
+    deadline: &mut super::windowless_root::RootDeadline,
+    now: Instant,
+    paint: impl FnOnce() -> Result<EventResult>,
+) -> Result<EventResult> {
+    match event_result {
+        Ok(EventResult::RepaintLogicalRootAt(when, PassMode::Full)) if when <= now => {
+            // The full pass also satisfies any already-due root logic. Don't insert an
+            // immediate deadline first: that would overwrite a distinct future full pass.
+            let _ = deadline.take_due(now);
+            paint()
+        }
+        other => other,
     }
 }
 
@@ -726,7 +781,66 @@ mod tests {
 
     use egui::ViewportId;
 
-    use super::take_quit_documents;
+    use super::{Duration, EventResult, Instant, PassMode};
+    use super::{paint_due_logical_root_from_native_callback, take_quit_documents};
+    use crate::native::windowless_root::RootDeadline;
+
+    #[test]
+    fn native_full_document_repaint_runs_inline_and_consumes_only_due_root_work() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let due = || Ok(EventResult::RepaintLogicalRootAt(now, PassMode::Full));
+        let mut deadline = RootDeadline::default();
+        deadline.schedule(now, PassMode::LogicOnly);
+        deadline.schedule(later, PassMode::Full);
+        let mut painted = false;
+        let result = paint_due_logical_root_from_native_callback(due(), &mut deadline, now, || {
+            painted = true;
+            Ok(EventResult::CloseLogicalRoot)
+        });
+        assert!(
+            painted,
+            "the native callback must run the full pass before returning"
+        );
+        assert!(matches!(result, Ok(EventResult::CloseLogicalRoot)));
+        assert_eq!(
+            deadline.take_due(now),
+            None,
+            "no duplicate logic tick is left behind"
+        );
+        assert_eq!(deadline.take_due(later), Some(PassMode::Full));
+
+        deadline.schedule(now, PassMode::Full);
+        let result = paint_due_logical_root_from_native_callback(due(), &mut deadline, now, || {
+            Ok(EventResult::Wait)
+        });
+        assert!(matches!(result, Ok(EventResult::Wait)));
+        assert_eq!(
+            deadline.take_due(now),
+            None,
+            "no duplicate full tick is left behind"
+        );
+    }
+
+    #[test]
+    fn native_logical_repaint_leaves_undue_and_logic_only_work_to_the_scheduler() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let mut deadline = RootDeadline::default();
+        deadline.schedule(now, PassMode::LogicOnly);
+        for (when, mode) in [(later, PassMode::Full), (now, PassMode::LogicOnly)] {
+            let result = paint_due_logical_root_from_native_callback(
+                Ok(EventResult::RepaintLogicalRootAt(when, mode)),
+                &mut deadline,
+                now,
+                || panic!("a non-due or logic-only event must not paint inline"),
+            );
+            assert!(
+                matches!(result, Ok(EventResult::RepaintLogicalRootAt(at, pass)) if at == when && pass == mode)
+            );
+        }
+        assert_eq!(deadline.take_due(now), Some(PassMode::LogicOnly));
+    }
 
     #[test]
     fn accepted_logical_quit_reports_each_published_document_once() {
