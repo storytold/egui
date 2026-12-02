@@ -922,6 +922,26 @@ impl WgpuWinitRunning<'_> {
 
             integration.post_rendering(window);
             if core::mem::take(&mut viewport.show_after_first_paint) {
+                let mut positioning =
+                    egui_winit::take_window_positioning_commands(&mut viewport.deferred_commands);
+                if let Some(output) = viewport_output.get_mut(&viewport_id) {
+                    positioning.extend(egui_winit::take_window_positioning_commands(
+                        &mut output.commands,
+                    ));
+                }
+                egui_winit::RecreatedWindowBounds::update_pending_bounds(
+                    &mut viewport.restore_geometry,
+                    &mut viewport.builder,
+                    &positioning,
+                );
+                egui_winit::process_viewport_commands(
+                    &integration.egui_ctx,
+                    &mut viewport.info,
+                    positioning,
+                    window,
+                    egui_winit,
+                    &mut viewport.actions_requested,
+                );
                 let visible = egui_winit::replacement_window_visibility(
                     viewport.requested_visible,
                     None,
@@ -1183,8 +1203,9 @@ impl Viewport {
             return;
         };
 
-        egui_winit::RecreatedWindowBounds::cancel_pending_resize(
+        egui_winit::RecreatedWindowBounds::update_pending_bounds(
             &mut self.restore_geometry,
+            &mut self.builder,
             &self.deferred_commands,
         );
         self.requested_visible = egui_winit::replacement_window_visibility(
@@ -1266,12 +1287,9 @@ impl Viewport {
                 self.egui_winit = Some(egui_winit);
 
                 egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
-                self.show_after_first_paint = self
-                    .recreated_visible
-                    .take()
-                    .or(self.requested_visible)
-                    .or(self.builder.visible)
-                    != Some(false);
+                self.requested_visible = self.recreated_visible.take().or(self.requested_visible);
+                self.show_after_first_paint =
+                    self.requested_visible.or(self.builder.visible) != Some(false);
                 self.window = Some(window);
             }
             Err(err) => {
@@ -1446,6 +1464,26 @@ fn render_immediate_viewport(
         window,
     );
     if core::mem::take(&mut viewport.show_after_first_paint) {
+        let mut positioning =
+            egui_winit::take_window_positioning_commands(&mut viewport.deferred_commands);
+        if let Some(output) = viewport_output.get_mut(&ids.this) {
+            positioning.extend(egui_winit::take_window_positioning_commands(
+                &mut output.commands,
+            ));
+        }
+        egui_winit::RecreatedWindowBounds::update_pending_bounds(
+            &mut viewport.restore_geometry,
+            &mut viewport.builder,
+            &positioning,
+        );
+        egui_winit::process_viewport_commands(
+            &egui_ctx,
+            &mut viewport.info,
+            positioning,
+            window,
+            egui_winit,
+            &mut viewport.actions_requested,
+        );
         let visible = egui_winit::replacement_window_visibility(
             viewport.requested_visible,
             None,
@@ -1645,10 +1683,9 @@ fn initialize_or_update_viewport<'a>(
                     ids.this,
                     viewport.builder.title
                 );
-                viewport.restore_geometry = viewport
-                    .window
-                    .as_deref()
-                    .and_then(egui_winit::RecreatedWindowBounds::capture);
+                viewport.restore_geometry = viewport.window.as_deref().and_then(|window| {
+                    egui_winit::RecreatedWindowBounds::capture(window, &viewport.info)
+                });
                 if let Some(geometry) = &mut viewport.restore_geometry {
                     geometry.retain_unchanged_geometry(
                         previous_position,
@@ -1657,9 +1694,10 @@ fn initialize_or_update_viewport<'a>(
                     );
                 }
                 viewport.recreated_visible = viewport.window.as_deref().and_then(|window| {
-                    egui_winit::replacement_window_visibility(
+                    egui_winit::recreated_window_visibility(
                         viewport.requested_visible,
                         window.is_visible(),
+                        viewport.show_after_first_paint,
                         viewport.deferred_commands.iter().chain(&delta_commands),
                     )
                 });
