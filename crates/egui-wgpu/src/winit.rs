@@ -12,9 +12,10 @@ use std::sync::Arc;
 struct SurfaceState {
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
-    /// The surface's default configuration, asked for once when the surface is installed: the capability
-    /// query behind it costs milliseconds on some drivers and its answer does not change with the window's size, so a
-    /// resize only puts its own size in.
+
+    /// The surface's default configuration, asked for once when the surface is installed:
+    /// the capability query behind it costs milliseconds on some drivers and its answer
+    /// does not change with the window's size, so a resize only puts its own size in.
     default_config: wgpu::SurfaceConfiguration,
     width: u32,
     height: u32,
