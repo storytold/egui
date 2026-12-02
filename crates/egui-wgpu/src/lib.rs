@@ -131,8 +131,8 @@ pub struct RenderState {
     /// Wgpu device used for rendering, created from the adapter.
     ///
     /// To be told when it is lost, use [`Self::set_device_lost_callback`]:
-    /// [`wgpu::Device::set_device_lost_callback`] replaces the callback that keeps
-    /// [`Self::is_device_lost`] up to date.
+    /// on wgpu-core backends (native and WebGL), [`wgpu::Device::set_device_lost_callback`]
+    /// replaces the callback that keeps [`Self::is_device_lost`] up to date.
     pub device: wgpu::Device,
 
     /// Wgpu queue used for rendering, created from the adapter.
@@ -324,19 +324,33 @@ impl RenderState {
     ///
     /// The device-lost callback that [`Self::create`] installs on a device it creates sets this,
     /// as does every callback installed with [`Self::set_device_lost_callback`]. It stays `false`
-    /// after [`wgpu::Device::set_device_lost_callback`] replaces that callback, and for a device
-    /// passed in with [`WgpuSetup::Existing`] until [`Self::set_device_lost_callback`] is called.
+    /// after [`wgpu::Device::set_device_lost_callback`] replaces that callback on wgpu-core
+    /// backends (native and WebGL), and for a device passed in with [`WgpuSetup::Existing`] until
+    /// [`Self::set_device_lost_callback`] is called.
     ///
-    /// The painter leaks the surfaces of a lost device instead of dropping them: wgpu panics
-    /// when it drops a surface whose frame was presented after the device was lost.
+    /// The painter leaks the surfaces of a lost device instead of dropping them: wgpu's Vulkan
+    /// backend panics when it drops a surface whose frame was presented after the device was lost. An app that
+    /// sets its own device-lost callback on wgpu-core backends (native and WebGL) must use
+    /// [`Self::set_device_lost_callback`], not [`wgpu::Device::set_device_lost_callback`], or the
+    /// painter drops those surfaces and the panic can still happen.
     pub fn is_device_lost(&self) -> bool {
         self.device_lost.load(Ordering::Acquire)
     }
 
     /// Calls `callback` when [`Self::device`] is lost, after setting [`Self::is_device_lost`].
     ///
-    /// Replaces the device's earlier device-lost callback, like
+    /// On wgpu-core backends (native and WebGL), this replaces the device's earlier callback, like
     /// [`wgpu::Device::set_device_lost_callback`].
+    ///
+    /// On wgpu-core backends (native and WebGL), use this method instead of
+    /// [`wgpu::Device::set_device_lost_callback`], which replaces the callback without setting
+    /// [`Self::is_device_lost`]. With a device passed in with [`WgpuSetup::Existing`], call this
+    /// method so that the painter leaks the surfaces of a lost device instead of dropping them.
+    ///
+    /// The flag belongs to this render state and its clones. On wgpu-core backends (native and
+    /// WebGL), a device has one device-lost callback, so when two render states share a device,
+    /// only the one that installed the callback last records the loss. The browser WebGPU backend
+    /// runs every callback registered before the loss.
     pub fn set_device_lost_callback(
         &self,
         callback: impl Fn(wgpu::DeviceLostReason, String) + Send + 'static,
@@ -364,7 +378,7 @@ fn describe_adapters(adapters: &[wgpu::Adapter]) -> String {
     }
 }
 
-/// Specifies which action should be taken as consequence of a surface error.
+/// Specifies which action should be taken as a consequence of a surface error.
 pub enum SurfaceErrorAction {
     /// Do nothing and skip the current frame.
     SkipFrame,
@@ -498,7 +512,7 @@ pub fn preferred_framebuffer_format(
         .ok_or(WgpuError::NoSurfaceFormatsAvailable)
 }
 
-/// Take's epi's depth/stencil bits and returns the corresponding wgpu format.
+/// Takes epi's depth/stencil bits and returns the corresponding wgpu format.
 pub fn depth_format_from_bits(depth_buffer: u8, stencil_buffer: u8) -> Option<wgpu::TextureFormat> {
     match (depth_buffer, stencil_buffer) {
         (0, 8) => Some(wgpu::TextureFormat::Stencil8),

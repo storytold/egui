@@ -69,6 +69,9 @@ pub fn surface_fit(width: u32, height: u32, max_side: u32) -> (u32, u32, f32) {
 /// and wgpu's Vulkan backend panics when that surface is dropped (`Trying to destroy a
 /// SwapchainAcquireSemaphore that is still in use by a SurfaceTexture`,
 /// <https://github.com/gfx-rs/wgpu/issues/9277>).
+///
+/// Remove the leak once the oldest `wgpu` release this crate supports includes the fix for
+/// wgpu#9277 (wgpu 30.0.2 does not).
 fn remove_surfaces<T>(
     surfaces: &mut ViewportIdMap<T>,
     mut remove: impl FnMut(ViewportId) -> bool,
