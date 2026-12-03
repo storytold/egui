@@ -158,6 +158,11 @@ struct Viewport {
     /// None for immediate viewports.
     viewport_ui_cb: Option<Arc<DeferredViewportUiCallback>>,
 
+    /// What eframe reported to [`crate::ViewportHooks::window_attached`] for `window`.
+    ///
+    /// Declared before `window` so that dropping the viewport reports the detach first.
+    window_attachment: Option<super::viewport_hooks::WindowAttachment>,
+
     // These three live and die together.
     // TODO(emilk): clump them together into one struct!
     gl_surface: Option<glutin::surface::Surface<glutin::surface::WindowSurface>>,
@@ -668,17 +673,24 @@ impl WinitApp for GlowWinitApp<'_> {
 
             // An accepted logical-root quit skips the pruning pass, so report the documents it
             // still publishes here, without a glutin borrow and before any exit callback or drop.
-            let documents = {
+            let (documents, detached) = {
                 let mut glutin = running.glutin.borrow_mut();
                 let glutin = &mut *glutin;
-                super::run::take_quit_documents(
+                let documents = super::run::take_quit_documents(
                     glutin.failed_opens.is_some(),
                     running.integration.should_close(),
                     glutin.viewports.keys().copied(),
                     &mut glutin.viewport_from_window,
-                )
+                );
+                let detached: Vec<_> = documents
+                    .iter()
+                    .filter_map(|id| glutin.viewports.get_mut(id)?.window_attachment.take())
+                    .collect();
+                (documents, detached)
             };
             super::run::notify_documents_destroyed(documents);
+            // Report their detaches too, in the same order.
+            drop(detached);
 
             running.integration.egui_ctx.on_exit();
             let window = running.glutin.borrow().window_opt(ViewportId::ROOT);
@@ -1658,6 +1670,7 @@ impl GlutinWindowContext {
                 info: viewport_info,
                 actions_requested: Default::default(),
                 viewport_ui_cb: None,
+                window_attachment: None,
                 gl_surface: None,
                 window: window.map(Arc::new),
                 egui_winit: None,
@@ -1878,6 +1891,11 @@ impl GlutinWindowContext {
         viewport.window = Some(window);
         viewport.show_after_first_paint = visible;
         viewport.transparent_hint = builder.transparent.unwrap_or(false);
+        super::viewport_hooks::sync_window(
+            &mut viewport.window_attachment,
+            id,
+            viewport.window.as_ref(),
+        );
     }
 
     /// Create a surface, window, and winit integration for the viewport, if missing.
@@ -2007,13 +2025,21 @@ impl GlutinWindowContext {
         }
         self.window_from_viewport.insert(viewport_id, window.id());
 
+        // The window now has its surface and routing; this is a no-op unless the window is new.
+        super::viewport_hooks::sync_window(
+            &mut viewport.window_attachment,
+            viewport_id,
+            viewport.window.as_ref(),
+        );
+
         Ok(())
     }
 
     /// only applies for android. but we basically drop surface + window and make context not current
     fn on_suspend(&mut self) -> Result {
         log::debug!("received suspend event. dropping window and surface");
-        for viewport in self.viewports.values_mut() {
+        for (id, viewport) in &mut self.viewports {
+            super::viewport_hooks::sync_window(&mut viewport.window_attachment, *id, None);
             viewport.gl_surface = None;
             viewport.window = None;
         }
@@ -2219,6 +2245,7 @@ fn initialize_or_update_viewport<'a>(
                 info: Default::default(),
                 actions_requested: Default::default(),
                 viewport_ui_cb,
+                window_attachment: None,
                 window: None,
                 egui_winit: None,
                 gl_surface: None,
@@ -2243,6 +2270,7 @@ fn initialize_or_update_viewport<'a>(
                     ids.this,
                     viewport.builder.title
                 );
+                super::viewport_hooks::sync_window(&mut viewport.window_attachment, ids.this, None);
                 viewport.window = None;
                 viewport.egui_winit = None;
                 viewport.gl_surface = None;

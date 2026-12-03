@@ -125,6 +125,11 @@ pub struct Viewport {
     /// `None` for sync viewports.
     viewport_ui_cb: Option<Arc<DeferredViewportUiCallback>>,
 
+    /// What eframe reported to [`crate::ViewportHooks::window_attached`] for `window`.
+    ///
+    /// Declared before `window` so that dropping the viewport reports the detach first.
+    window_attachment: Option<super::viewport_hooks::WindowAttachment>,
+
     /// Window surface state that's initialized when the app starts running via a Resumed event
     /// and on Android will also be destroyed if the application is paused.
     window: Option<Arc<Window>>,
@@ -425,11 +430,19 @@ impl<'app> WgpuWinitApp<'app> {
                 info: viewport_info,
                 actions_requested: Default::default(),
                 viewport_ui_cb: None,
+                window_attachment: None,
                 window,
                 egui_winit,
                 show_after_first_paint: false,
             },
         );
+        if let Some(root) = viewports.get_mut(&ViewportId::ROOT) {
+            super::viewport_hooks::sync_window(
+                &mut root.window_attachment,
+                ViewportId::ROOT,
+                root.window.as_ref(),
+            );
+        }
 
         let shared = Rc::new(RefCell::new(SharedState {
             egui_ctx,
@@ -703,7 +716,7 @@ impl WgpuWinitRunning<'_> {
 
         // An accepted logical-root quit skips the pruning pass, so report the documents it still
         // publishes here, without a shared borrow and before any exit callback or drop.
-        let documents = {
+        let (documents, detached) = {
             let mut shared = self.shared.borrow_mut();
             let SharedState {
                 viewports,
@@ -711,14 +724,21 @@ impl WgpuWinitRunning<'_> {
                 failed_opens,
                 ..
             } = &mut *shared;
-            super::run::take_quit_documents(
+            let documents = super::run::take_quit_documents(
                 failed_opens.is_some(),
                 self.integration.should_close(),
                 viewports.keys().copied(),
                 viewport_from_window,
-            )
+            );
+            let detached: Vec<_> = documents
+                .iter()
+                .filter_map(|id| viewports.get_mut(id)?.window_attachment.take())
+                .collect();
+            (documents, detached)
         };
         super::run::notify_documents_destroyed(documents);
+        // Report their detaches too, in the same order.
+        drop(detached);
 
         self.integration.egui_ctx.on_exit();
         self.save();
@@ -1445,6 +1465,7 @@ impl Viewport {
         super::viewport_hooks::with(|hooks| hooks.window_created(id, &window));
         self.window = Some(window);
         self.egui_winit = Some(state);
+        super::viewport_hooks::sync_window(&mut self.window_attachment, id, self.window.as_ref());
     }
 
     fn initialize_window(
@@ -1498,6 +1519,11 @@ impl Viewport {
                 egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
                 self.show_after_first_paint = self.builder.visible != Some(false);
                 self.window = Some(window);
+                super::viewport_hooks::sync_window(
+                    &mut self.window_attachment,
+                    viewport_id,
+                    self.window.as_ref(),
+                );
             }
             Err(err) => {
                 log::error!("Failed to create window: {err}");
@@ -1903,6 +1929,7 @@ fn initialize_or_update_viewport<'a>(
                 info: Default::default(),
                 actions_requested: Vec::new(),
                 viewport_ui_cb,
+                window_attachment: None,
                 window: None,
                 egui_winit: None,
                 show_after_first_paint: false,
@@ -1924,6 +1951,11 @@ fn initialize_or_update_viewport<'a>(
                     "Recreating window for viewport {:?} ({:?})",
                     ids.this,
                     viewport.builder.title
+                );
+                super::viewport_hooks::sync_window(
+                    &mut viewport.window_attachment,
+                    viewport.ids.this,
+                    None,
                 );
                 viewport.window = None;
                 viewport.egui_winit = None;
@@ -2024,11 +2056,42 @@ mod native_fixtures {
         // 3: edit the first after the failure, 4: success.
         phase: AtomicU8,
         created: Mutex<Vec<(ViewportId, WindowId)>>,
+        attached: Mutex<Vec<crate::ViewportWindowKey>>,
+        detached: Mutex<Vec<crate::ViewportWindowKey>>,
+        live: Mutex<HashMap<ViewportId, (crate::ViewportWindowKey, std::sync::Weak<Window>)>>,
+    }
+
+    impl Observations {
+        /// What an app does at dialog time: the live window of `id`, from its own registry.
+        fn attached_window(
+            &self,
+            id: ViewportId,
+        ) -> Option<(crate::ViewportWindowKey, Arc<Window>)> {
+            let live = self.live.lock();
+            let (key, window) = live.get(&id)?;
+            Some((*key, window.upgrade()?))
+        }
     }
 
     impl crate::ViewportHooks for Observations {
         fn window_created(&self, id: ViewportId, window: &Window) {
             self.created.lock().push((id, window.id()));
+        }
+
+        fn window_attached(&self, key: crate::ViewportWindowKey, window: std::sync::Weak<Window>) {
+            self.attached.lock().push(key);
+            self.live.lock().insert(key.viewport_id(), (key, window));
+        }
+
+        fn window_detached(&self, key: crate::ViewportWindowKey) {
+            self.detached.lock().push(key);
+            let mut live = self.live.lock();
+            if live
+                .get(&key.viewport_id())
+                .is_some_and(|(live, _)| *live == key)
+            {
+                live.remove(&key.viewport_id());
+            }
         }
 
         fn raw_input(&self, _ctx: &egui::Context, input: &mut egui::RawInput) {
@@ -2072,6 +2135,15 @@ mod native_fixtures {
                             .with_inner_size([400.0, 240.0]),
                         |ui, class| {
                             assert!(class == ViewportClass::Immediate);
+                            // The document's UI pass can resolve its own native window, as a
+                            // Save As would to parent its dialog, with no eframe borrow held.
+                            let (key, window) = self
+                                .observed
+                                .attached_window(first_document())
+                                .expect("the document is attached before its first UI pass");
+                            assert_eq!(key.window_id(), window.id());
+                            assert!(window.window_handle().is_ok());
+                            drop(window);
                             let editor = ui.text_edit_singleline(&mut self.text);
                             match phase_at_start {
                                 0 => {
@@ -2192,6 +2264,20 @@ mod native_fixtures {
                 ViewportId::ROOT
             }
         );
+        let attached = observed.attached.lock();
+        assert_eq!(
+            attached.len(),
+            1,
+            "only the surviving window attaches, never the failed one: {attached:?}"
+        );
+        assert_eq!(attached[0].viewport_id(), created[0].0);
+        assert_eq!(attached[0].window_id(), created[0].1);
+        assert_eq!(
+            *observed.detached.lock(),
+            *attached,
+            "detached exactly once, with the same key, by shutdown"
+        );
+        assert!(observed.live.lock().is_empty());
         eprintln!("{mode} retained {:?} and exited cleanly", created[0]);
         Ok(())
     }
