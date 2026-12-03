@@ -2291,6 +2291,7 @@ mod native_fixtures {
         eprintln!("{mode} retained {:?} and exited cleanly", created[0]);
         Ok(())
     }
+
     fn lease_document() -> ViewportId {
         ViewportId::from_hash_of("windowless lease fixture")
     }

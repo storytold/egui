@@ -131,6 +131,7 @@ impl AttachedWindow for Window {
 /// The receiver of attach and detach notifications. Only [`ViewportHooks`] outside of tests.
 pub(crate) trait AttachmentHooks<W> {
     fn attached(&self, key: ViewportWindowKey, window: Weak<W>);
+
     fn detached(&self, key: ViewportWindowKey);
 }
 
