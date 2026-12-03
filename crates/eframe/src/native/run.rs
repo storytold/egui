@@ -91,6 +91,7 @@ struct WinitAppWrapper<T: WinitApp> {
 
     /// Windows we asked to redraw, and when to give up waiting for their `RedrawRequested`.
     windows_redraw_deadlines: HashMap<WindowId, Instant>,
+    logical_root_deadline: super::windowless_root::RootDeadline,
 
     /// Windows a `RepaintNow` just painted (a resize, on Windows) and the inner size they were painted at, until their
     /// next event: the `RedrawRequested` of the `WM_PAINT` that follows shows nothing new.
@@ -106,6 +107,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         Self {
             windows_next_repaint_times: HashMap::default(),
             windows_redraw_deadlines: HashMap::default(),
+            logical_root_deadline: Default::default(),
             windows_painted_now: HashMap::default(),
             winit_app,
             return_result: Ok(()),
@@ -117,6 +119,20 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         &mut self,
         event_loop: &ActiveEventLoop,
         event_result: Result<EventResult>,
+    ) {
+        self.handle_event_result_inner(
+            event_loop,
+            event_result,
+            #[cfg(target_os = "windows")]
+            false,
+        );
+    }
+
+    fn handle_event_result_inner(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event_result: Result<EventResult>,
+        #[cfg(target_os = "windows")] native_repaint: bool,
     ) {
         let mut exit = false;
         let mut save = false;
@@ -152,6 +168,16 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             }
         }
 
+        #[cfg(target_os = "windows")]
+        if native_repaint {
+            event_result = paint_due_logical_root_from_native_callback(
+                event_result,
+                &mut self.logical_root_deadline,
+                Instant::now(),
+                || self.winit_app.run_logical_root(event_loop, PassMode::Full),
+            );
+        }
+
         let combined_result = event_result.map(|event_result| match event_result {
             EventResult::Wait => {
                 event_loop.set_control_flow(ControlFlow::Wait);
@@ -176,6 +202,15 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                         .get(&window_id)
                         .map_or(repaint_time, |last| (*last).min(repaint_time)),
                 );
+                event_result
+            }
+            EventResult::RepaintLogicalRootAt(when, mode) => {
+                self.logical_root_deadline.schedule(when, mode);
+                event_result
+            }
+            EventResult::CloseLogicalRoot => {
+                self.winit_app.save_and_destroy();
+                exit = true;
                 event_result
             }
             EventResult::Save => {
@@ -236,6 +271,12 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             .window(window_id)
             .map(|window| window.inner_size());
         if !asked && !due && painted_at.is_some() && painted_at == size {
+            #[cfg(target_os = "windows")]
+            return Ok(after_skipping_document_redraw(
+                &self.logical_root_deadline,
+                Instant::now(),
+            ));
+            #[cfg(not(target_os = "windows"))]
             return Ok(EventResult::Wait);
         }
         self.winit_app
@@ -328,12 +369,15 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         // `ControlFlow::Poll` set earlier was never undone once the last timed
         // repaint had been consumed, leaving the loop spinning.
         // See https://github.com/emilk/egui/issues/8326.
-        let next_repaint_time = core::iter::chain(
+        let window_repaint_times = core::iter::chain(
             self.windows_next_repaint_times.values(),
             self.windows_redraw_deadlines.values(),
+        );
+        let next_repaint_time = core::iter::chain(
+            window_repaint_times.copied(),
+            self.logical_root_deadline.next(),
         )
-        .min()
-        .copied();
+        .min();
         event_loop.set_control_flow(match next_repaint_time {
             Some(next_repaint_time) => ControlFlow::WaitUntil(next_repaint_time),
             None => ControlFlow::Wait,
@@ -407,7 +451,11 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
                         || current_pass_nr == cumulative_pass_nr + 1
                     {
                         log::trace!("UserEvent::RequestRepaint scheduling repaint at {when:?}");
-                        if let Some(window_id) =
+                        if viewport_id == egui::ViewportId::ROOT
+                            && self.winit_app.has_logical_root()
+                        {
+                            Ok(EventResult::RepaintLogicalRootAt(when, PassMode::Full))
+                        } else if let Some(window_id) =
                             self.winit_app.window_id_from_viewport_id(viewport_id)
                         {
                             // Throttle repaints for invisible windows to prevent
@@ -446,6 +494,15 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
         self.check_redraw_requests(event_loop);
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(mode) = self.logical_root_deadline.take_due(Instant::now()) {
+            event_loop_context::with_event_loop_context(event_loop, || {
+                let result = self.winit_app.run_logical_root(event_loop, mode);
+                self.handle_event_result(event_loop, result);
+            });
+        }
+    }
+
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -456,6 +513,11 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
 
         // Nb: Make sure this guard is dropped after this function returns.
         event_loop_context::with_event_loop_context(event_loop, move || {
+            #[cfg(target_os = "windows")]
+            let native_repaint = matches!(
+                event,
+                winit::event::WindowEvent::Resized(_) | winit::event::WindowEvent::RedrawRequested
+            );
             let event_result = if matches!(event, winit::event::WindowEvent::RedrawRequested) {
                 self.redraw(event_loop, window_id)
             } else {
@@ -463,8 +525,95 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
                 self.winit_app.window_event(event_loop, window_id, event)
             };
 
-            self.handle_event_result(event_loop, event_result);
+            self.handle_event_result_inner(
+                event_loop,
+                event_result,
+                #[cfg(target_os = "windows")]
+                native_repaint,
+            );
         });
+    }
+}
+
+// Skipping an already-painted native document must not strand independently due root work
+// in the native Windows resize loop, where `AboutToWait` cannot service it.
+#[cfg(any(target_os = "windows", test))]
+fn after_skipping_document_redraw(
+    deadline: &super::windowless_root::RootDeadline,
+    now: Instant,
+) -> EventResult {
+    deadline.due_full_at(now).map_or(EventResult::Wait, |when| {
+        EventResult::RepaintLogicalRootAt(when, PassMode::Full)
+    })
+}
+
+// During Windows' native move/size loop, WM_SIZE/WM_PAINT can call us but AboutToWait
+// cannot. An immediate child has no native parent to repaint: run its logical root
+// inline, after the renderer has handed off and released its borrow.
+#[cfg(any(target_os = "windows", test))]
+fn paint_due_logical_root_from_native_callback(
+    event_result: Result<EventResult>,
+    deadline: &mut super::windowless_root::RootDeadline,
+    now: Instant,
+    paint: impl FnOnce() -> Result<EventResult>,
+) -> Result<EventResult> {
+    match event_result {
+        Ok(EventResult::RepaintLogicalRootAt(when, PassMode::Full)) if when <= now => {
+            // The full pass also satisfies any already-due root logic. Don't insert an
+            // immediate deadline first: that would overwrite a distinct future full pass.
+            let _ = deadline.take_due(now);
+            paint()
+        }
+        other => other,
+    }
+}
+
+// ----------------------------------------------------------------------------
+
+/// The documents a logical (windowless) root still publishes when its app has accepted quitting.
+///
+/// A renderer's teardown calls this once, after [`EventResult::CloseLogicalRoot`], while it
+/// borrows its own state. A document is published once eframe reported its window through
+/// [`crate::ViewportHooks::window_created`], which is exactly when it enters
+/// `viewport_from_window`; rejected candidates never do, and pruned documents already left it
+/// together with their `window_destroyed` call. Taking the entries out of that map makes a repeated
+/// call return nothing, so each document is reported at most once. Returns nothing (and leaves the
+/// map untouched) for an ordinary windowed root or a quit the app did not accept.
+///
+/// The documents come back in `viewport_order`; report them with [`notify_documents_destroyed`]
+/// after releasing the renderer borrow.
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+pub(super) fn take_quit_documents<W, S: core::hash::BuildHasher>(
+    logical_root: bool,
+    quit_accepted: bool,
+    viewport_order: impl IntoIterator<Item = egui::ViewportId>,
+    viewport_from_window: &mut std::collections::HashMap<W, egui::ViewportId, S>,
+) -> Vec<egui::ViewportId> {
+    if !logical_root || !quit_accepted {
+        return Vec::new();
+    }
+    let mut published = std::collections::BTreeSet::new();
+    viewport_from_window.retain(|_, id| {
+        if *id == egui::ViewportId::ROOT {
+            return true;
+        }
+        published.insert(*id);
+        false
+    });
+    viewport_order
+        .into_iter()
+        .filter(|id| *id != egui::ViewportId::ROOT && published.contains(id))
+        .collect()
+}
+
+/// Calls [`crate::ViewportHooks::window_destroyed`] for each document, in order.
+///
+/// Call with no renderer state borrowed, before the app's exit callbacks and before any document
+/// window or surface is dropped, so hooks see the same order as an ordinary document close.
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+pub(super) fn notify_documents_destroyed(documents: Vec<egui::ViewportId>) {
+    for id in documents {
+        super::viewport_hooks::with(|hooks| hooks.window_destroyed(id));
     }
 }
 
@@ -671,4 +820,140 @@ pub enum EframePumpStatus {
 
     /// The exit code for the application
     Exit(i32),
+}
+
+#[cfg(test)]
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+mod tests {
+    use std::collections::HashMap;
+
+    use egui::ViewportId;
+
+    use super::{Duration, EventResult, Instant, PassMode};
+    use super::{
+        after_skipping_document_redraw, paint_due_logical_root_from_native_callback,
+        take_quit_documents,
+    };
+    use crate::native::windowless_root::RootDeadline;
+
+    #[test]
+    fn native_full_document_repaint_runs_inline_and_consumes_only_due_root_work() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let due = || Ok(EventResult::RepaintLogicalRootAt(now, PassMode::Full));
+        let mut deadline = RootDeadline::default();
+        deadline.schedule(now, PassMode::LogicOnly);
+        deadline.schedule(later, PassMode::Full);
+        let mut painted = false;
+        let result = paint_due_logical_root_from_native_callback(due(), &mut deadline, now, || {
+            painted = true;
+            Ok(EventResult::CloseLogicalRoot)
+        });
+        assert!(
+            painted,
+            "the native callback must run the full pass before returning"
+        );
+        assert!(matches!(result, Ok(EventResult::CloseLogicalRoot)));
+        assert_eq!(
+            deadline.take_due(now),
+            None,
+            "no duplicate logic tick is left behind"
+        );
+        assert_eq!(deadline.take_due(later), Some(PassMode::Full));
+
+        deadline.schedule(now, PassMode::Full);
+        let result = paint_due_logical_root_from_native_callback(due(), &mut deadline, now, || {
+            Ok(EventResult::Wait)
+        });
+        assert!(matches!(result, Ok(EventResult::Wait)));
+        assert_eq!(
+            deadline.take_due(now),
+            None,
+            "no duplicate full tick is left behind"
+        );
+    }
+
+    #[test]
+    fn skipped_duplicate_document_redraw_still_dispatches_an_independent_due_full_root_pass() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let mut deadline = RootDeadline::default();
+        deadline.schedule(now, PassMode::LogicOnly);
+        deadline.schedule(later, PassMode::Full);
+        assert!(matches!(
+            after_skipping_document_redraw(&deadline, now),
+            EventResult::Wait
+        ));
+        assert_eq!(deadline.take_due(now), Some(PassMode::LogicOnly));
+
+        deadline.schedule(now, PassMode::Full);
+        deadline.schedule(later, PassMode::LogicOnly);
+        let skipped = after_skipping_document_redraw(&deadline, now);
+        let result =
+            paint_due_logical_root_from_native_callback(Ok(skipped), &mut deadline, now, || {
+                Ok(EventResult::CloseLogicalRoot)
+            });
+        assert!(matches!(result, Ok(EventResult::CloseLogicalRoot)));
+        assert!(matches!(
+            after_skipping_document_redraw(&deadline, now),
+            EventResult::Wait
+        ));
+        assert_eq!(deadline.take_due(later), Some(PassMode::LogicOnly));
+    }
+
+    #[test]
+    fn native_logical_repaint_leaves_undue_and_logic_only_work_to_the_scheduler() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let mut deadline = RootDeadline::default();
+        deadline.schedule(now, PassMode::LogicOnly);
+        for (when, mode) in [(later, PassMode::Full), (now, PassMode::LogicOnly)] {
+            let result = paint_due_logical_root_from_native_callback(
+                Ok(EventResult::RepaintLogicalRootAt(when, mode)),
+                &mut deadline,
+                now,
+                || panic!("a non-due or logic-only event must not paint inline"),
+            );
+            assert!(
+                matches!(result, Ok(EventResult::RepaintLogicalRootAt(at, pass)) if at == when && pass == mode)
+            );
+        }
+        assert_eq!(deadline.take_due(now), Some(PassMode::LogicOnly));
+    }
+
+    #[test]
+    fn accepted_logical_quit_reports_each_published_document_once() {
+        let red = ViewportId::from_hash_of("red document");
+        let blue = ViewportId::from_hash_of("blue document");
+        let rejected = ViewportId::from_hash_of("rejected candidate");
+        let pruned = ViewportId::from_hash_of("pruned document");
+        let order = [ViewportId::ROOT, red, rejected, blue];
+        // Window keys are opaque to the helper. The rejected candidate never got a window, and a
+        // stale entry for a document that is no longer a viewport must not be reported either.
+        let mut published = HashMap::from([(1_u32, blue), (2, red), (3, pruned)]);
+
+        assert!(
+            take_quit_documents(false, true, order, &mut published).is_empty(),
+            "an ordinary windowed root keeps its shutdown unchanged"
+        );
+        assert!(
+            take_quit_documents(true, false, order, &mut published).is_empty(),
+            "a quit the app has not accepted reports nothing"
+        );
+        assert_eq!(
+            published.len(),
+            3,
+            "unaccepted calls leave the map untouched"
+        );
+
+        assert_eq!(
+            take_quit_documents(true, true, order, &mut published),
+            vec![red, blue],
+            "published documents come back once each, in viewport order"
+        );
+        assert!(
+            take_quit_documents(true, true, order, &mut published).is_empty(),
+            "a repeated teardown reports nothing again"
+        );
+    }
 }

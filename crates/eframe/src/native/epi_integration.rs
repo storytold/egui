@@ -210,7 +210,8 @@ impl EpiIntegration {
     #[allow(clippy::allow_attributes, clippy::too_many_arguments)]
     pub fn new(
         egui_ctx: egui::Context,
-        window: &Arc<winit::window::Window>,
+        window: Option<&Arc<winit::window::Window>>,
+        event_loop: &ActiveEventLoop,
         app_name: &str,
         native_options: &crate::NativeOptions,
         storage: Option<Box<dyn epi::Storage>>,
@@ -236,9 +237,15 @@ impl EpiIntegration {
                 .then_some(native_options.wgpu_options.surface),
             #[cfg(feature = "wgpu_no_default_features")]
             wgpu_render_state,
-            window: Some(Arc::clone(window)),
-            raw_display_handle: window.display_handle().map(|h| h.as_raw()),
-            raw_window_handle: window.window_handle().map(|h| h.as_raw()),
+            window: window.cloned(),
+            raw_display_handle: if let Some(window) = window {
+                window.display_handle().map(|h| h.as_raw())
+            } else {
+                event_loop.display_handle().map(|h| h.as_raw())
+            },
+            raw_window_handle: window
+                .ok_or(raw_window_handle::HandleError::NotSupported)
+                .and_then(|window| window.window_handle().map(|h| h.as_raw())),
             activation_token: None,
             egui_ctx: Some(egui_ctx.clone()),
         };
@@ -265,12 +272,13 @@ impl EpiIntegration {
             });
         }
 
-        let restored_window_settings = load_window_settings(frame.storage());
+        let restored_window_settings = window.and_then(|_| load_window_settings(frame.storage()));
         #[cfg(feature = "persistence")]
         let normal_geometry = restored_window_settings
             .map(|settings| settings.normal_geometry())
             .or_else(|| {
                 // Nothing saved yet, so use the window's own geometry, unless it starts maximized:
+                let window = window?;
                 (!window.is_maximized() && window.fullscreen().is_none()).then(|| {
                     egui_winit::WindowGeometry::from_window(egui_ctx.zoom_factor(), window)
                 })

@@ -330,6 +330,66 @@ impl Painter {
         Ok(())
     }
 
+    /// Creates the render state with no window, if it does not exist yet.
+    ///
+    /// No surface is created or installed. See [`RenderState::create_without_surface`].
+    ///
+    /// # Errors
+    /// Wgpu initialization may fail due to incompatible hardware or driver for a given config.
+    pub async fn init_render_state_without_surface(
+        &mut self,
+        target_format: fn(&wgpu::AdapterInfo) -> wgpu::TextureFormat,
+    ) -> Result<(), crate::WgpuError> {
+        if self.render_state.is_none() {
+            self.render_state = Some(
+                RenderState::create_without_surface(
+                    &self.config,
+                    &self.instance,
+                    target_format,
+                    self.options,
+                )
+                .await?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::set_window`], but checks a new surface against the existing render state first.
+    ///
+    /// For render state created by [`Self::init_render_state_without_surface`], whose adapter and
+    /// target format were chosen before any window existed. If the adapter cannot present to the
+    /// window at all, or not in the render state's target format, this returns an error and
+    /// keeps nothing for `viewport_id`, where [`Self::set_window`] could panic while configuring
+    /// the surface. Without render state it behaves exactly like [`Self::set_window`] with
+    /// `Some(window)`, which picks an adapter compatible with this window.
+    ///
+    /// # Errors
+    /// [`crate::WgpuError::NoSurfaceFormatsAvailable`] if the adapter cannot present the window
+    /// in the target format; otherwise the errors of [`Self::set_window`].
+    pub async fn set_window_checked(
+        &mut self,
+        viewport_id: ViewportId,
+        window: Arc<winit::window::Window>,
+    ) -> Result<(), crate::WgpuError> {
+        profiling::scope!("Painter::set_window_checked");
+        if self.surfaces.contains_key(&viewport_id) {
+            return Ok(());
+        }
+        let size = window.inner_size();
+        let surface = self.instance.create_surface(window)?;
+        if let Some(render_state) = &self.render_state {
+            let formats = surface.get_capabilities(&render_state.adapter).formats;
+            if !formats.contains(&render_state.target_format) {
+                log::warn!(
+                    "The adapter cannot present this window in {:?}; supported formats: {formats:?}",
+                    render_state.target_format
+                );
+                return Err(crate::WgpuError::NoSurfaceFormatsAvailable);
+            }
+        }
+        self.add_surface(surface, viewport_id, size).await
+    }
+
     async fn add_surface(
         &mut self,
         surface: wgpu::Surface<'static>,
