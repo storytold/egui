@@ -7,6 +7,7 @@
 [default.extend-identifiers]
 DocEpilogue = "DocEpilogue" # accesskit::Role::DocEpilogue
 DocPrologue = "DocPrologue" # accesskit::Role::DocPrologue
+0afe145e = "0afe145e" # E22 patch SHA in PATCHES.md
 
 [default.extend-words]
 ime = "ime" # Input Method Editor
@@ -159,4 +160,5 @@ extend-exclude = ["web_demo/egui_demo_app.js"] # auto-generated
 [default]
 extend-ignore-re = [
   "#\\[doc\\(alias = .*", # We suggest "grey" in some doc
+  "(?s)// spellchecker:off.*?// spellchecker:on", # Test data that is words cut into pieces
 ]

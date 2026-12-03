@@ -567,14 +567,14 @@ fn proportional_glyph_coverage(
 
     use skrifa::MetadataProvider as _;
     let mut supported = BTreeSet::new();
-    let mut unparseable = Vec::new();
+    let mut unparsable = Vec::new();
     for name in names {
         let Some(data) = definitions.font_data.get(name) else {
-            unparseable.push(name.clone());
+            unparsable.push(name.clone());
             continue;
         };
         let Ok(face) = skrifa::FontRef::from_index(data.font.as_ref().as_ref(), data.index) else {
-            unparseable.push(name.clone());
+            unparsable.push(name.clone());
             continue;
         };
         let charmap = face.charmap();
@@ -587,9 +587,9 @@ fn proportional_glyph_coverage(
 
     let missing: String = unique_chars.difference(&supported).copied().collect();
     let detail = format!(
-        "missing_chars={}, unparseable_family_fonts={}",
+        "missing_chars={}, unparsable_family_fonts={}",
         missing.chars().count(),
-        unparseable.join("|")
+        unparsable.join("|")
     );
     Ok((missing.is_empty(), detail))
 }
