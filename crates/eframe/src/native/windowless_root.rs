@@ -40,6 +40,11 @@ impl RootDeadline {
         core::iter::chain(self.full, self.logic).min()
     }
 
+    #[cfg(any(target_os = "windows", test))]
+    pub(super) fn due_full_at(&self, now: Instant) -> Option<Instant> {
+        self.full.filter(|&when| when <= now)
+    }
+
     pub(super) fn take_due(&mut self, now: Instant) -> Option<PassMode> {
         let full = self.full.is_some_and(|when| when <= now);
         let logic = self.logic.is_some_and(|when| when <= now);

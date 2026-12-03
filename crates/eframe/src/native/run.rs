@@ -93,6 +93,10 @@ struct WinitAppWrapper<T: WinitApp> {
     windows_redraw_deadlines: HashMap<WindowId, Instant>,
     logical_root_deadline: super::windowless_root::RootDeadline,
 
+    /// Windows a `RepaintNow` just painted (a resize, on Windows) and the inner size they were painted at, until their
+    /// next event: the `RedrawRequested` of the `WM_PAINT` that follows shows nothing new.
+    windows_painted_now: HashMap<WindowId, winit::dpi::PhysicalSize<u32>>,
+
     winit_app: T,
     return_result: Result<(), crate::Error>,
     run_and_return: bool,
@@ -104,6 +108,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             windows_next_repaint_times: HashMap::default(),
             windows_redraw_deadlines: HashMap::default(),
             logical_root_deadline: Default::default(),
+            windows_painted_now: HashMap::default(),
             winit_app,
             return_result: Ok(()),
             run_and_return,
@@ -156,6 +161,10 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 .is_some_and(|due| *due <= painted_at)
             {
                 self.windows_next_repaint_times.remove(&window_id);
+            }
+            if let Some(window) = self.winit_app.window(window_id) {
+                self.windows_painted_now
+                    .insert(window_id, window.inner_size());
             }
         }
 
@@ -245,6 +254,33 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         }
 
         self.check_redraw_requests(event_loop);
+    }
+
+    /// Paints `window_id` for its `RedrawRequested`, unless it is the system's repaint (`WM_PAINT`) of a window a
+    /// `RepaintNow` just painted at this size, with nothing asked or due and no event since: the window already shows
+    /// that frame, and painting it again would run the app twice for every `WM_SIZE` of a resize.
+    fn redraw(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) -> Result<EventResult> {
+        let asked = self.windows_redraw_deadlines.remove(&window_id).is_some();
+        let painted_at = self.windows_painted_now.remove(&window_id);
+        let due = self
+            .windows_next_repaint_times
+            .get(&window_id)
+            .is_some_and(|due| *due <= Instant::now());
+        let size = self
+            .winit_app
+            .window(window_id)
+            .map(|window| window.inner_size());
+        if !asked && !due && painted_at.is_some() && painted_at == size {
+            #[cfg(target_os = "windows")]
+            return Ok(after_skipping_document_redraw(
+                &self.logical_root_deadline,
+                Instant::now(),
+            ));
+            #[cfg(not(target_os = "windows"))]
+            return Ok(EventResult::Wait);
+        }
+        self.winit_app
+            .run_ui_and_paint(event_loop, window_id, PassMode::Full)
     }
 
     fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
@@ -482,13 +518,11 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
                 event,
                 winit::event::WindowEvent::Resized(_) | winit::event::WindowEvent::RedrawRequested
             );
-            let event_result = match event {
-                winit::event::WindowEvent::RedrawRequested => {
-                    self.windows_redraw_deadlines.remove(&window_id);
-                    self.winit_app
-                        .run_ui_and_paint(event_loop, window_id, PassMode::Full)
-                }
-                _ => self.winit_app.window_event(event_loop, window_id, event),
+            let event_result = if matches!(event, winit::event::WindowEvent::RedrawRequested) {
+                self.redraw(event_loop, window_id)
+            } else {
+                self.windows_painted_now.remove(&window_id);
+                self.winit_app.window_event(event_loop, window_id, event)
             };
 
             self.handle_event_result_inner(
@@ -499,6 +533,18 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
             );
         });
     }
+}
+
+// Skipping an already-painted native document must not strand independently due root work
+// in the native Windows resize loop, where `AboutToWait` cannot service it.
+#[cfg(any(target_os = "windows", test))]
+fn after_skipping_document_redraw(
+    deadline: &super::windowless_root::RootDeadline,
+    now: Instant,
+) -> EventResult {
+    deadline.due_full_at(now).map_or(EventResult::Wait, |when| {
+        EventResult::RepaintLogicalRootAt(when, PassMode::Full)
+    })
 }
 
 // During Windows' native move/size loop, WM_SIZE/WM_PAINT can call us but AboutToWait
@@ -784,7 +830,10 @@ mod tests {
     use egui::ViewportId;
 
     use super::{Duration, EventResult, Instant, PassMode};
-    use super::{paint_due_logical_root_from_native_callback, take_quit_documents};
+    use super::{
+        after_skipping_document_redraw, paint_due_logical_root_from_native_callback,
+        take_quit_documents,
+    };
     use crate::native::windowless_root::RootDeadline;
 
     #[test]
@@ -822,6 +871,34 @@ mod tests {
             None,
             "no duplicate full tick is left behind"
         );
+    }
+
+    #[test]
+    fn skipped_duplicate_document_redraw_still_dispatches_an_independent_due_full_root_pass() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let mut deadline = RootDeadline::default();
+        deadline.schedule(now, PassMode::LogicOnly);
+        deadline.schedule(later, PassMode::Full);
+        assert!(matches!(
+            after_skipping_document_redraw(&deadline, now),
+            EventResult::Wait
+        ));
+        assert_eq!(deadline.take_due(now), Some(PassMode::LogicOnly));
+
+        deadline.schedule(now, PassMode::Full);
+        deadline.schedule(later, PassMode::LogicOnly);
+        let skipped = after_skipping_document_redraw(&deadline, now);
+        let result =
+            paint_due_logical_root_from_native_callback(Ok(skipped), &mut deadline, now, || {
+                Ok(EventResult::CloseLogicalRoot)
+            });
+        assert!(matches!(result, Ok(EventResult::CloseLogicalRoot)));
+        assert!(matches!(
+            after_skipping_document_redraw(&deadline, now),
+            EventResult::Wait
+        ));
+        assert_eq!(deadline.take_due(later), Some(PassMode::LogicOnly));
     }
 
     #[test]

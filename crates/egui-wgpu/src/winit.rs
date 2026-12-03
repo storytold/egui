@@ -12,6 +12,11 @@ use std::sync::Arc;
 struct SurfaceState {
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
+
+    /// The surface's default configuration, asked for once when the surface is installed:
+    /// the capability query behind it costs milliseconds on some drivers and its answer
+    /// does not change with the window's size, so a resize only puts its own size in.
+    default_config: wgpu::SurfaceConfiguration,
     width: u32,
     height: u32,
     // `width` and `height` are the size the surface is configured at,
@@ -213,10 +218,9 @@ impl Painter {
             present_mode,
             alpha_mode: surface_state.alpha_mode,
             view_formats: vec![render_state.target_format],
-            ..surface_state
-                .surface
-                .get_default_config(&render_state.adapter, width, height)
-                .expect("The surface isn't supported by this adapter")
+            width,
+            height,
+            ..surface_state.default_config.clone()
         };
 
         if let Some(desired_maximum_frame_latency) = desired_maximum_frame_latency {
@@ -457,6 +461,16 @@ impl Painter {
                 wgpu::CompositeAlphaMode::Auto
             }
         };
+        let default_config = {
+            // Panic: as before, at the first configure; the same failure mode as `alpha_mode` above.
+            let render_state = self
+                .render_state
+                .as_ref()
+                .expect("install_surface called before render_state initialization");
+            surface
+                .get_default_config(&render_state.adapter, width.max(1), height.max(1))
+                .expect("The surface isn't supported by this adapter")
+        };
         // Store the fitted size, so nothing configures the window's own.
         // `render_scale` starts at 1 so that the resize below, which sets it, logs the fit once.
         let (fit_width, fit_height, _) = surface_fit(width, height, self.max_surface_side());
@@ -470,6 +484,7 @@ impl Painter {
                 window_height: height,
                 render_scale: 1.0,
                 alpha_mode,
+                default_config,
                 resizing,
                 needs_reconfigure: false,
                 needs_recreate: false,
