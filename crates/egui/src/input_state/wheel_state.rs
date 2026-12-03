@@ -142,13 +142,16 @@ impl WheelState {
 
                 let mut delta = match unit {
                     MouseWheelUnit::Point => delta,
-                    MouseWheelUnit::Line => {
+                    MouseWheelUnit::Line if source == MouseWheelSource::Wheel => {
                         // A single wheel event never scrolls more than a page:
                         // a free-spinning wheel on macOS can report hundreds of lines in one
                         // event, sometimes against the spin.
+                        // Only macOS labels a line event as a `Wheel`, so elsewhere
+                        // (`Unknown`) line events scroll as before.
                         let page = viewport_rect.size();
                         (options.line_scroll_speed * delta).clamp(-page, page)
                     }
+                    MouseWheelUnit::Line => options.line_scroll_speed * delta,
                     MouseWheelUnit::Page => viewport_rect.height() * delta,
                 };
 
@@ -517,17 +520,14 @@ mod tests {
     fn a_line_event_scrolls_at_most_a_page() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
 
-        // Scrolls `delta` lines in the first frame, and returns how far it scrolled in total.
-        let scroll_lines = |delta: Vec2| {
+        // Scrolls `delta` lines from `source` in the first frame, and returns how far it
+        // scrolled in total.
+        let scroll_lines_from = |source: MouseWheelSource, delta: Vec2| {
             let ctx = Context::default();
             let mut total = Vec2::ZERO;
             for frame in 0..120 {
                 let events = if frame == 0 {
-                    vec![wheel_event(
-                        MouseWheelUnit::Line,
-                        delta,
-                        MouseWheelSource::Wheel,
-                    )]
+                    vec![wheel_event(MouseWheelUnit::Line, delta, source)]
                 } else {
                     vec![]
                 };
@@ -535,6 +535,7 @@ mod tests {
             }
             total
         };
+        let scroll_lines = |delta: Vec2| scroll_lines_from(MouseWheelSource::Wheel, delta);
 
         let total = scroll_lines(vec2(0.0, 1200.0));
         assert!(
@@ -552,6 +553,13 @@ mod tests {
         assert!(
             (total.y + 120.0).abs() < 1.0,
             "a normal notch is not capped: {total:?}"
+        );
+
+        // Other platforms report line events as `Unknown`: those aren't capped.
+        let total = scroll_lines_from(MouseWheelSource::Unknown, vec2(0.0, 30.0));
+        assert!(
+            (total.y - 1200.0).abs() < 1.0,
+            "an unknown source scrolls all its lines: {total:?}"
         );
     }
 }
