@@ -28,7 +28,8 @@ use log::warn;
 use winit_integration::UserEvent;
 
 use crate::{
-    App, AppCreator, CreationContext, NativeOptions, Result, Storage,
+    App, AppCreator, CreationContext, NativeOptions, Result, RootViewportMode, Storage,
+    ViewportOpenStage,
     native::{
         epi_integration::EpiIntegration,
         winit_integration::{EventResult, PassMode, sleep_if_invisible_or_minimized},
@@ -85,6 +86,10 @@ pub struct SharedState {
     focused_viewport: Option<ViewportId>,
     resized_viewport: Option<ViewportId>,
 
+    /// When each viewport last handed its AccessKit tree to the platform adapter, and the focus it held, for
+    /// [`hold_back_accesskit`].
+    accesskit_handed: HashMap<ViewportId, (Instant, egui::accesskit::NodeId)>,
+
     /// Passed on to each [`egui_winit::State`]. See [`NativeOptions::clipboard_shortcuts`].
     clipboard_shortcuts: bool,
 
@@ -97,6 +102,7 @@ pub struct SharedState {
     /// egui made them, for whichever viewport paints next: a viewport that is not painted (a minimized root, a window
     /// that closes) holds back no allocation another viewport's later updates need.
     pending_delta: TexturesDelta,
+    failed_opens: Option<super::windowless_root::FailedOpens>,
 }
 
 impl Drop for SharedState {
@@ -178,10 +184,30 @@ impl<'app> WgpuWinitApp<'app> {
             viewport_from_window,
             clipboard_shortcuts,
             event_loop_proxy,
+            failed_opens,
             ..
         } = &mut *shared;
 
         for viewport in viewports.values_mut() {
+            if let Some(failed) = failed_opens.as_mut() {
+                if viewport.class == ViewportClass::Deferred {
+                    viewport.initialize_document(
+                        event_loop,
+                        &running.integration.egui_ctx,
+                        viewport_from_window,
+                        painter,
+                        *clipboard_shortcuts,
+                        event_loop_proxy,
+                        failed,
+                    );
+                    if let Some(window) = &viewport.window
+                        && viewport.show_after_first_paint
+                    {
+                        window.request_redraw();
+                    }
+                }
+                continue;
+            }
             viewport.initialize_window(
                 event_loop,
                 &running.integration.egui_ctx,
@@ -190,6 +216,15 @@ impl<'app> WgpuWinitApp<'app> {
                 *clipboard_shortcuts,
                 event_loop_proxy,
             );
+        }
+        if failed_opens
+            .as_ref()
+            .is_some_and(|failed| failed.has_pending())
+        {
+            running
+                .integration
+                .egui_ctx
+                .request_repaint_of(ViewportId::ROOT);
         }
     }
 
@@ -245,10 +280,13 @@ impl<'app> WgpuWinitApp<'app> {
         egui_ctx: egui::Context,
         event_loop: &ActiveEventLoop,
         storage: Option<Box<dyn Storage>>,
-        window: Window,
+        window: Option<Window>,
         builder: ViewportBuilder,
     ) -> crate::Result<&mut WgpuWinitRunning<'app>> {
         profiling::function_scope!();
+        let failed_opens = window
+            .is_none()
+            .then(|| super::windowless_root::FailedOpens::for_logical_root(event_loop));
         // Inject the display handle into the wgpu setup so that wgpu can create
         // surfaces on platforms that require it (e.g. GLES on Wayland).
         let mut wgpu_options = self.native_options.wgpu_options.clone();
@@ -273,33 +311,36 @@ impl<'app> WgpuWinitApp<'app> {
         ));
 
         let mut viewport_info = ViewportInfo::default();
-        egui_winit::update_viewport_info(&mut viewport_info, &egui_ctx, &window, true);
-
-        {
-            // Tell egui right away about native_pixels_per_point etc,
-            // so that the app knows about it during app creation:
-            let pixels_per_point = egui_winit::pixels_per_point(&egui_ctx, &window);
-
+        let window = window.map(Arc::new);
+        if let Some(window) = &window {
+            egui_winit::update_viewport_info(&mut viewport_info, &egui_ctx, window, true);
+            let pixels_per_point = egui_winit::pixels_per_point(&egui_ctx, window);
             egui_ctx.input_mut(|i| {
                 i.raw
                     .viewports
                     .insert(ViewportId::ROOT, viewport_info.clone());
                 i.pixels_per_point = pixels_per_point;
             });
-        }
-
-        let window = Arc::new(window);
-
-        {
             profiling::scope!("set_window");
-            pollster::block_on(painter.set_window(ViewportId::ROOT, Some(Arc::clone(&window))))?;
+            pollster::block_on(painter.set_window(ViewportId::ROOT, Some(Arc::clone(window))))?;
+        } else {
+            super::windowless_root::init_wgpu(&mut painter, event_loop)?;
+            viewport_info.title = builder.title.clone();
+            viewport_info.focused = Some(false);
+            egui_ctx.input_mut(|i| {
+                i.raw.focused = false;
+                i.raw
+                    .viewports
+                    .insert(ViewportId::ROOT, viewport_info.clone());
+            });
         }
 
         let wgpu_render_state = painter.render_state();
 
         let integration = EpiIntegration::new(
             egui_ctx.clone(),
-            &window,
+            window.as_ref(),
+            event_loop,
             &self.app_name,
             &self.native_options,
             storage,
@@ -329,21 +370,20 @@ impl<'app> WgpuWinitApp<'app> {
             });
         }
 
-        let mut egui_winit = egui_winit::State::new(
-            egui_ctx.clone(),
-            ViewportId::ROOT,
-            event_loop,
-            Some(window.scale_factor() as f32),
-            event_loop.system_theme(),
-            painter.max_texture_side(),
-        );
-        egui_winit.set_clipboard_shortcuts(self.native_options.clipboard_shortcuts);
-
-        #[cfg(feature = "accesskit")]
-        {
-            let event_loop_proxy = self.repaint_proxy.lock().clone();
-            egui_winit.init_accesskit(event_loop, &window, event_loop_proxy);
-        }
+        let egui_winit = window.as_ref().map(|window| {
+            let mut state = egui_winit::State::new(
+                egui_ctx.clone(),
+                ViewportId::ROOT,
+                event_loop,
+                Some(window.scale_factor() as f32),
+                event_loop.system_theme(),
+                painter.max_texture_side(),
+            );
+            state.set_clipboard_shortcuts(self.native_options.clipboard_shortcuts);
+            #[cfg(feature = "accesskit")]
+            state.init_accesskit(event_loop, window, self.repaint_proxy.lock().clone());
+            state
+        });
 
         let app_creator = core::mem::take(&mut self.app_creator)
             .expect("Single-use AppCreator has unexpectedly already been taken");
@@ -359,9 +399,16 @@ impl<'app> WgpuWinitApp<'app> {
             #[cfg(feature = "glow")]
             get_proc_address: None,
             wgpu_render_state,
-            window: Some(Arc::clone(&window)),
-            raw_display_handle: window.display_handle().map(|h| h.as_raw()),
-            raw_window_handle: window.window_handle().map(|h| h.as_raw()),
+            window: window.clone(),
+            raw_display_handle: if let Some(window) = &window {
+                window.display_handle().map(|h| h.as_raw())
+            } else {
+                event_loop.display_handle().map(|h| h.as_raw())
+            },
+            raw_window_handle: window
+                .as_ref()
+                .ok_or(raw_window_handle::HandleError::NotSupported)
+                .and_then(|window| window.window_handle().map(|h| h.as_raw())),
         };
         let app = {
             profiling::scope!("user_app_creator");
@@ -369,8 +416,11 @@ impl<'app> WgpuWinitApp<'app> {
         };
 
         let mut viewport_from_window = HashMap::default();
-        viewport_from_window.insert(window.id(), ViewportId::ROOT);
-        super::viewport_hooks::with(|hooks| hooks.window_created(ViewportId::ROOT, &window));
+        if let Some(window) = &window {
+            viewport_from_window.insert(window.id(), ViewportId::ROOT);
+            super::viewport_hooks::with(|hooks| hooks.window_created(ViewportId::ROOT, window));
+        }
+        let logical_root = window.is_none();
 
         let mut viewports = Viewports::default();
         viewports.insert(
@@ -383,8 +433,8 @@ impl<'app> WgpuWinitApp<'app> {
                 info: viewport_info,
                 actions_requested: Default::default(),
                 viewport_ui_cb: None,
-                window: Some(window),
-                egui_winit: Some(egui_winit),
+                window,
+                egui_winit,
                 show_after_first_paint: false,
                 requested_visible: Some(true),
                 recreated_visible: None,
@@ -397,12 +447,14 @@ impl<'app> WgpuWinitApp<'app> {
             viewport_from_window,
             viewports,
             painter,
-            focused_viewport: Some(ViewportId::ROOT),
+            focused_viewport: (!logical_root).then_some(ViewportId::ROOT),
             resized_viewport: None,
+            accesskit_handed: HashMap::default(),
             clipboard_shortcuts: self.native_options.clipboard_shortcuts,
             event_loop_proxy: self.repaint_proxy.lock().clone(),
             accesskit_activation: AccessKitActivation::default(),
             pending_delta: Default::default(),
+            failed_opens,
         }));
 
         {
@@ -430,6 +482,26 @@ impl<'app> WgpuWinitApp<'app> {
 impl WinitApp for WgpuWinitApp<'_> {
     fn egui_ctx(&self) -> Option<&egui::Context> {
         self.running.as_ref().map(|r| &r.integration.egui_ctx)
+    }
+
+    fn has_logical_root(&self) -> bool {
+        self.running.is_some()
+            && self.native_options.root_viewport_mode == RootViewportMode::Windowless
+    }
+
+    fn run_logical_root(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        mode: PassMode,
+    ) -> Result<EventResult> {
+        let Some(running) = &mut self.running else {
+            return Ok(EventResult::Wait);
+        };
+        let result = running.run_logical_root(mode);
+        if mode == PassMode::Full && matches!(result, EventResult::Wait) {
+            self.initialized_all_windows(event_loop);
+        }
+        Ok(result)
     }
 
     fn window(&self, window_id: WindowId) -> Option<Arc<Window>> {
@@ -508,17 +580,29 @@ impl WinitApp for WgpuWinitApp<'_> {
                 .egui_ctx
                 .take()
                 .unwrap_or_else(|| winit_integration::create_egui_context(storage.as_deref()));
-            let (window, builder) = create_window(
-                &egui_ctx,
-                event_loop,
-                storage.as_deref(),
-                &mut self.native_options,
-            )?;
+            let (window, builder) =
+                if self.native_options.root_viewport_mode == RootViewportMode::Windowless {
+                    (None, self.native_options.viewport.clone())
+                } else {
+                    let (window, builder) = create_window(
+                        &egui_ctx,
+                        event_loop,
+                        storage.as_deref(),
+                        &mut self.native_options,
+                    )?;
+                    (Some(window), builder)
+                };
             self.init_run_state(egui_ctx, event_loop, storage, window, builder)?
         };
 
-        let viewport = &running.shared.borrow().viewports[&ViewportId::ROOT];
-        if let Some(window) = &viewport.window {
+        let state = running.shared.borrow();
+        let viewport = &state.viewports[&ViewportId::ROOT];
+        if state.failed_opens.is_some() {
+            Ok(EventResult::RepaintLogicalRootAt(
+                Instant::now(),
+                PassMode::Full,
+            ))
+        } else if let Some(window) = &viewport.window {
             Ok(EventResult::RepaintNow(window.id()))
         } else {
             Ok(EventResult::Wait)
@@ -628,6 +712,25 @@ impl WgpuWinitRunning<'_> {
     fn save_and_destroy(&mut self) {
         profiling::function_scope!();
 
+        // An accepted logical-root quit skips the pruning pass, so report the documents it still
+        // publishes here, without a shared borrow and before any exit callback or drop.
+        let documents = {
+            let mut shared = self.shared.borrow_mut();
+            let SharedState {
+                viewports,
+                viewport_from_window,
+                failed_opens,
+                ..
+            } = &mut *shared;
+            super::run::take_quit_documents(
+                failed_opens.is_some(),
+                self.integration.should_close(),
+                viewports.keys().copied(),
+                viewport_from_window,
+            )
+        };
+        super::run::notify_documents_destroyed(documents);
+
         self.integration.egui_ctx.on_exit();
         self.save();
 
@@ -639,6 +742,109 @@ impl WgpuWinitRunning<'_> {
 
         let mut shared = self.shared.borrow_mut();
         shared.painter.destroy();
+    }
+
+    fn run_logical_root(&mut self, mode: PassMode) -> EventResult {
+        let now = Instant::now();
+        let (input, failures) = {
+            let mut shared = self.shared.borrow_mut();
+            let viewports = shared
+                .viewports
+                .iter()
+                .map(|(id, viewport)| (*id, viewport.info.clone()))
+                .collect();
+            let failures = shared
+                .failed_opens
+                .as_mut()
+                .map_or_else(Vec::new, |failed| failed.take_pending());
+            (
+                super::windowless_root::root_input(viewports, shared.painter.max_texture_side()),
+                failures,
+            )
+        };
+        for failure in failures {
+            self.app.on_viewport_open_failed(&failure);
+        }
+        self.integration.pre_update();
+        if mode == PassMode::LogicOnly {
+            let mut output = self.integration.update_logic_only(self.app.as_mut(), input);
+            if self.integration.should_close() {
+                return EventResult::CloseLogicalRoot;
+            }
+            let mut state = self.shared.borrow_mut();
+            let close = super::windowless_root::apply_logic_commands(
+                &mut output.viewport_commands,
+                |id, commands| {
+                    if let Some(viewport) = state.viewports.get_mut(&id) {
+                        viewport.process_commands(&self.integration.egui_ctx, commands);
+                    }
+                },
+            );
+            if let Some(root) = state.viewports.get_mut(&ViewportId::ROOT) {
+                super::windowless_root::queue_close(
+                    &self.integration.egui_ctx,
+                    &mut root.info,
+                    close,
+                );
+            }
+            return EventResult::Wait;
+        }
+        // Immediate children can re-enter the renderer. No shared borrow spans user code.
+        let FullOutput {
+            mut textures_delta,
+            mut viewport_output,
+            ..
+        } = self.integration.update(self.app.as_mut(), None, input);
+        if self.integration.should_close() {
+            // No child can paint again after the application has accepted shutdown.
+            textures_delta.clear();
+            return EventResult::CloseLogicalRoot;
+        }
+        let mut shared = self.shared.borrow_mut();
+        let SharedState {
+            egui_ctx,
+            viewports,
+            painter,
+            viewport_from_window,
+            accesskit_activation,
+            pending_delta,
+            failed_opens,
+            ..
+        } = &mut *shared;
+        if let Some(failed) = failed_opens {
+            failed.retain_declared(|id| viewport_output.contains_key(&id));
+        }
+        let mut close_again = false;
+        if let Some(root_output) = viewport_output.get_mut(&ViewportId::ROOT) {
+            close_again = root_output
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Close));
+            root_output.commands.clear();
+        }
+        if let Some(root) = viewports.get_mut(&ViewportId::ROOT) {
+            root.info.events.clear();
+            if close_again {
+                root.info.events.push(egui::ViewportEvent::Close);
+            }
+        }
+        pending_delta.append(textures_delta);
+        handle_viewport_output(
+            egui_ctx,
+            &viewport_output,
+            viewports,
+            painter,
+            viewport_from_window,
+            accesskit_activation,
+            PruneViewports::PublishedOnly,
+        );
+        if close_again {
+            egui_ctx.request_repaint_of(ViewportId::ROOT);
+        }
+        self.integration
+            .report_frame_time(now.elapsed().as_secs_f32());
+        self.integration.maybe_autosave(self.app.as_mut(), None);
+        EventResult::Wait
     }
 
     /// This is called both for the root viewport, and all deferred viewports.
@@ -676,7 +882,10 @@ impl WgpuWinitRunning<'_> {
             let mut shared_lock = shared.borrow_mut();
 
             let SharedState {
-                viewports, painter, ..
+                viewports,
+                painter,
+                failed_opens,
+                ..
             } = &mut *shared_lock;
 
             if viewport_id != ViewportId::ROOT {
@@ -691,6 +900,9 @@ impl WgpuWinitRunning<'_> {
                         && let Some(window) = viewport.window.as_ref()
                     {
                         return Ok(EventResult::RepaintNext(window.id()));
+                    }
+                    if viewport.ids.parent == ViewportId::ROOT && failed_opens.is_some() {
+                        return Ok(EventResult::RepaintLogicalRootAt(Instant::now(), mode));
                     }
                     return Ok(EventResult::Wait);
                 }
@@ -809,6 +1021,7 @@ impl WgpuWinitRunning<'_> {
         // ------------------------------------------------------------
 
         let mut shared_mut = shared.borrow_mut();
+        let prune = shared_mut.failed_opens.is_none();
 
         let SharedState {
             egui_ctx,
@@ -817,11 +1030,12 @@ impl WgpuWinitRunning<'_> {
             viewport_from_window,
             accesskit_activation,
             pending_delta,
+            accesskit_handed,
             ..
         } = &mut *shared_mut;
 
         let FullOutput {
-            platform_output,
+            mut platform_output,
             textures_delta,
             shapes,
             pixels_per_point,
@@ -830,14 +1044,17 @@ impl WgpuWinitRunning<'_> {
 
         pending_delta.append(textures_delta);
 
-        remove_viewports_not_in(
-            egui_ctx,
-            viewports,
-            painter,
-            viewport_from_window,
-            accesskit_activation,
-            &viewport_output,
-        );
+        if prune {
+            remove_viewports_not_in(
+                egui_ctx,
+                viewports,
+                painter,
+                viewport_from_window,
+                accesskit_activation,
+                &viewport_output,
+                false,
+            );
+        }
 
         // Synchronization between the integration layer and the painter layer
         if let Some(surface_config) = integration.frame.wgpu_surface_config {
@@ -876,6 +1093,12 @@ impl WgpuWinitRunning<'_> {
             );
         }
 
+        hold_back_accesskit(
+            egui_ctx,
+            accesskit_handed,
+            viewport_id,
+            &mut platform_output,
+        );
         egui_winit.handle_platform_output_with_event_loop(window, event_loop, platform_output);
 
         let vsync_secs = if is_visible {
@@ -920,7 +1143,9 @@ impl WgpuWinitRunning<'_> {
                 }
             }
 
-            integration.post_rendering(window);
+            if prune {
+                integration.post_rendering(window);
+            }
             if core::mem::take(&mut viewport.show_after_first_paint) {
                 let mut positioning =
                     egui_winit::take_window_positioning_commands(&mut viewport.deferred_commands);
@@ -970,18 +1195,21 @@ impl WgpuWinitRunning<'_> {
             painter,
             viewport_from_window,
             accesskit_activation,
+            PruneViewports::windowed(prune),
         );
 
-        // Prune dead viewports:
-        viewports.retain(|id, _| {
-            let keep = active_viewports_ids.contains(id);
-            if !keep {
-                super::viewport_hooks::with(|hooks| hooks.window_destroyed(*id));
-            }
-            keep
-        });
-        viewport_from_window.retain(|_, id| active_viewports_ids.contains(id));
-        painter.gc_viewports(&active_viewports_ids);
+        // Prune dead viewports only from a complete declaration snapshot.
+        if prune {
+            viewports.retain(|id, _| {
+                let keep = active_viewports_ids.contains(id);
+                if !keep {
+                    super::viewport_hooks::with(|hooks| hooks.window_destroyed(*id));
+                }
+                keep
+            });
+            viewport_from_window.retain(|_, id| active_viewports_ids.contains(id));
+            painter.gc_viewports(&active_viewports_ids);
+        }
 
         let window = viewport_from_window
             .get(&window_id)
@@ -1224,6 +1452,63 @@ impl Viewport {
     }
 
     /// Create winit window, if needed.
+    #[allow(clippy::allow_attributes, clippy::too_many_arguments)]
+    fn initialize_document(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        egui_ctx: &egui::Context,
+        windows_id: &mut HashMap<WindowId, ViewportId>,
+        painter: &mut egui_wgpu::winit::Painter,
+        clipboard_shortcuts: bool,
+        event_loop_proxy: &EventLoopProxy<UserEvent>,
+        failed: &mut super::windowless_root::FailedOpens,
+    ) {
+        if self.window.is_some() {
+            return;
+        }
+        let id = self.ids.this;
+        let builder = self.builder.clone().with_visible(false);
+        let Some(window) = failed.prepare(id, || {
+            let window =
+                super::windowless_root::create_document_window(egui_ctx, event_loop, &builder)
+                    .map(Arc::new)
+                    .map_err(|error| (ViewportOpenStage::Window, error.into()))?;
+            #[cfg(test)]
+            if let Some(error) = super::windowless_root::failed_surface_for_fixture(id) {
+                return Err((ViewportOpenStage::Surface, error));
+            }
+            super::windowless_root::attach_wgpu_window(painter, id, &window)
+                .map_err(|error| (ViewportOpenStage::Surface, error))?;
+            Ok(window)
+        }) else {
+            return;
+        };
+        if let Some(geometry) = self.restore_geometry.take() {
+            self.restore_geometry = geometry.apply(egui_ctx, &self.builder, &window);
+        }
+        let mut state = egui_winit::State::new(
+            egui_ctx.clone(),
+            id,
+            event_loop,
+            Some(window.scale_factor() as f32),
+            event_loop.system_theme(),
+            painter.max_texture_side(),
+        );
+        state.set_clipboard_shortcuts(clipboard_shortcuts);
+        #[cfg(feature = "accesskit")]
+        state.init_accesskit(event_loop, &window, event_loop_proxy.clone());
+        #[cfg(not(feature = "accesskit"))]
+        let _ = event_loop_proxy;
+        egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
+        self.show_after_first_paint = self.builder.visible != Some(false);
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        failed.on_document_attached(&window, self.show_after_first_paint);
+        windows_id.insert(window.id(), id);
+        super::viewport_hooks::with(|hooks| hooks.window_created(id, &window));
+        self.window = Some(window);
+        self.egui_winit = Some(state);
+    }
+
     fn initialize_window(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -1361,6 +1646,7 @@ fn render_immediate_viewport(
             viewport_from_window,
             clipboard_shortcuts,
             event_loop_proxy,
+            failed_opens,
             ..
         } = &mut *shared.borrow_mut();
 
@@ -1374,14 +1660,29 @@ fn render_immediate_viewport(
         );
         if viewport.window.is_none() {
             event_loop_context::with_current_event_loop(|event_loop| {
-                viewport.initialize_window(
-                    event_loop,
-                    egui_ctx,
-                    viewport_from_window,
-                    painter,
-                    *clipboard_shortcuts,
-                    event_loop_proxy,
-                );
+                if let Some(failed) = failed_opens.as_mut() {
+                    viewport.initialize_document(
+                        event_loop,
+                        egui_ctx,
+                        viewport_from_window,
+                        painter,
+                        *clipboard_shortcuts,
+                        event_loop_proxy,
+                        failed,
+                    );
+                    if failed.has_pending() {
+                        egui_ctx.request_repaint_of(ViewportId::ROOT);
+                    }
+                } else {
+                    viewport.initialize_window(
+                        event_loop,
+                        egui_ctx,
+                        viewport_from_window,
+                        painter,
+                        *clipboard_shortcuts,
+                        event_loop_proxy,
+                    );
+                }
             });
         }
 
@@ -1420,6 +1721,7 @@ fn render_immediate_viewport(
     // ------------------------------------------
 
     let mut shared_mut = shared.borrow_mut();
+    let prune = shared_mut.failed_opens.is_none();
     let SharedState {
         viewports,
         pending_delta,
@@ -1521,23 +1823,43 @@ fn render_immediate_viewport(
         painter,
         viewport_from_window,
         accesskit_activation,
+        PruneViewports::windowed(prune),
     );
 }
 
-pub(crate) fn remove_viewports_not_in(
+#[derive(Clone, Copy)]
+enum PruneViewports {
+    Skip,
+    Windowed,
+    PublishedOnly,
+}
+
+impl PruneViewports {
+    fn windowed(prune: bool) -> Self {
+        if prune { Self::Windowed } else { Self::Skip }
+    }
+}
+
+fn remove_viewports_not_in(
     egui_ctx: &egui::Context,
     viewports: &mut Viewports,
     painter: &mut egui_wgpu::winit::Painter,
     viewport_from_window: &mut HashMap<WindowId, ViewportId>,
     accesskit_activation: &mut AccessKitActivation,
     viewport_output: &OrderedViewportIdMap<ViewportOutput>,
+    published_only: bool,
 ) {
     let active_viewports_ids: ViewportIdSet = viewport_output.keys().copied().collect();
-
-    // Prune dead viewports:
+    // The logical root can withdraw an unpublished declaration after a rejected attach.
+    let mut published = None::<ViewportIdSet>;
     viewports.retain(|id, _| {
         let keep = active_viewports_ids.contains(id);
-        if !keep {
+        if !keep
+            && (!published_only
+                || published
+                    .get_or_insert_with(|| viewport_from_window.values().copied().collect())
+                    .contains(id))
+        {
             super::viewport_hooks::with(|hooks| hooks.window_destroyed(*id));
         }
         keep
@@ -1555,6 +1877,7 @@ fn handle_viewport_output(
     painter: &mut egui_wgpu::winit::Painter,
     viewport_from_window: &mut HashMap<WindowId, ViewportId>,
     accesskit_activation: &mut AccessKitActivation,
+    prune: PruneViewports,
 ) {
     for (
         viewport_id,
@@ -1594,14 +1917,47 @@ fn handle_viewport_output(
         }
     }
 
-    remove_viewports_not_in(
-        egui_ctx,
-        viewports,
-        painter,
-        viewport_from_window,
-        accesskit_activation,
-        viewport_output,
-    );
+    if !matches!(prune, PruneViewports::Skip) {
+        remove_viewports_not_in(
+            egui_ctx,
+            viewports,
+            painter,
+            viewport_from_window,
+            accesskit_activation,
+            viewport_output,
+            matches!(prune, PruneViewports::PublishedOnly),
+        );
+    }
+}
+
+/// How often a viewport hands its AccessKit tree to the platform adapter while nothing but the tree's content changes.
+const ACCESSKIT_INTERVAL: core::time::Duration = core::time::Duration::from_millis(100);
+
+/// egui builds the whole AccessKit tree in every frame, and the platform adapter compares every node with the tree it
+/// holds (on Windows a large share of a frame that only moves the pointer: nothing changed). Each update holds the
+/// whole tree, so one held back loses nothing the next one does not carry: hand the adapter at most one update per
+/// [`ACCESSKIT_INTERVAL`], at once when the keyboard focus moves, and ask for a repaint at the end of the interval, so
+/// the tree of the last frame always arrives. A screen reader reads the adapter's tree, which so lags the screen by at
+/// most the interval.
+fn hold_back_accesskit(
+    egui_ctx: &egui::Context,
+    handed: &mut HashMap<ViewportId, (Instant, egui::accesskit::NodeId)>,
+    viewport_id: ViewportId,
+    platform_output: &mut egui::PlatformOutput,
+) {
+    let Some(update) = &platform_output.accesskit_update else {
+        return;
+    };
+    let now = Instant::now();
+    let held = handed.get(&viewport_id).is_some_and(|(at, focus)| {
+        now.duration_since(*at) < ACCESSKIT_INTERVAL && *focus == update.focus
+    });
+    if held {
+        platform_output.accesskit_update = None;
+        egui_ctx.request_repaint_after_for(ACCESSKIT_INTERVAL, viewport_id);
+    } else {
+        handed.insert(viewport_id, (now, update.focus));
+    }
 }
 
 /// Remove and return this viewport's `IMEAllowed` commands so they can be applied before
@@ -1715,5 +2071,414 @@ fn initialize_or_update_viewport<'a>(
 
             entry.into_mut()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(focus: u64) -> egui::PlatformOutput {
+        let root = egui::accesskit::NodeId(1);
+        egui::PlatformOutput {
+            accesskit_update: Some(egui::accesskit::TreeUpdate {
+                nodes: vec![(
+                    root,
+                    egui::accesskit::Node::new(egui::accesskit::Role::Window),
+                )],
+                tree: Some(egui::accesskit::TreeInfo::new(root)),
+                tree_id: egui::accesskit::TreeId::ROOT,
+                focus: egui::accesskit::NodeId(focus),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The adapter gets at most one tree per interval, at once when the focus moves, and the held-back state is
+    /// repainted for.
+    #[test]
+    fn the_adapter_gets_one_tree_per_interval_unless_the_focus_moves() {
+        let ctx = egui::Context::default();
+        let mut handed = HashMap::default();
+        let id = ViewportId::ROOT;
+        let handed_now = |handed: &mut HashMap<ViewportId, (Instant, egui::accesskit::NodeId)>,
+                          focus: u64| {
+            let mut out = output(focus);
+            hold_back_accesskit(&ctx, handed, id, &mut out);
+            out.accesskit_update.is_some()
+        };
+        assert!(handed_now(&mut handed, 1), "the first tree goes through");
+        assert!(
+            !handed_now(&mut handed, 1),
+            "the next one within the interval is held back"
+        );
+        assert!(
+            handed_now(&mut handed, 2),
+            "a tree whose focus moved goes through at once"
+        );
+        if let Some(earlier) = Instant::now().checked_sub(ACCESSKIT_INTERVAL) {
+            handed.insert(id, (earlier, egui::accesskit::NodeId(2)));
+            assert!(
+                handed_now(&mut handed, 2),
+                "once the interval has passed, a tree goes through"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "wayland"))]
+#[expect(
+    clippy::print_stderr,
+    reason = "native QA collects only explicit non-secret fixture markers"
+)]
+#[expect(
+    clippy::missing_assert_message,
+    reason = "the fixture's assertions include test names and values"
+)]
+mod native_fixtures {
+    use super::*;
+    use crate::native::windowless_root::FAILED_SURFACE_FOR_FIXTURE;
+
+    use core::sync::atomic::{AtomicU8, Ordering};
+    use winit::platform::wayland::EventLoopBuilderExtWayland as _;
+
+    fn first_document() -> ViewportId {
+        ViewportId::from_hash_of("windowless fixture A")
+    }
+
+    fn second_document() -> ViewportId {
+        ViewportId::from_hash_of("windowless fixture B")
+    }
+
+    #[derive(Default)]
+    struct Observations {
+        // 0: wait for initial pass, 1: dirty the first document, 2: open second,
+        // 3: edit the first after the failure, 4: success.
+        phase: AtomicU8,
+        created: Mutex<Vec<(ViewportId, WindowId)>>,
+    }
+
+    impl crate::ViewportHooks for Observations {
+        fn window_created(&self, id: ViewportId, window: &Window) {
+            self.created.lock().push((id, window.id()));
+        }
+
+        fn raw_input(&self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+            if input.viewport_id != first_document() {
+                return;
+            }
+            let inject = match self.phase.load(Ordering::Relaxed) {
+                1 => "unsaved",
+                3 => " continued",
+                _ => return,
+            };
+            // Deliberately inject at the document raw-input boundary. This checks the
+            // document's real widget/input path, not physical keyboard or compositor focus.
+            input.focused = true;
+            input.events.push(egui::Event::Text(inject.to_owned()));
+        }
+    }
+
+    struct Probe {
+        logical: bool,
+        observed: Arc<Observations>,
+        text: String,
+        failure_count: usize,
+    }
+
+    impl App for Probe {
+        fn ui(&mut self, ui: &mut egui::Ui, frame: &mut crate::Frame) {
+            let ctx = ui.ctx().clone();
+            assert_eq!(frame.winit_window().is_none(), self.logical);
+            let closing = ui.input(|input| input.viewport().close_requested());
+            if !self.logical {
+                ui.label("Windowed control");
+                self.observed.phase.store(4, Ordering::Relaxed);
+            } else if self.observed.phase.load(Ordering::Relaxed) < 4 {
+                let phase_at_start = self.observed.phase.load(Ordering::Relaxed);
+                assert_eq!(
+                    ctx.try_show_viewport_immediate(
+                        first_document(),
+                        ViewportBuilder::default()
+                            .with_title("Windowless fixture A")
+                            .with_inner_size([400.0, 240.0]),
+                        |ui, class| {
+                            assert!(class == ViewportClass::Immediate);
+                            let editor = ui.text_edit_singleline(&mut self.text);
+                            match phase_at_start {
+                                0 => {
+                                    editor.request_focus();
+                                    self.observed.phase.store(1, Ordering::Relaxed);
+                                }
+                                1 => {
+                                    assert_eq!(self.text, "unsaved");
+                                    self.observed.phase.store(2, Ordering::Relaxed);
+                                }
+                                3 => {
+                                    assert_eq!(self.text, "unsaved continued");
+                                    self.observed.phase.store(4, Ordering::Relaxed);
+                                }
+                                _ => {}
+                            }
+                        },
+                    ),
+                    Some(())
+                );
+                if phase_at_start == 2 {
+                    assert_eq!(self.text, "unsaved");
+                    assert!(
+                        ctx.try_show_viewport_immediate(
+                            second_document(),
+                            ViewportBuilder::default()
+                                .with_title("Windowless fixture B")
+                                .with_inner_size([400.0, 240.0]),
+                            |_, _| panic!("a failed surface must not run the second document"),
+                        )
+                        .is_none()
+                    );
+                }
+            }
+            if self.observed.phase.load(Ordering::Relaxed) == 4 && !closing {
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Close);
+            } else if !closing {
+                ctx.request_repaint_after(core::time::Duration::from_millis(40));
+            }
+        }
+
+        fn on_viewport_open_failed(&mut self, failure: &crate::ViewportOpenFailure) {
+            self.failure_count += 1;
+            assert_eq!(self.failure_count, 1);
+            assert_eq!(failure.viewport_id, second_document());
+            assert_eq!(failure.stage, ViewportOpenStage::Surface);
+            assert_eq!(self.text, "unsaved");
+            assert_eq!(self.observed.phase.load(Ordering::Relaxed), 2);
+            self.observed.phase.store(3, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native Wayland session"]
+    fn windowed_or_dirty_survivor() -> crate::Result<()> {
+        let mode = std::env::var("EFRAME_WINDOWLESS_FIXTURE")
+            .expect("choose windowed-wgpu, windowed-glow, or dirty-survivor");
+        let logical = mode.starts_with("dirty-survivor");
+        let renderer = match mode.as_str() {
+            "windowed-wgpu" | "dirty-survivor" => crate::Renderer::Wgpu,
+            #[cfg(feature = "glow")]
+            "windowed-glow" | "dirty-survivor-glow" => crate::Renderer::Glow,
+            other => panic!("unrecognized case {other}"),
+        };
+        let observed = Arc::new(Observations::default());
+        if logical {
+            FAILED_SURFACE_FOR_FIXTURE.with(|selected| selected.set(Some(second_document())));
+        }
+        let capture = Arc::clone(&observed);
+        let mut options = NativeOptions {
+            renderer,
+            viewport: ViewportBuilder::default()
+                .with_title("Windowless fixture controller")
+                .with_inner_size([400.0, 240.0]),
+            event_loop_builder: Some(Box::new(|builder| {
+                builder.with_wayland().with_any_thread(true);
+            })),
+            viewport_hooks: Some(Arc::clone(&observed) as Arc<dyn crate::ViewportHooks>),
+            persistence_path: None,
+            persist_window: false,
+            ..Default::default()
+        };
+        if logical {
+            options.root_viewport_mode = RootViewportMode::Windowless;
+        }
+        crate::run_native(
+            "windowless fixture",
+            options,
+            Box::new(move |cc| {
+                assert_eq!(cc.winit_window().is_none(), logical);
+                if let Some(state) = &cc.wgpu_render_state {
+                    let adapter = state.adapter.get_info();
+                    eprintln!(
+                        "fixture adapter: {} {:?} {:?}",
+                        adapter.name, adapter.backend, adapter.device_type
+                    );
+                }
+                Ok(Box::new(Probe {
+                    logical,
+                    observed: capture,
+                    text: String::new(),
+                    failure_count: 0,
+                }))
+            }),
+        )?;
+        assert_eq!(observed.phase.load(Ordering::Relaxed), 4);
+        let created = observed.created.lock();
+        assert_eq!(
+            created.len(),
+            1,
+            "no new root/sibling viewport or survivor recreation: {created:?}"
+        );
+        assert_eq!(
+            created[0].0,
+            if logical {
+                first_document()
+            } else {
+                ViewportId::ROOT
+            }
+        );
+        eprintln!("{mode} retained {:?} and exited cleanly", created[0]);
+        Ok(())
+    }
+    const ACTIVATION_APP_ID: &str = "com.storytold.WindowlessActivationProbe";
+
+    struct ActivationProbe {
+        logical: bool,
+        launch: Instant,
+        text: [String; 3],
+        focused: [bool; 3],
+        failed_candidates: usize,
+    }
+
+    impl ActivationProbe {
+        fn verify_exit(&self) {
+            assert_eq!(self.failed_candidates, usize::from(self.logical));
+            eprintln!("activation fixture exit");
+        }
+
+        fn draw_document(&mut self, ui: &mut egui::Ui, i: usize, title: &str) {
+            let focused = ui.input(|input| input.focused);
+            let editor = ui.text_edit_singleline(&mut self.text[i]);
+            ui.label(title);
+            if focused && !self.focused[i] {
+                // Only focus the widget once the OS reports that its native window is focused.
+                editor.request_focus();
+                eprintln!("activation fixture keyboard-enter {title}");
+            }
+            self.focused[i] = focused;
+            if editor.changed() {
+                eprintln!(
+                    "activation fixture edit {title} {}",
+                    self.text[i].chars().count()
+                );
+            }
+        }
+    }
+
+    impl App for ActivationProbe {
+        fn ui(&mut self, ui: &mut egui::Ui, frame: &mut crate::Frame) {
+            assert_eq!(frame.winit_window().is_none(), self.logical);
+            let ctx = ui.ctx().clone();
+            if self.logical {
+                for (i, title) in ["Rejected Candidate", "Eligible Document", "Later Document"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if (i == 0 && self.failed_candidates != 0)
+                        || (i == 2 && self.launch.elapsed() < core::time::Duration::from_secs(2))
+                    {
+                        continue;
+                    }
+                    let result = ctx.try_show_viewport_immediate(
+                        ViewportId::from_hash_of(title),
+                        ViewportBuilder::default()
+                            .with_title(title)
+                            .with_app_id(ACTIVATION_APP_ID)
+                            .with_inner_size([430.0, 250.0]),
+                        |ui, class| {
+                            assert!(i != 0 && class == ViewportClass::Immediate);
+                            self.draw_document(ui, i, title);
+                        },
+                    );
+                    assert_eq!(result.is_some(), i != 0);
+                }
+            } else {
+                self.draw_document(ui, 0, "Windowed Control");
+            }
+            if self.launch.elapsed() > core::time::Duration::from_secs(30) {
+                if !ui.input(|input| input.viewport().close_requested()) {
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Close);
+                }
+            } else {
+                ctx.request_repaint_after(core::time::Duration::from_millis(180));
+            }
+        }
+
+        fn on_viewport_open_failed(&mut self, failure: &crate::ViewportOpenFailure) {
+            assert_eq!(
+                failure.viewport_id,
+                ViewportId::from_hash_of("Rejected Candidate")
+            );
+            assert_eq!(failure.stage, ViewportOpenStage::Surface);
+            self.failed_candidates += 1;
+            assert_eq!(self.failed_candidates, 1);
+            eprintln!("activation fixture rejected candidate at surface attach");
+        }
+
+        #[cfg(feature = "glow")]
+        fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+            self.verify_exit();
+        }
+
+        #[cfg(not(feature = "glow"))]
+        fn on_exit(&mut self) {
+            self.verify_exit();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a genuine StartupNotify desktop-entry launch"]
+    fn startup_activation_probe() -> crate::Result<()> {
+        let mode =
+            std::env::var("EFRAME_ACTIVATION_FIXTURE").expect("choose windowed or first-fails");
+        let logical = match mode.as_str() {
+            "windowed" => false,
+            "first-fails" => true,
+            _ => panic!("unknown fixture mode"),
+        };
+        let renderer = match std::env::var("EFRAME_FIXTURE_RENDERER").as_deref() {
+            Ok("wgpu") | Err(_) => crate::Renderer::Wgpu,
+            #[cfg(feature = "glow")]
+            Ok("glow") => crate::Renderer::Glow,
+            _ => panic!("unknown fixture renderer"),
+        };
+        if logical {
+            FAILED_SURFACE_FOR_FIXTURE.with(|selected| {
+                selected.set(Some(ViewportId::from_hash_of("Rejected Candidate")));
+            });
+        }
+        let mut options = NativeOptions {
+            renderer,
+            viewport: ViewportBuilder::default()
+                .with_title("Windowed Control")
+                .with_app_id(ACTIVATION_APP_ID)
+                .with_inner_size([430.0, 250.0]),
+            event_loop_builder: Some(Box::new(|builder| {
+                builder.with_wayland().with_any_thread(true);
+            })),
+            persist_window: false,
+            ..Default::default()
+        };
+        if logical {
+            options.root_viewport_mode = RootViewportMode::Windowless;
+        }
+        crate::run_native(
+            ACTIVATION_APP_ID,
+            options,
+            Box::new(move |cc| {
+                assert_eq!(cc.winit_window().is_none(), logical);
+                if let Some(state) = &cc.wgpu_render_state {
+                    let adapter = state.adapter.get_info();
+                    eprintln!(
+                        "activation fixture adapter {} {:?} {:?}",
+                        adapter.name, adapter.backend, adapter.device_type
+                    );
+                }
+                Ok(Box::new(ActivationProbe {
+                    logical,
+                    launch: Instant::now(),
+                    text: Default::default(),
+                    focused: Default::default(),
+                    failed_candidates: 0,
+                }))
+            }),
+        )
     }
 }

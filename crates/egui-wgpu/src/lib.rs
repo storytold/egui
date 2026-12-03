@@ -211,6 +211,38 @@ impl RenderState {
         compatible_surface: Option<&wgpu::Surface<'static>>,
         options: RendererOptions,
     ) -> Result<Self, WgpuError> {
+        Self::create_impl(config, instance, compatible_surface, None, options).await
+    }
+
+    /// Creates a [`RenderState`] before any presentation surface exists.
+    ///
+    /// For a renderer whose first window comes later, e.g. eframe's windowless root on Wayland,
+    /// where any window would be a shell-visible toplevel. The adapter is selected exactly as by
+    /// [`Self::create`] with no compatible surface (the configured backends, power preference and
+    /// native adapter selector are respected). `target_format` then picks the render target
+    /// format from the selected adapter, because every later surface must accept that format.
+    ///
+    /// Selection cannot consider presentation support. Attach each later window with a check,
+    /// e.g. the winit `Painter::set_window_checked`.
+    ///
+    /// # Errors
+    /// Wgpu initialization may fail due to incompatible hardware or driver for a given config.
+    pub async fn create_without_surface(
+        config: &WgpuConfiguration,
+        instance: &wgpu::Instance,
+        target_format: fn(&wgpu::AdapterInfo) -> wgpu::TextureFormat,
+        options: RendererOptions,
+    ) -> Result<Self, WgpuError> {
+        Self::create_impl(config, instance, None, Some(target_format), options).await
+    }
+
+    async fn create_impl(
+        config: &WgpuConfiguration,
+        instance: &wgpu::Instance,
+        compatible_surface: Option<&wgpu::Surface<'static>>,
+        target_format_for_adapter: Option<fn(&wgpu::AdapterInfo) -> wgpu::TextureFormat>,
+        options: RendererOptions,
+    ) -> Result<Self, WgpuError> {
         profiling::scope!("RenderState::create"); // async yield give bad names using `profile_function`
 
         // This is always an empty list on web.
@@ -272,14 +304,18 @@ impl RenderState {
 
         log_adapter_info(&adapter.get_info());
 
-        let surface_formats = {
-            profiling::scope!("get_capabilities");
-            compatible_surface.map_or_else(
-                || vec![wgpu::TextureFormat::Rgba8Unorm],
-                |s| s.get_capabilities(&adapter).formats,
-            )
+        let target_format = if let Some(target_format_for_adapter) = target_format_for_adapter {
+            target_format_for_adapter(&adapter.get_info())
+        } else {
+            let surface_formats = {
+                profiling::scope!("get_capabilities");
+                compatible_surface.map_or_else(
+                    || vec![wgpu::TextureFormat::Rgba8Unorm],
+                    |s| s.get_capabilities(&adapter).formats,
+                )
+            };
+            crate::preferred_framebuffer_format(&surface_formats)?
         };
-        let target_format = crate::preferred_framebuffer_format(&surface_formats)?;
 
         // Return startup pipeline errors so eframe's caller can retry with another renderer.
         #[cfg(feature = "winit")]

@@ -12,6 +12,11 @@ use std::sync::Arc;
 struct SurfaceState {
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
+
+    /// The surface's default configuration, asked for once when the surface is installed:
+    /// the capability query behind it costs milliseconds on some drivers and its answer
+    /// does not change with the window's size, so a resize only puts its own size in.
+    default_config: wgpu::SurfaceConfiguration,
     width: u32,
     height: u32,
     // `width` and `height` are the size the surface is configured at,
@@ -213,10 +218,9 @@ impl Painter {
             present_mode,
             alpha_mode: surface_state.alpha_mode,
             view_formats: vec![render_state.target_format],
-            ..surface_state
-                .surface
-                .get_default_config(&render_state.adapter, width, height)
-                .expect("The surface isn't supported by this adapter")
+            width,
+            height,
+            ..surface_state.default_config.clone()
         };
 
         if let Some(desired_maximum_frame_latency) = desired_maximum_frame_latency {
@@ -326,6 +330,66 @@ impl Painter {
         Ok(())
     }
 
+    /// Creates the render state with no window, if it does not exist yet.
+    ///
+    /// No surface is created or installed. See [`RenderState::create_without_surface`].
+    ///
+    /// # Errors
+    /// Wgpu initialization may fail due to incompatible hardware or driver for a given config.
+    pub async fn init_render_state_without_surface(
+        &mut self,
+        target_format: fn(&wgpu::AdapterInfo) -> wgpu::TextureFormat,
+    ) -> Result<(), crate::WgpuError> {
+        if self.render_state.is_none() {
+            self.render_state = Some(
+                RenderState::create_without_surface(
+                    &self.config,
+                    &self.instance,
+                    target_format,
+                    self.options,
+                )
+                .await?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::set_window`], but checks a new surface against the existing render state first.
+    ///
+    /// For render state created by [`Self::init_render_state_without_surface`], whose adapter and
+    /// target format were chosen before any window existed. If the adapter cannot present to the
+    /// window at all, or not in the render state's target format, this returns an error and
+    /// keeps nothing for `viewport_id`, where [`Self::set_window`] could panic while configuring
+    /// the surface. Without render state it behaves exactly like [`Self::set_window`] with
+    /// `Some(window)`, which picks an adapter compatible with this window.
+    ///
+    /// # Errors
+    /// [`crate::WgpuError::NoSurfaceFormatsAvailable`] if the adapter cannot present the window
+    /// in the target format; otherwise the errors of [`Self::set_window`].
+    pub async fn set_window_checked(
+        &mut self,
+        viewport_id: ViewportId,
+        window: Arc<winit::window::Window>,
+    ) -> Result<(), crate::WgpuError> {
+        profiling::scope!("Painter::set_window_checked");
+        if self.surfaces.contains_key(&viewport_id) {
+            return Ok(());
+        }
+        let size = window.inner_size();
+        let surface = self.instance.create_surface(window)?;
+        if let Some(render_state) = &self.render_state {
+            let formats = surface.get_capabilities(&render_state.adapter).formats;
+            if !formats.contains(&render_state.target_format) {
+                log::warn!(
+                    "The adapter cannot present this window in {:?}; supported formats: {formats:?}",
+                    render_state.target_format
+                );
+                return Err(crate::WgpuError::NoSurfaceFormatsAvailable);
+            }
+        }
+        self.add_surface(surface, viewport_id, size).await
+    }
+
     async fn add_surface(
         &mut self,
         surface: wgpu::Surface<'static>,
@@ -397,6 +461,16 @@ impl Painter {
                 wgpu::CompositeAlphaMode::Auto
             }
         };
+        let default_config = {
+            // Panic: as before, at the first configure; the same failure mode as `alpha_mode` above.
+            let render_state = self
+                .render_state
+                .as_ref()
+                .expect("install_surface called before render_state initialization");
+            surface
+                .get_default_config(&render_state.adapter, width.max(1), height.max(1))
+                .expect("The surface isn't supported by this adapter")
+        };
         // Store the fitted size, so nothing configures the window's own.
         // `render_scale` starts at 1 so that the resize below, which sets it, logs the fit once.
         let (fit_width, fit_height, _) = surface_fit(width, height, self.max_surface_side());
@@ -410,6 +484,7 @@ impl Painter {
                 window_height: height,
                 render_scale: 1.0,
                 alpha_mode,
+                default_config,
                 resizing,
                 needs_reconfigure: false,
                 needs_recreate: false,

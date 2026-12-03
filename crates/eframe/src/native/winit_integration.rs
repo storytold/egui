@@ -117,6 +117,19 @@ pub trait WinitApp {
         mode: PassMode,
     ) -> crate::Result<EventResult>;
 
+    /// Only opted-in renderers have a logical root. It has no native redraw event.
+    fn has_logical_root(&self) -> bool {
+        false
+    }
+
+    fn run_logical_root(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _mode: PassMode,
+    ) -> crate::Result<EventResult> {
+        Ok(EventResult::Wait)
+    }
+
     fn suspended(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult>;
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult>;
@@ -157,6 +170,12 @@ pub enum EventResult {
     RepaintNext(WindowId),
 
     RepaintAt(WindowId, Instant),
+
+    /// Run the controller on its own deadline without manufacturing a native `WindowId`.
+    RepaintLogicalRootAt(Instant, PassMode),
+
+    /// Save, drop child surfaces, and exit even when there is no native Destroyed event.
+    CloseLogicalRoot,
 
     /// Causes a save of the client state when the persistence feature is enabled.
     Save,
