@@ -224,6 +224,10 @@ fn last_transparent_command(commands: &[egui::ViewportCommand]) -> Option<bool> 
     })
 }
 
+fn use_opaque_immediate_framebuffer(logical_root: bool, transparent_hint: bool) -> bool {
+    logical_root && !transparent_hint
+}
+
 fn is_wayland_window(window: &Window) -> bool {
     window.window_handle().is_ok_and(|handle| {
         matches!(
@@ -833,12 +837,7 @@ impl GlowWinitRunning<'_> {
                 .as_mut()
                 .map_or_else(Vec::new, |failed| failed.take_pending());
             (
-                egui::RawInput {
-                    viewport_id: ViewportId::ROOT,
-                    viewports,
-                    focused: false,
-                    ..Default::default()
-                },
+                super::windowless_root::root_input(viewports, glutin.max_texture_side),
                 failures,
             )
         };
@@ -2371,6 +2370,7 @@ fn render_immediate_viewport(
     let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
     let mut glutin = glutin.borrow_mut();
+    let logical_root = glutin.failed_opens.is_some();
 
     let GlutinWindowContext {
         current_gl_context,
@@ -2433,14 +2433,15 @@ fn render_immediate_viewport(
         pending_delta,
     );
 
-    // On Wayland, winit declares every window that is not transparent fully opaque. This pass
+    // For windowless documents on Wayland, winit declares non-transparent windows fully opaque. This pass
     // cleared to transparent black and painted on top of that, so the buffer still has alpha
     // below one wherever nothing opaque was painted. Some compositors then show stale pixels of
     // whatever was beneath the window there, so make the buffer as opaque as its declaration.
     // The swap below commits the opaque region last given to winit, which `transparent_hint`
     // follows as each command is applied. `Transparent` commands from this pass are applied
     // after the swap, so like the region they take effect with the next frame.
-    if !transparent_hint && is_wayland_window(window) {
+    if use_opaque_immediate_framebuffer(logical_root, transparent_hint) && is_wayland_window(window)
+    {
         make_default_framebuffer_opaque(painter.borrow().gl());
     }
 
@@ -2553,8 +2554,19 @@ fn save_screenshot_and_exit(
 
 #[cfg(test)]
 mod tests {
-    use super::{context_attributes_to_try, create_first_context, last_transparent_command};
+    use super::{
+        context_attributes_to_try, create_first_context, last_transparent_command,
+        use_opaque_immediate_framebuffer,
+    };
     use egui::ViewportCommand;
+
+    #[test]
+    fn only_opaque_windowless_immediate_windows_need_the_alpha_workaround() {
+        assert!(!use_opaque_immediate_framebuffer(false, false));
+        assert!(!use_opaque_immediate_framebuffer(false, true));
+        assert!(!use_opaque_immediate_framebuffer(true, true));
+        assert!(use_opaque_immediate_framebuffer(true, false));
+    }
 
     #[test]
     fn last_transparent_command_wins() {

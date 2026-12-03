@@ -1209,6 +1209,20 @@ pub enum RootViewportMode {
     #[default]
     Windowed,
     /// The root runs application logic without owning a window. Only child viewports present.
+    ///
+    /// The logical root has no native input or output target. Platform output from its logic
+    /// and UI passes (clipboard, URLs, IME and cursor changes) is discarded rather than sent to
+    /// a different window. Emit it from a document viewport's UI instead. Root viewport commands
+    /// other than close and cancel-close are ignored; for example, request screenshots from a
+    /// document viewport, not `ROOT`.
+    ///
+    /// Use [`egui::Context::try_show_viewport_immediate`] to handle a failed immediate document
+    /// attachment without panicking. An app also receives [`App::on_viewport_open_failed`].
+    ///
+    /// Native windowless startup on Linux requires Wayland, not X11 or `XWayland`. Glow on Wayland
+    /// additionally requires `EGL_KHR_surfaceless_context`. Android and iOS are not supported.
+    /// [`crate::run_native`] returns [`crate::Error::UnsupportedConfiguration`] for these
+    /// unsupported configurations; it does not fall back to a visible root window.
     Windowless,
 }
 

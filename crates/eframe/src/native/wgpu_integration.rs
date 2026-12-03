@@ -742,12 +742,7 @@ impl WgpuWinitRunning<'_> {
                 .as_mut()
                 .map_or_else(Vec::new, |failed| failed.take_pending());
             (
-                egui::RawInput {
-                    viewport_id: ViewportId::ROOT,
-                    viewports,
-                    focused: false,
-                    ..Default::default()
-                },
+                super::windowless_root::root_input(viewports, shared.painter.max_texture_side()),
                 failures,
             )
         };

@@ -7,6 +7,20 @@ use egui::ViewportId;
 use super::winit_integration::PassMode;
 use crate::{ViewportOpenFailure, ViewportOpenStage};
 
+/// The renderer limit must agree with the document passes: all viewports share the font atlas.
+pub(super) fn root_input(
+    viewports: egui::ViewportIdMap<egui::ViewportInfo>,
+    max_texture_side: Option<usize>,
+) -> egui::RawInput {
+    egui::RawInput {
+        viewport_id: ViewportId::ROOT,
+        viewports,
+        focused: false,
+        max_texture_side,
+        ..Default::default()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RootDeadline {
     full: Option<Instant>,
@@ -135,6 +149,90 @@ mod tests {
     use core::{cell::Cell, time::Duration};
 
     use super::*;
+
+    #[test]
+    fn alternating_root_and_document_passes_keep_the_renderer_font_atlas() {
+        let ctx = egui::Context::default();
+        let document = ViewportId::from_hash_of("document");
+        let limit = Some(4096);
+        let root = || {
+            root_input(
+                [
+                    (ViewportId::ROOT, egui::ViewportInfo::default()),
+                    (document, egui::ViewportInfo::default()),
+                ]
+                .into_iter()
+                .collect(),
+                limit,
+            )
+        };
+        let document_input = || egui::RawInput {
+            viewport_id: document,
+            max_texture_side: limit,
+            focused: true,
+            ..root()
+        };
+        let uploads_atlas = |input| {
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.label("Windowless document");
+            });
+            let uploaded = out
+                .textures_delta
+                .set
+                .get(&egui::TextureId::default())
+                .is_some_and(|deltas| deltas.iter().any(egui::epaint::ImageDelta::is_whole));
+            out.textures_delta.clear();
+            uploaded
+        };
+        assert!(uploads_atlas(root()), "the initial pass creates an atlas");
+        assert!(
+            !uploads_atlas(document_input()),
+            "entering the document must not replace the root's atlas"
+        );
+        let logic_input = root();
+        assert_eq!(logic_input.max_texture_side, limit);
+        let _ = ctx.run_logic(&logic_input, |_| {});
+        for input in [root(), document_input(), root()] {
+            assert!(
+                !uploads_atlas(input),
+                "switching between root and document must not replace the atlas"
+            );
+        }
+    }
+
+    #[test]
+    fn logical_root_does_not_redirect_native_commands_to_documents() {
+        let document = ViewportId::from_hash_of("document");
+        let mut commands = [
+            (
+                ViewportId::ROOT,
+                vec![
+                    egui::ViewportCommand::Close,
+                    egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(|_| {
+                        panic!("a root without a surface cannot answer a screenshot");
+                    })),
+                ],
+            ),
+            (
+                document,
+                vec![egui::ViewportCommand::Title("Document".into())],
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let mut delivered = Vec::new();
+        assert!(apply_logic_commands(&mut commands, |id, commands| {
+            delivered.push((id, commands));
+        }));
+        assert!(commands.is_empty());
+        assert_eq!(
+            delivered,
+            [(
+                document,
+                vec![egui::ViewportCommand::Title("Document".into())]
+            )]
+        );
+    }
 
     #[test]
     fn windowed_is_default_and_clone_preserves_opt_in() {
