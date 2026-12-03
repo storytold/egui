@@ -813,6 +813,8 @@ impl WinitApp for GlowWinitApp<'_> {
             let glutin = &mut *running.glutin.borrow_mut();
             if let Some(viewport_id) = glutin.viewport_from_window.get(&event.window_id).copied()
                 && let Some(viewport) = glutin.viewports.get_mut(&viewport_id)
+                // Not an earlier window of a recreated viewport, which the app may still hold.
+                && viewport.window.as_ref().is_some_and(|w| w.id() == event.window_id)
                 && let Some(egui_winit) = &mut viewport.egui_winit
             {
                 return Ok(winit_integration::on_accesskit_window_event(
@@ -1301,7 +1303,15 @@ impl GlowWinitRunning<'_> {
         event: &winit::event::WindowEvent,
     ) -> EventResult {
         let mut glutin = self.glutin.borrow_mut();
-        let viewport_id = glutin.viewport_from_window.get(&window_id).copied();
+        let route = super::run::window_route(&glutin.viewport_from_window, window_id, |id| {
+            let viewport = glutin.viewports.get(&id)?;
+            Some(viewport.window.as_ref().map(|window| window.id()))
+        });
+        let viewport_id = match route {
+            super::run::WindowRoute::Viewport(id) => Some(id),
+            super::run::WindowRoute::Unknown => None,
+            super::run::WindowRoute::Retired => return EventResult::Wait,
+        };
 
         // On Windows, if a window is resized by the user, it should repaint synchronously, inside the
         // event handler.
@@ -1882,7 +1892,7 @@ impl GlutinWindowContext {
         #[cfg(all(target_os = "linux", feature = "wayland"))]
         failed.on_document_attached(&window, visible);
         self.current_viewport = Some(id);
-        self.viewport_from_window.insert(window.id(), id);
+        super::run::route_window(&mut self.viewport_from_window, window.id(), id);
         self.window_from_viewport.insert(id, window.id());
         super::viewport_hooks::with(|hooks| hooks.window_created(id, &window));
         viewport.info = info;
@@ -2020,7 +2030,9 @@ impl GlutinWindowContext {
         }
 
         // This runs on every frame; report a window only when it is new for this viewport.
-        if self.viewport_from_window.insert(window.id(), viewport_id) != Some(viewport_id) {
+        if super::run::route_window(&mut self.viewport_from_window, window.id(), viewport_id)
+            != Some(viewport_id)
+        {
             super::viewport_hooks::with(|hooks| hooks.window_created(viewport_id, window));
         }
         self.window_from_viewport.insert(viewport_id, window.id());

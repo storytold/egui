@@ -681,6 +681,8 @@ impl WinitApp for WgpuWinitApp<'_> {
             } = &mut *shared_lock;
             if let Some(&viewport_id) = viewport_from_window.get(&event.window_id)
                 && let Some(viewport) = viewports.get_mut(&viewport_id)
+                // Not an earlier window of a recreated viewport, which the app may still hold.
+                && viewport.window.as_ref().is_some_and(|w| w.id() == event.window_id)
                 && let Some(egui_winit) = &mut viewport.egui_winit
             {
                 return Ok(winit_integration::on_accesskit_window_event(
@@ -1224,7 +1226,15 @@ impl WgpuWinitRunning<'_> {
         } = self;
         let mut shared = shared.borrow_mut();
 
-        let viewport_id = shared.viewport_from_window.get(&window_id).copied();
+        let route = super::run::window_route(&shared.viewport_from_window, window_id, |id| {
+            let viewport = shared.viewports.get(&id)?;
+            Some(viewport.window.as_ref().map(|window| window.id()))
+        });
+        let viewport_id = match route {
+            super::run::WindowRoute::Viewport(id) => Some(id),
+            super::run::WindowRoute::Unknown => None,
+            super::run::WindowRoute::Retired => return EventResult::Wait,
+        };
 
         // On Windows, if a window is resized by the user, it should repaint synchronously, inside the
         // event handler. If this is not done, the compositor will assume that the window does not want
@@ -1461,7 +1471,7 @@ impl Viewport {
         self.show_after_first_paint = self.builder.visible != Some(false);
         #[cfg(all(target_os = "linux", feature = "wayland"))]
         failed.on_document_attached(&window, self.show_after_first_paint);
-        windows_id.insert(window.id(), id);
+        super::run::route_window(windows_id, window.id(), id);
         super::viewport_hooks::with(|hooks| hooks.window_created(id, &window));
         self.window = Some(window);
         self.egui_winit = Some(state);
@@ -1490,7 +1500,7 @@ impl Viewport {
         let hidden_builder = self.builder.clone().with_visible(false);
         match egui_winit::create_window(egui_ctx, event_loop, &hidden_builder) {
             Ok(window) => {
-                windows_id.insert(window.id(), viewport_id);
+                super::run::route_window(windows_id, window.id(), viewport_id);
                 super::viewport_hooks::with(|hooks| hooks.window_created(viewport_id, &window));
 
                 let window = Arc::new(window);
@@ -2285,8 +2295,9 @@ mod native_fixtures {
         ViewportId::from_hash_of("windowless lease fixture")
     }
 
-    /// Closes and reopens a windowless document while the app holds the first document's window,
-    /// as a dialog parented to it would, then releases it on the event-loop thread.
+    /// Closes, reopens and then recreates (by a builder change) a windowless document while the
+    /// app holds the previous window, as a dialog parented to it would, and releases it on the
+    /// event-loop thread.
     struct LeaseProbe {
         observed: Arc<Observations>,
         lease: Option<(crate::ViewportWindowKey, Arc<Window>)>,
@@ -2294,13 +2305,19 @@ mod native_fixtures {
     }
 
     impl LeaseProbe {
-        fn show_document(&self, ctx: &egui::Context) -> (crate::ViewportWindowKey, Arc<Window>) {
+        fn show_document(
+            &self,
+            ctx: &egui::Context,
+            recreated: bool,
+        ) -> (crate::ViewportWindowKey, Arc<Window>) {
             let mut resolved = None;
             let shown = ctx.try_show_viewport_immediate(
                 lease_document(),
                 ViewportBuilder::default()
                     .with_title("Windowless lease fixture")
-                    .with_inner_size([320.0, 200.0]),
+                    .with_inner_size([320.0, 200.0])
+                    // Changing this recreates the window.
+                    .with_maximize_button(!recreated),
                 |ui, _| {
                     ui.label("Lease fixture");
                     resolved = self.observed.attached_window(lease_document());
@@ -2308,6 +2325,15 @@ mod native_fixtures {
             );
             assert_eq!(shown, Some(()), "the document opens");
             resolved.expect("an open document resolves its window in its UI pass")
+        }
+
+        /// The held window is still a valid window after its detach.
+        fn check_held(&self) {
+            let (key, window) = self.lease.as_ref().expect("a window is held");
+            assert!(self.observed.detached.lock().contains(key));
+            assert_eq!(window.id(), key.window_id());
+            assert!(window.window_handle().is_ok());
+            assert!(window.display_handle().is_ok());
         }
     }
 
@@ -2321,18 +2347,16 @@ mod native_fixtures {
             let next = match phase {
                 // Open the document and hold its window.
                 0 => {
-                    self.lease = Some(self.show_document(&ctx));
+                    self.lease = Some(self.show_document(&ctx, false));
                     1
                 }
                 // Close the document by no longer showing it.
                 1 => 2,
-                // The detach arrives; the held window is still a valid window.
+                // Wait for the detach; the held window stays valid.
                 2 => {
-                    let (key, window) = self.lease.as_ref().expect("held since phase 0");
+                    let (key, _) = self.lease.as_ref().expect("held since phase 0");
                     if self.observed.detached.lock().contains(key) {
-                        assert_eq!(window.id(), key.window_id());
-                        assert!(window.window_handle().is_ok());
-                        assert!(window.display_handle().is_ok());
+                        self.check_held();
                         assert!(self.observed.attached_window(lease_document()).is_none());
                         3
                     } else {
@@ -2341,18 +2365,31 @@ mod native_fixtures {
                         2
                     }
                 }
-                // Reopen the same viewport: a new key and a new window; then release the old one.
+                // Reopen the same viewport: a new key and a new window. Release the old one and
+                // hold the new one.
                 3 => {
                     let (old_key, old) = self.lease.take().expect("held since phase 0");
-                    let (new_key, new) = self.show_document(&ctx);
+                    let (new_key, new) = self.show_document(&ctx, false);
                     assert_ne!(new_key, old_key);
                     assert!(!Arc::ptr_eq(&new, &old));
                     drop(old);
+                    self.lease = Some((new_key, new));
                     4
                 }
-                // Keep the reopened document a few frames while winit destroys the released one.
-                4..=9 => {
-                    let _ = self.show_document(&ctx);
+                // A builder change recreates the window while it is held: the held key is
+                // detached before the replacement attaches, within this show.
+                4 => {
+                    let (recreated_key, recreated) = self.show_document(&ctx, true);
+                    let (held_key, held) = self.lease.as_ref().expect("held since phase 3");
+                    assert_ne!(recreated_key, *held_key);
+                    assert_ne!(recreated.id(), held.id());
+                    self.check_held();
+                    self.lease = None;
+                    5
+                }
+                // Keep the document a few frames while winit destroys the released windows.
+                5..=9 => {
+                    let _ = self.show_document(&ctx, true);
                     phase + 1
                 }
                 _ => {
@@ -2401,7 +2438,11 @@ mod native_fixtures {
         )?;
         assert!(observed.phase.load(Ordering::Relaxed) >= 10);
         let attached = observed.attached.lock();
-        assert_eq!(attached.len(), 2, "opened twice: {attached:?}");
+        assert_eq!(
+            attached.len(),
+            3,
+            "opened, reopened and recreated: {attached:?}"
+        );
         assert!(
             attached
                 .iter()
@@ -2413,7 +2454,9 @@ mod native_fixtures {
             "each attachment detached once, in order"
         );
         assert!(observed.live.lock().is_empty());
-        eprintln!("lease fixture ({renderer:?}) held a window across its close and exited cleanly");
+        eprintln!(
+            "lease fixture ({renderer:?}) held windows across close and recreation and exited cleanly"
+        );
         Ok(())
     }
 

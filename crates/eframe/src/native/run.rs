@@ -617,6 +617,59 @@ pub(super) fn notify_documents_destroyed(documents: Vec<egui::ViewportId>) {
     }
 }
 
+/// Where eframe sends a native event from a window.
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WindowRoute {
+    /// To this viewport.
+    Viewport(egui::ViewportId),
+
+    /// Nowhere specific: eframe doesn't route this window.
+    Unknown,
+
+    /// Nowhere: an earlier window of a viewport whose window has since been dropped or replaced,
+    /// as when a builder change recreates it. The app may still hold that window (see
+    /// [`crate::ViewportHooks::window_attached`]), but its events must not reach the viewport.
+    Retired,
+}
+
+/// Where a native event from `window_id` goes.
+///
+/// `current_window` gives a viewport's current window: `None` if the viewport is gone (its route
+/// is then kept as before), `Some(None)` while it has no window.
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+pub(super) fn window_route<S: core::hash::BuildHasher>(
+    viewport_from_window: &std::collections::HashMap<WindowId, egui::ViewportId, S>,
+    window_id: WindowId,
+    current_window: impl FnOnce(egui::ViewportId) -> Option<Option<WindowId>>,
+) -> WindowRoute {
+    let Some(&viewport_id) = viewport_from_window.get(&window_id) else {
+        return WindowRoute::Unknown;
+    };
+    match current_window(viewport_id) {
+        Some(current) if current != Some(window_id) => WindowRoute::Retired,
+        _ => WindowRoute::Viewport(viewport_id),
+    }
+}
+
+/// Routes `window_id`, a viewport's newly installed window, to `viewport_id`.
+///
+/// Drops the routes of the viewport's earlier windows: until now they kept marking a viewport
+/// whose window is being recreated as published. Returns the window's previous route.
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+pub(super) fn route_window<S: core::hash::BuildHasher>(
+    viewport_from_window: &mut std::collections::HashMap<WindowId, egui::ViewportId, S>,
+    window_id: WindowId,
+    viewport_id: egui::ViewportId,
+) -> Option<egui::ViewportId> {
+    let previous = viewport_from_window.insert(window_id, viewport_id);
+    if previous != Some(viewport_id) {
+        viewport_from_window
+            .retain(|window, viewport| *viewport != viewport_id || *window == window_id);
+    }
+    previous
+}
+
 #[cfg(not(target_os = "ios"))]
 fn run_and_return(event_loop: &mut EventLoop<UserEvent>, winit_app: impl WinitApp) -> Result {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
@@ -831,10 +884,11 @@ mod tests {
 
     use super::{Duration, EventResult, Instant, PassMode};
     use super::{
-        after_skipping_document_redraw, paint_due_logical_root_from_native_callback,
-        take_quit_documents,
+        WindowRoute, after_skipping_document_redraw, paint_due_logical_root_from_native_callback,
+        route_window, take_quit_documents, window_route,
     };
     use crate::native::windowless_root::RootDeadline;
+    use winit::window::WindowId;
 
     #[test]
     fn native_full_document_repaint_runs_inline_and_consumes_only_due_root_work() {
@@ -954,6 +1008,83 @@ mod tests {
         assert!(
             take_quit_documents(true, true, order, &mut published).is_empty(),
             "a repeated teardown reports nothing again"
+        );
+    }
+
+    /// A builder change recreates a document's window while the app still holds the old one.
+    #[test]
+    fn a_recreated_windows_old_route_never_reaches_its_replacement() {
+        let document = ViewportId::from_hash_of("document");
+        let sibling = ViewportId::from_hash_of("sibling");
+        let (old, new, other) = (WindowId::from(1), WindowId::from(2), WindowId::from(3));
+        let mut routes = HashMap::new();
+        assert_eq!(
+            route_window(&mut routes, old, document),
+            None,
+            "first window"
+        );
+        assert_eq!(
+            route_window(&mut routes, other, sibling),
+            None,
+            "a sibling window"
+        );
+        assert_eq!(
+            route_window(&mut routes, old, document),
+            Some(document),
+            "installing the same window again is not a new route"
+        );
+
+        // Recreating: the document has no window yet, and its old route still marks it published.
+        let mut current = Some(None::<WindowId>);
+        assert_eq!(
+            window_route(&routes, old, |_| current),
+            WindowRoute::Retired,
+            "the held old window's events (a close request, say) go nowhere"
+        );
+        assert!(routes.values().any(|id| *id == document), "still published");
+
+        // The replacement is installed: the old route goes, the sibling's stays.
+        assert_eq!(
+            route_window(&mut routes, new, document),
+            None,
+            "a new route"
+        );
+        current = Some(Some(new));
+        assert_eq!(
+            window_route(&routes, new, |_| current),
+            WindowRoute::Viewport(document)
+        );
+        assert_eq!(
+            window_route(&routes, old, |_| current),
+            WindowRoute::Unknown,
+            "the old window no longer routes anywhere"
+        );
+        assert_eq!(
+            routes.get(&other),
+            Some(&sibling),
+            "other viewports keep their routes"
+        );
+        assert_eq!(routes.len(), 2, "no stale routes accumulate: {routes:?}");
+    }
+
+    #[test]
+    fn routes_of_current_and_unknown_windows_are_unchanged() {
+        let root = ViewportId::ROOT;
+        let window = WindowId::from(1);
+        let mut routes = HashMap::new();
+        route_window(&mut routes, window, root);
+        assert_eq!(
+            window_route(&routes, window, |_| Some(Some(window))),
+            WindowRoute::Viewport(root)
+        );
+        assert_eq!(
+            window_route(&routes, window, |_| None),
+            WindowRoute::Viewport(root),
+            "a route to a viewport eframe no longer has behaves as before"
+        );
+        assert_eq!(
+            window_route(&routes, WindowId::from(9), |_| None),
+            WindowRoute::Unknown
         );
     }
 }
