@@ -85,8 +85,9 @@ pub struct SharedState {
     focused_viewport: Option<ViewportId>,
     resized_viewport: Option<ViewportId>,
 
-    /// When each viewport last handed its AccessKit tree to the platform adapter, for [`hold_back_accesskit`].
-    accesskit_handed: HashMap<ViewportId, Instant>,
+    /// When each viewport last handed its AccessKit tree to the platform adapter, and the focus it held, for
+    /// [`hold_back_accesskit`].
+    accesskit_handed: HashMap<ViewportId, (Instant, egui::accesskit::NodeId)>,
 
     /// Passed on to each [`egui_winit::State`]. See [`NativeOptions::clipboard_shortcuts`].
     clipboard_shortcuts: bool,
@@ -810,11 +811,9 @@ impl WgpuWinitRunning<'_> {
             viewport_from_window,
             accesskit_activation,
             pending_delta,
-            resized_viewport,
             accesskit_handed,
             ..
         } = &mut *shared_mut;
-        let in_resize = *resized_viewport == Some(viewport_id);
 
         let FullOutput {
             mut platform_output,
@@ -876,7 +875,6 @@ impl WgpuWinitRunning<'_> {
             egui_ctx,
             accesskit_handed,
             viewport_id,
-            in_resize,
             &mut platform_output,
         );
         egui_winit.handle_platform_output_with_event_loop(window, event_loop, platform_output);
@@ -1512,33 +1510,33 @@ fn handle_viewport_output(
     );
 }
 
-/// How often a viewport that is being resized hands its AccessKit tree to the platform adapter.
-const ACCESSKIT_RESIZE_INTERVAL: core::time::Duration = core::time::Duration::from_millis(100);
+/// How often a viewport hands its AccessKit tree to the platform adapter while nothing but the tree's content changes.
+const ACCESSKIT_INTERVAL: core::time::Duration = core::time::Duration::from_millis(100);
 
-/// While `viewport_id` is being resized, every bound in its AccessKit tree moves in every frame, and the platform
-/// adapter compares and reports each node again (on Windows more than a resize frame's whole UI pass). Each update
-/// holds the whole tree, so one held back loses nothing the next one does not carry: during a resize, hand the
-/// adapter at most one update per [`ACCESSKIT_RESIZE_INTERVAL`], and ask for a repaint then, so the tree at the last
-/// size arrives once the resize stops.
+/// egui builds the whole AccessKit tree in every frame, and the platform adapter compares every node with the tree it
+/// holds (on Windows a large share of a frame that only moves the pointer: nothing changed). Each update holds the
+/// whole tree, so one held back loses nothing the next one does not carry: hand the adapter at most one update per
+/// [`ACCESSKIT_INTERVAL`], at once when the keyboard focus moves, and ask for a repaint at the end of the interval, so
+/// the tree of the last frame always arrives. A screen reader reads the adapter's tree, which so lags the screen by at
+/// most the interval.
 fn hold_back_accesskit(
     egui_ctx: &egui::Context,
-    handed: &mut HashMap<ViewportId, Instant>,
+    handed: &mut HashMap<ViewportId, (Instant, egui::accesskit::NodeId)>,
     viewport_id: ViewportId,
-    in_resize: bool,
     platform_output: &mut egui::PlatformOutput,
 ) {
-    if platform_output.accesskit_update.is_none() {
+    let Some(update) = &platform_output.accesskit_update else {
         return;
-    }
+    };
     let now = Instant::now();
-    let recent = handed
-        .get(&viewport_id)
-        .is_some_and(|at| now.duration_since(*at) < ACCESSKIT_RESIZE_INTERVAL);
-    if in_resize && recent {
+    let held = handed.get(&viewport_id).is_some_and(|(at, focus)| {
+        now.duration_since(*at) < ACCESSKIT_INTERVAL && *focus == update.focus
+    });
+    if held {
         platform_output.accesskit_update = None;
-        egui_ctx.request_repaint_after_for(ACCESSKIT_RESIZE_INTERVAL, viewport_id);
+        egui_ctx.request_repaint_after_for(ACCESSKIT_INTERVAL, viewport_id);
     } else {
-        handed.insert(viewport_id, now);
+        handed.insert(viewport_id, (now, update.focus));
     }
 }
 
@@ -1637,7 +1635,7 @@ fn initialize_or_update_viewport<'a>(
 mod tests {
     use super::*;
 
-    fn output() -> egui::PlatformOutput {
+    fn output(focus: u64) -> egui::PlatformOutput {
         let root = egui::accesskit::NodeId(1);
         egui::PlatformOutput {
             accesskit_update: Some(egui::accesskit::TreeUpdate {
@@ -1647,41 +1645,39 @@ mod tests {
                 )],
                 tree: Some(egui::accesskit::TreeInfo::new(root)),
                 tree_id: egui::accesskit::TreeId::ROOT,
-                focus: root,
+                focus: egui::accesskit::NodeId(focus),
             }),
             ..Default::default()
         }
     }
 
-    /// During a resize the adapter gets at most one tree per interval and the held-back state is repainted for;
-    /// outside a resize every tree goes through.
+    /// The adapter gets at most one tree per interval, at once when the focus moves, and the held-back state is
+    /// repainted for.
     #[test]
-    fn a_resize_hands_the_adapter_one_tree_per_interval() {
+    fn the_adapter_gets_one_tree_per_interval_unless_the_focus_moves() {
         let ctx = egui::Context::default();
         let mut handed = HashMap::default();
         let id = ViewportId::ROOT;
-        let handed_now = |handed: &mut HashMap<ViewportId, Instant>, in_resize| {
-            let mut out = output();
-            hold_back_accesskit(&ctx, handed, id, in_resize, &mut out);
+        let handed_now = |handed: &mut HashMap<ViewportId, (Instant, egui::accesskit::NodeId)>,
+                          focus: u64| {
+            let mut out = output(focus);
+            hold_back_accesskit(&ctx, handed, id, &mut out);
             out.accesskit_update.is_some()
         };
+        assert!(handed_now(&mut handed, 1), "the first tree goes through");
         assert!(
-            handed_now(&mut handed, true),
-            "the first tree of a resize goes through"
-        );
-        assert!(
-            !handed_now(&mut handed, true),
+            !handed_now(&mut handed, 1),
             "the next one within the interval is held back"
         );
         assert!(
-            handed_now(&mut handed, false),
-            "outside a resize every tree goes through"
+            handed_now(&mut handed, 2),
+            "a tree whose focus moved goes through at once"
         );
-        if let Some(earlier) = Instant::now().checked_sub(ACCESSKIT_RESIZE_INTERVAL) {
-            handed.insert(id, earlier);
+        if let Some(earlier) = Instant::now().checked_sub(ACCESSKIT_INTERVAL) {
+            handed.insert(id, (earlier, egui::accesskit::NodeId(2)));
             assert!(
-                handed_now(&mut handed, true),
-                "once the interval has passed, a resize tree goes through"
+                handed_now(&mut handed, 2),
+                "once the interval has passed, a tree goes through"
             );
         }
     }
