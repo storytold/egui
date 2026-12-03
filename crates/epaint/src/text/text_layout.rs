@@ -4555,6 +4555,8 @@ mod tests {
     /// epaint made before line breakers could be swapped.
     #[test]
     fn simple_line_breaker_keeps_the_old_breaks() {
+        // The rows are words cut into pieces, which the spell checker would flag:
+        // spellchecker:off
         #[rustfmt::skip]
         const CASES: &[(&str, bool, u32, &str)] = &[
             ("The quick brown fox jumps over the lazy dog", false, 3, "The| |qui|ck |bro|wn |fox| |jum|ps |ove|r |the| |laz|y |dog"),
@@ -4594,6 +4596,7 @@ mod tests {
             ("a\u{a0}b c\u{a0}d e\u{a0}f\u{a0}g", false, 10, "a\u{a0}b c\u{a0}d |e\u{a0}f\u{a0}g"),
             ("a\u{a0}b c\u{a0}d e\u{a0}f\u{a0}g", true, 3, "a\u{a0}b| c\u{a0}|d e|\u{a0}f\u{a0}|g"),
         ];
+        // spellchecker:on
         let mut fonts = tofu_fonts(Arc::new(SimpleLineBreaker));
         for &(text, break_anywhere, glyphs, expected) in CASES {
             let mut job = simple_job(text);
