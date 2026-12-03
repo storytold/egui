@@ -35,17 +35,20 @@ pub trait ViewportHooks: Send + Sync {
     /// the same viewport, and is followed by exactly one [`Self::window_detached`] with the same
     /// key, sent to this same hooks instance. Both run on the event-loop thread.
     ///
-    /// eframe keeps no strong reference to the window on your behalf. If you upgrade `window`, the
-    /// [`Window`] stays alive until you drop that reference, also after [`Self::window_detached`]:
-    /// eframe then stops painting the window and routing its events and drops its own references,
-    /// and winit releases the platform window only once the [`Window`] is dropped, so a window you
-    /// hold can stay on screen, unpainted. What a held [`Window`] cannot keep alive is the event
-    /// loop and its display connection: on some platforms (Wayland, for one) the raw window and
-    /// display handles depend on them, and they end when the event loop exits, whoever holds the
-    /// window. Upgrade and drop on the event-loop thread, hold the reference only while a native
-    /// operation needs the window, and have any use of its raw handles, also on other threads,
-    /// finish before you let the event loop exit. A failed upgrade means this window is gone; it is
-    /// not permission to use some other window.
+    /// eframe keeps no strong reference to the window on your behalf. Upgrading `window` keeps the
+    /// [`Window`] object alive until you drop that reference, also after
+    /// [`Self::window_detached`]: eframe then stops painting the window and routing its events and
+    /// drops its own references. On desktop platforms winit destroys the native window only when
+    /// the [`Window`] is dropped, so a window you hold stays valid and can stay on screen, unpainted.
+    ///
+    /// Holding the [`Window`] does not stop the platform or the event loop from invalidating what
+    /// it refers to. The event loop and its display connection end when the loop exits, whoever
+    /// holds the window, and on some platforms (Wayland, for one) the raw handles depend on them.
+    /// On Android the native window goes away when the app is suspended, although the [`Window`]
+    /// object remains. Upgrade and drop on the event-loop thread, hold the reference only while a
+    /// native operation needs the window, and have any use of its raw handles, also on other
+    /// threads, finish before the event loop exits or the platform takes the window away. A failed
+    /// upgrade means this window is gone; it is not permission to use some other window.
     fn window_attached(&self, _key: ViewportWindowKey, _window: Weak<Window>) {}
 
     /// The window attached under `key` stopped being its viewport's window.
