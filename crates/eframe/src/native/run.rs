@@ -92,6 +92,10 @@ struct WinitAppWrapper<T: WinitApp> {
     /// Windows we asked to redraw, and when to give up waiting for their `RedrawRequested`.
     windows_redraw_deadlines: HashMap<WindowId, Instant>,
 
+    /// Windows a `RepaintNow` just painted (a resize, on Windows) and the inner size they were painted at, until their
+    /// next event: the `RedrawRequested` of the `WM_PAINT` that follows shows nothing new.
+    windows_painted_now: HashMap<WindowId, winit::dpi::PhysicalSize<u32>>,
+
     winit_app: T,
     return_result: Result<(), crate::Error>,
     run_and_return: bool,
@@ -102,6 +106,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         Self {
             windows_next_repaint_times: HashMap::default(),
             windows_redraw_deadlines: HashMap::default(),
+            windows_painted_now: HashMap::default(),
             winit_app,
             return_result: Ok(()),
             run_and_return,
@@ -140,6 +145,10 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 .is_some_and(|due| *due <= painted_at)
             {
                 self.windows_next_repaint_times.remove(&window_id);
+            }
+            if let Some(window) = self.winit_app.window(window_id) {
+                self.windows_painted_now
+                    .insert(window_id, window.inner_size());
             }
         }
 
@@ -210,6 +219,27 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         }
 
         self.check_redraw_requests(event_loop);
+    }
+
+    /// Paints `window_id` for its `RedrawRequested`, unless it is the system's repaint (`WM_PAINT`) of a window a
+    /// `RepaintNow` just painted at this size, with nothing asked or due and no event since: the window already shows
+    /// that frame, and painting it again would run the app twice for every `WM_SIZE` of a resize.
+    fn redraw(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) -> Result<EventResult> {
+        let asked = self.windows_redraw_deadlines.remove(&window_id).is_some();
+        let painted_at = self.windows_painted_now.remove(&window_id);
+        let due = self
+            .windows_next_repaint_times
+            .get(&window_id)
+            .is_some_and(|due| *due <= Instant::now());
+        let size = self
+            .winit_app
+            .window(window_id)
+            .map(|window| window.inner_size());
+        if !asked && !due && painted_at.is_some() && painted_at == size {
+            return Ok(EventResult::Wait);
+        }
+        self.winit_app
+            .run_ui_and_paint(event_loop, window_id, PassMode::Full)
     }
 
     fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
@@ -426,13 +456,11 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
 
         // Nb: Make sure this guard is dropped after this function returns.
         event_loop_context::with_event_loop_context(event_loop, move || {
-            let event_result = match event {
-                winit::event::WindowEvent::RedrawRequested => {
-                    self.windows_redraw_deadlines.remove(&window_id);
-                    self.winit_app
-                        .run_ui_and_paint(event_loop, window_id, PassMode::Full)
-                }
-                _ => self.winit_app.window_event(event_loop, window_id, event),
+            let event_result = if matches!(event, winit::event::WindowEvent::RedrawRequested) {
+                self.redraw(event_loop, window_id)
+            } else {
+                self.windows_painted_now.remove(&window_id);
+                self.winit_app.window_event(event_loop, window_id, event)
             };
 
             self.handle_event_result(event_loop, event_result);
