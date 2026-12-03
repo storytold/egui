@@ -333,12 +333,14 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         // `ControlFlow::Poll` set earlier was never undone once the last timed
         // repaint had been consumed, leaving the loop spinning.
         // See https://github.com/emilk/egui/issues/8326.
-        let next_repaint_time = core::iter::chain(
+        let window_repaint_times = core::iter::chain(
             self.windows_next_repaint_times.values(),
             self.windows_redraw_deadlines.values(),
+        );
+        let next_repaint_time = core::iter::chain(
+            window_repaint_times.copied(),
+            self.logical_root_deadline.next(),
         )
-        .copied()
-        .chain(self.logical_root_deadline.next())
         .min();
         event_loop.set_control_flow(match next_repaint_time {
             Some(next_repaint_time) => ControlFlow::WaitUntil(next_repaint_time),

@@ -1208,6 +1208,7 @@ pub enum RootViewportMode {
     /// The root owns the primary window, as in previous versions.
     #[default]
     Windowed,
+
     /// The root runs application logic without owning a window. Only child viewports present.
     ///
     /// The logical root has no native input or output target. Platform output from its logic
@@ -1232,6 +1233,7 @@ pub enum RootViewportMode {
 pub enum ViewportOpenStage {
     /// The native window could not be created.
     Window,
+
     /// A rendering surface or context could not be attached.
     Surface,
 }
@@ -1242,8 +1244,10 @@ pub enum ViewportOpenStage {
 pub struct ViewportOpenFailure {
     /// The ID of the failed document, not its parent or its still-open siblings.
     pub viewport_id: egui::ViewportId,
+
     /// Where the failure occurred.
     pub stage: ViewportOpenStage,
+
     /// The underlying native or renderer error.
     pub error: crate::Error,
 }

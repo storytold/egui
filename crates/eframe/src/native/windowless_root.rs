@@ -37,7 +37,7 @@ impl RootDeadline {
     }
 
     pub(super) fn next(&self) -> Option<Instant> {
-        self.full.into_iter().chain(self.logic).min()
+        core::iter::chain(self.full, self.logic).min()
     }
 
     pub(super) fn take_due(&mut self, now: Instant) -> Option<PassMode> {
@@ -282,6 +282,7 @@ mod tests {
     #[test]
     fn failed_prepare_drops_only_candidate_and_reports_once_until_withdrawn() {
         struct Window<'a>(&'a Cell<u32>);
+
         impl Drop for Window<'_> {
             fn drop(&mut self) {
                 self.0.set(self.0.get() + 1);
