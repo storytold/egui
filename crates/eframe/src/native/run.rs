@@ -284,16 +284,20 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     }
 
     fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+
         let replaced = self.winit_app.take_replaced_windows();
         if !replaced.is_empty() {
-            carry_over_repaints(&mut self.windows_next_repaint_times, &replaced);
-            carry_over_repaints(&mut self.windows_redraw_deadlines, &replaced);
+            carry_over_repaints(
+                &mut self.windows_next_repaint_times,
+                &mut self.windows_redraw_deadlines,
+                &replaced,
+                now,
+            );
             for (old, _) in &replaced {
                 self.windows_painted_now.remove(old);
             }
         }
-
-        let now = Instant::now();
 
         let mut invisible_window_ids = Vec::new();
 
@@ -687,22 +691,30 @@ pub(super) fn route_window<S: core::hash::BuildHasher>(
     previous
 }
 
-/// Moves what is pending for each replaced window to its replacement, keeping the earlier of two.
+/// Moves the repaints pending for each replaced window to its replacement.
 ///
 /// A repaint scheduled for a viewport's window (say by `request_repaint_after`) is keyed by that
 /// window. When a builder change recreates the window, the old one no longer routes anywhere, so
 /// without this the repaint would be dropped, and the new window, hidden until its first paint,
-/// could stay hidden.
-fn carry_over_repaints<V: Ord + Copy, S: core::hash::BuildHasher>(
-    pending: &mut std::collections::HashMap<WindowId, V, S>,
+/// could stay hidden. A scheduled time moves as it is, the earlier of two winning. A redraw
+/// already requested from the old window (the `redraw_deadlines` watchdog) was never asked of the
+/// new one, so it becomes a full repaint due `now` instead.
+fn carry_over_repaints<S: core::hash::BuildHasher, T: core::hash::BuildHasher>(
+    repaint_times: &mut std::collections::HashMap<WindowId, Instant, S>,
+    redraw_deadlines: &mut std::collections::HashMap<WindowId, Instant, T>,
     replaced: &[(WindowId, WindowId)],
+    now: Instant,
 ) {
     for &(old, new) in replaced {
-        if let Some(value) = pending.remove(&old) {
-            pending
+        let mut due = repaint_times.remove(&old);
+        if redraw_deadlines.remove(&old).is_some() {
+            due = Some(due.map_or(now, |due| due.min(now)));
+        }
+        if let Some(due) = due {
+            repaint_times
                 .entry(new)
-                .and_modify(|current| *current = (*current).min(value))
-                .or_insert(value);
+                .and_modify(|current| *current = (*current).min(due))
+                .or_insert(due);
         }
     }
 }
@@ -1140,9 +1152,10 @@ mod tests {
         let (old, new, other) = (WindowId::from(1), WindowId::from(2), WindowId::from(3));
         let now = Instant::now();
         let later = now + Duration::from_millis(500);
+        let no_deadlines = HashMap::<WindowId, Instant>::new;
 
         let mut pending = HashMap::from([(old, later), (other, now)]);
-        carry_over_repaints(&mut pending, &[(old, new)]);
+        carry_over_repaints(&mut pending, &mut no_deadlines(), &[(old, new)], now);
         assert_eq!(
             pending.get(&new),
             Some(&later),
@@ -1153,14 +1166,51 @@ mod tests {
 
         // The replacement may already have its own; the earlier one wins.
         let mut pending = HashMap::from([(old, now), (new, later)]);
-        carry_over_repaints(&mut pending, &[(old, new)]);
+        carry_over_repaints(&mut pending, &mut no_deadlines(), &[(old, new)], now);
         assert_eq!(pending, HashMap::from([(new, now)]));
 
         // Two recreations before the next check: the repaint follows both.
         let newest = WindowId::from(4);
         let mut pending = HashMap::from([(old, later)]);
-        carry_over_repaints(&mut pending, &[(old, new), (new, newest)]);
+        carry_over_repaints(
+            &mut pending,
+            &mut no_deadlines(),
+            &[(old, new), (new, newest)],
+            now,
+        );
         assert_eq!(pending, HashMap::from([(newest, later)]));
+    }
+
+    /// The old window was already asked to redraw (only its watchdog is left) when the window was
+    /// recreated: that request never reaches the new window, so it must become a full repaint
+    /// due now, not a watchdog on the new window that would only run the logic.
+    #[test]
+    fn a_redraw_asked_of_the_old_window_becomes_a_due_repaint_of_the_new_one() {
+        let (old, new, other) = (WindowId::from(1), WindowId::from(2), WindowId::from(3));
+        let now = Instant::now();
+        let watchdog = now + Duration::from_millis(250);
+        let later = now + Duration::from_millis(500);
+
+        let mut pending = HashMap::new();
+        let mut deadlines = HashMap::from([(old, watchdog), (other, watchdog)]);
+        carry_over_repaints(&mut pending, &mut deadlines, &[(old, new)], now);
+        assert_eq!(
+            pending,
+            HashMap::from([(new, now)]),
+            "a full repaint, due now"
+        );
+        assert_eq!(
+            deadlines,
+            HashMap::from([(other, watchdog)]),
+            "no watchdog for a redraw the new window was never asked for"
+        );
+
+        // Also when a later repaint was scheduled for either window.
+        let mut pending = HashMap::from([(old, later), (new, later)]);
+        let mut deadlines = HashMap::from([(old, watchdog)]);
+        carry_over_repaints(&mut pending, &mut deadlines, &[(old, new)], now);
+        assert_eq!(pending, HashMap::from([(new, now)]));
+        assert!(deadlines.is_empty());
     }
 
     #[test]
