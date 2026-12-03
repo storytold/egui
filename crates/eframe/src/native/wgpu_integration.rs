@@ -2281,6 +2281,142 @@ mod native_fixtures {
         eprintln!("{mode} retained {:?} and exited cleanly", created[0]);
         Ok(())
     }
+    fn lease_document() -> ViewportId {
+        ViewportId::from_hash_of("windowless lease fixture")
+    }
+
+    /// Closes and reopens a windowless document while the app holds the first document's window,
+    /// as a dialog parented to it would, then releases it on the event-loop thread.
+    struct LeaseProbe {
+        observed: Arc<Observations>,
+        lease: Option<(crate::ViewportWindowKey, Arc<Window>)>,
+        waited: u32,
+    }
+
+    impl LeaseProbe {
+        fn show_document(&self, ctx: &egui::Context) -> (crate::ViewportWindowKey, Arc<Window>) {
+            let mut resolved = None;
+            let shown = ctx.try_show_viewport_immediate(
+                lease_document(),
+                ViewportBuilder::default()
+                    .with_title("Windowless lease fixture")
+                    .with_inner_size([320.0, 200.0]),
+                |ui, _| {
+                    ui.label("Lease fixture");
+                    resolved = self.observed.attached_window(lease_document());
+                },
+            );
+            assert_eq!(shown, Some(()), "the document opens");
+            resolved.expect("an open document resolves its window in its UI pass")
+        }
+    }
+
+    impl App for LeaseProbe {
+        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut crate::Frame) {
+            let ctx = ui.ctx().clone();
+            if ui.input(|input| input.viewport().close_requested()) {
+                return;
+            }
+            let phase = self.observed.phase.load(Ordering::Relaxed);
+            let next = match phase {
+                // Open the document and hold its window.
+                0 => {
+                    self.lease = Some(self.show_document(&ctx));
+                    1
+                }
+                // Close the document by no longer showing it.
+                1 => 2,
+                // The detach arrives; the held window is still a valid window.
+                2 => {
+                    let (key, window) = self.lease.as_ref().expect("held since phase 0");
+                    if self.observed.detached.lock().contains(key) {
+                        assert_eq!(window.id(), key.window_id());
+                        assert!(window.window_handle().is_ok());
+                        assert!(window.display_handle().is_ok());
+                        assert!(self.observed.attached_window(lease_document()).is_none());
+                        3
+                    } else {
+                        self.waited += 1;
+                        assert!(self.waited < 50, "the closed document was never detached");
+                        2
+                    }
+                }
+                // Reopen the same viewport: a new key and a new window; then release the old one.
+                3 => {
+                    let (old_key, old) = self.lease.take().expect("held since phase 0");
+                    let (new_key, new) = self.show_document(&ctx);
+                    assert_ne!(new_key, old_key);
+                    assert!(!Arc::ptr_eq(&new, &old));
+                    drop(old);
+                    4
+                }
+                // Keep the reopened document a few frames while winit destroys the released one.
+                4..=9 => {
+                    let _ = self.show_document(&ctx);
+                    phase + 1
+                }
+                _ => {
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Close);
+                    return;
+                }
+            };
+            self.observed.phase.store(next, Ordering::Relaxed);
+            ctx.request_repaint_after(core::time::Duration::from_millis(40));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native Wayland session"]
+    fn lease_across_close() -> crate::Result<()> {
+        let renderer = match std::env::var("EFRAME_LEASE_FIXTURE").as_deref() {
+            Ok("wgpu") => crate::Renderer::Wgpu,
+            #[cfg(feature = "glow")]
+            Ok("glow") => crate::Renderer::Glow,
+            other => panic!("choose EFRAME_LEASE_FIXTURE=wgpu or glow, not {other:?}"),
+        };
+        let observed = Arc::new(Observations::default());
+        let capture = Arc::clone(&observed);
+        let options = NativeOptions {
+            renderer,
+            root_viewport_mode: RootViewportMode::Windowless,
+            viewport: ViewportBuilder::default().with_title("Windowless lease controller"),
+            event_loop_builder: Some(Box::new(|builder| {
+                builder.with_wayland().with_any_thread(true);
+            })),
+            viewport_hooks: Some(Arc::clone(&observed) as Arc<dyn crate::ViewportHooks>),
+            persistence_path: None,
+            persist_window: false,
+            ..Default::default()
+        };
+        crate::run_native(
+            "windowless lease fixture",
+            options,
+            Box::new(move |_| {
+                Ok(Box::new(LeaseProbe {
+                    observed: capture,
+                    lease: None,
+                    waited: 0,
+                }))
+            }),
+        )?;
+        assert!(observed.phase.load(Ordering::Relaxed) >= 10);
+        let attached = observed.attached.lock();
+        assert_eq!(attached.len(), 2, "opened twice: {attached:?}");
+        assert!(
+            attached
+                .iter()
+                .all(|key| key.viewport_id() == lease_document())
+        );
+        assert_eq!(
+            *observed.detached.lock(),
+            *attached,
+            "each attachment detached once, in order"
+        );
+        assert!(observed.live.lock().is_empty());
+        eprintln!("lease fixture ({renderer:?}) held a window across its close and exited cleanly");
+        Ok(())
+    }
+
     const ACTIVATION_APP_ID: &str = "com.storytold.WindowlessActivationProbe";
 
     struct ActivationProbe {

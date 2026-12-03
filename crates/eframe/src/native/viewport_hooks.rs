@@ -35,14 +35,17 @@ pub trait ViewportHooks: Send + Sync {
     /// the same viewport, and is followed by exactly one [`Self::window_detached`] with the same
     /// key, sent to this same hooks instance. Both run on the event-loop thread.
     ///
-    /// eframe keeps no strong reference to the window on your behalf. A strong reference you take
-    /// by upgrading `window` keeps the native window, and the raw handles it hands out, valid until
-    /// you drop it, also after [`Self::window_detached`]: eframe then stops painting the window and
-    /// routing its events and drops its own references, but the platform destroys the window only
-    /// when the last strong reference goes, so it can stay on screen until then. Upgrade and drop
-    /// on the event-loop thread, and hold the reference only while a native operation needs the
-    /// window, for example until a dialog parented to it finishes or is cancelled. A failed upgrade
-    /// means this window is gone; it is not permission to use some other window.
+    /// eframe keeps no strong reference to the window on your behalf. If you upgrade `window`, the
+    /// [`Window`] stays alive until you drop that reference, also after [`Self::window_detached`]:
+    /// eframe then stops painting the window and routing its events and drops its own references,
+    /// and winit releases the platform window only once the [`Window`] is dropped, so a window you
+    /// hold can stay on screen, unpainted. What a held [`Window`] cannot keep alive is the event
+    /// loop and its display connection: on some platforms (Wayland, for one) the raw window and
+    /// display handles depend on them, and they end when the event loop exits, whoever holds the
+    /// window. Upgrade and drop on the event-loop thread, hold the reference only while a native
+    /// operation needs the window, and have any use of its raw handles, also on other threads,
+    /// finish before you let the event loop exit. A failed upgrade means this window is gone; it is
+    /// not permission to use some other window.
     fn window_attached(&self, _key: ViewportWindowKey, _window: Weak<Window>) {}
 
     /// The window attached under `key` stopped being its viewport's window.
@@ -452,7 +455,7 @@ mod tests {
         let mut slot = None;
         sync(&mut slot, document(), Some(&window), &hooks);
         let key = attached_key(&hooks.take());
-        let weak = hooks.live.lock()[&document()].1.clone();
+        let weak = Weak::clone(&hooks.live.lock()[&document()].1);
 
         sync(&mut slot, document(), None, &hooks);
         drop(window);
@@ -569,6 +572,8 @@ mod tests {
         );
     }
 
+    // Registry and `Arc` semantics with a stand-in window: no native surface or display here. The
+    // native close-while-held case is `native_fixtures::lease_across_close` in the wgpu integration.
     #[test]
     fn a_held_window_outlives_its_detach_until_released() {
         let hooks = Arc::new(Recorder::default());
