@@ -969,6 +969,29 @@ impl Frame {
         self.activation_token.take()
     }
 
+    /// The xdg-foreign export handle of [`Self::winit_window`], for naming that window as the
+    /// parent of another process's window, such as a portal or helper dialog (Wayland only).
+    ///
+    /// A desktop portal takes it as `wayland:` followed by the handle. It names this window only
+    /// and stays valid while the window exists, so read it when it's needed rather than storing
+    /// it.
+    ///
+    /// `None` on X11, when the compositor can't export windows or hasn't sent the handle yet,
+    /// off Linux, and when running headless.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wayland_exported_handle(&self) -> Option<String> {
+        cfg_select! {
+            all(feature = "wayland", target_os = "linux") => {
+                use winit::platform::wayland::WindowExtWayland as _;
+                self.window.as_ref()?.exported_handle()
+            }
+            _ => {
+                let _ = self;
+                None
+            }
+        }
+    }
+
     /// A reference to the underlying [`glow`] (OpenGL) context.
     ///
     /// This can be used, for instance, to:
