@@ -284,6 +284,15 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     }
 
     fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
+        let replaced = self.winit_app.take_replaced_windows();
+        if !replaced.is_empty() {
+            carry_over_repaints(&mut self.windows_next_repaint_times, &replaced);
+            carry_over_repaints(&mut self.windows_redraw_deadlines, &replaced);
+            for (old, _) in &replaced {
+                self.windows_painted_now.remove(old);
+            }
+        }
+
         let now = Instant::now();
 
         let mut invisible_window_ids = Vec::new();
@@ -655,19 +664,47 @@ pub(super) fn window_route<S: core::hash::BuildHasher>(
 /// Routes `window_id`, a viewport's newly installed window, to `viewport_id`.
 ///
 /// Drops the routes of the viewport's earlier windows: until now they kept marking a viewport
-/// whose window is being recreated as published. Returns the window's previous route.
+/// whose window is being recreated as published. Each dropped window is recorded in `replaced`
+/// with its replacement, so repaints already scheduled for it can move to the new window (see
+/// [`carry_over_repaints`]). Returns the window's previous route.
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
 pub(super) fn route_window<S: core::hash::BuildHasher>(
     viewport_from_window: &mut std::collections::HashMap<WindowId, egui::ViewportId, S>,
     window_id: WindowId,
     viewport_id: egui::ViewportId,
+    replaced: &mut Vec<(WindowId, WindowId)>,
 ) -> Option<egui::ViewportId> {
     let previous = viewport_from_window.insert(window_id, viewport_id);
     if previous != Some(viewport_id) {
-        viewport_from_window
-            .retain(|window, viewport| *viewport != viewport_id || *window == window_id);
+        viewport_from_window.retain(|window, viewport| {
+            let earlier = *viewport == viewport_id && *window != window_id;
+            if earlier {
+                replaced.push((*window, window_id));
+            }
+            !earlier
+        });
     }
     previous
+}
+
+/// Moves what is pending for each replaced window to its replacement, keeping the earlier of two.
+///
+/// A repaint scheduled for a viewport's window (say by `request_repaint_after`) is keyed by that
+/// window. When a builder change recreates the window, the old one no longer routes anywhere, so
+/// without this the repaint would be dropped, and the new window, hidden until its first paint,
+/// could stay hidden.
+fn carry_over_repaints<V: Ord + Copy, S: core::hash::BuildHasher>(
+    pending: &mut std::collections::HashMap<WindowId, V, S>,
+    replaced: &[(WindowId, WindowId)],
+) {
+    for &(old, new) in replaced {
+        if let Some(value) = pending.remove(&old) {
+            pending
+                .entry(new)
+                .and_modify(|current| *current = (*current).min(value))
+                .or_insert(value);
+        }
+    }
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -884,8 +921,9 @@ mod tests {
 
     use super::{Duration, EventResult, Instant, PassMode};
     use super::{
-        WindowRoute, after_skipping_document_redraw, paint_due_logical_root_from_native_callback,
-        route_window, take_quit_documents, window_route,
+        WindowRoute, after_skipping_document_redraw, carry_over_repaints,
+        paint_due_logical_root_from_native_callback, route_window, take_quit_documents,
+        window_route,
     };
     use crate::native::windowless_root::RootDeadline;
     use winit::window::WindowId;
@@ -1018,18 +1056,19 @@ mod tests {
         let sibling = ViewportId::from_hash_of("sibling");
         let (old, new, other) = (WindowId::from(1), WindowId::from(2), WindowId::from(3));
         let mut routes = HashMap::new();
+        let mut replaced = Vec::new();
         assert_eq!(
-            route_window(&mut routes, old, document),
+            route_window(&mut routes, old, document, &mut replaced),
             None,
             "first window"
         );
         assert_eq!(
-            route_window(&mut routes, other, sibling),
+            route_window(&mut routes, other, sibling, &mut replaced),
             None,
             "a sibling window"
         );
         assert_eq!(
-            route_window(&mut routes, old, document),
+            route_window(&mut routes, old, document, &mut replaced),
             Some(document),
             "installing the same window again is not a new route"
         );
@@ -1045,7 +1084,7 @@ mod tests {
 
         // The replacement is installed: the old route goes, the sibling's stays.
         assert_eq!(
-            route_window(&mut routes, new, document),
+            route_window(&mut routes, new, document, &mut replaced),
             None,
             "a new route"
         );
@@ -1065,6 +1104,11 @@ mod tests {
             "other viewports keep their routes"
         );
         assert_eq!(routes.len(), 2, "no stale routes accumulate: {routes:?}");
+        assert_eq!(
+            replaced,
+            [(old, new)],
+            "and the replaced window is reported once"
+        );
     }
 
     #[test]
@@ -1072,7 +1116,8 @@ mod tests {
         let root = ViewportId::ROOT;
         let window = WindowId::from(1);
         let mut routes = HashMap::new();
-        route_window(&mut routes, window, root);
+        let mut replaced = Vec::new();
+        route_window(&mut routes, window, root, &mut replaced);
         assert_eq!(
             window_route(&routes, window, |_| Some(Some(window))),
             WindowRoute::Viewport(root)
@@ -1086,5 +1131,52 @@ mod tests {
             window_route(&routes, WindowId::from(9), |_| None),
             WindowRoute::Unknown
         );
+    }
+
+    /// A repaint scheduled for a deferred viewport's window must survive a builder change that
+    /// recreates the window, or the new window, hidden until its first paint, may never show.
+    #[test]
+    fn pending_repaints_move_to_the_replacement_window() {
+        let (old, new, other) = (WindowId::from(1), WindowId::from(2), WindowId::from(3));
+        let now = Instant::now();
+        let later = now + Duration::from_millis(500);
+
+        let mut pending = HashMap::from([(old, later), (other, now)]);
+        carry_over_repaints(&mut pending, &[(old, new)]);
+        assert_eq!(
+            pending.get(&new),
+            Some(&later),
+            "the old window's repaint moves over"
+        );
+        assert!(!pending.contains_key(&old), "and leaves the old window");
+        assert_eq!(pending.get(&other), Some(&now), "other windows keep theirs");
+
+        // The replacement may already have its own; the earlier one wins.
+        let mut pending = HashMap::from([(old, now), (new, later)]);
+        carry_over_repaints(&mut pending, &[(old, new)]);
+        assert_eq!(pending, HashMap::from([(new, now)]));
+
+        // Two recreations before the next check: the repaint follows both.
+        let newest = WindowId::from(4);
+        let mut pending = HashMap::from([(old, later)]);
+        carry_over_repaints(&mut pending, &[(old, new), (new, newest)]);
+        assert_eq!(pending, HashMap::from([(newest, later)]));
+    }
+
+    #[test]
+    fn a_recreation_reports_each_replaced_window_once() {
+        let document = ViewportId::from_hash_of("document");
+        let (first, second) = (WindowId::from(1), WindowId::from(2));
+        let mut routes = HashMap::new();
+        let mut replaced = Vec::new();
+        route_window(&mut routes, first, document, &mut replaced);
+        route_window(&mut routes, first, document, &mut replaced);
+        assert!(
+            replaced.is_empty(),
+            "a first or repeated install replaces nothing"
+        );
+        route_window(&mut routes, second, document, &mut replaced);
+        route_window(&mut routes, second, document, &mut replaced);
+        assert_eq!(replaced, [(first, second)]);
     }
 }

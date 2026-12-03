@@ -121,6 +121,9 @@ struct GlutinWindowContext {
     viewport_from_window: HashMap<WindowId, ViewportId>,
     window_from_viewport: OrderedViewportIdMap<WindowId>,
 
+    /// Windows replaced by a recreated viewport's new window, for [`WinitApp::take_replaced_windows`].
+    replaced_windows: Vec<(WindowId, WindowId)>,
+
     focused_viewport: Option<ViewportId>,
 
     /// Each window's AccessKit adapter sends its events through this.
@@ -634,6 +637,12 @@ impl WinitApp for GlowWinitApp<'_> {
             .window_from_viewport
             .get(&id)
             .copied()
+    }
+
+    fn take_replaced_windows(&mut self) -> Vec<(WindowId, WindowId)> {
+        self.running.as_ref().map_or_else(Vec::new, |running| {
+            core::mem::take(&mut running.glutin.borrow_mut().replaced_windows)
+        })
     }
 
     fn has_logical_root(&self) -> bool {
@@ -1706,6 +1715,7 @@ impl GlutinWindowContext {
             max_texture_side: None,
             clipboard_shortcuts: native_options.clipboard_shortcuts,
             window_from_viewport,
+            replaced_windows: Vec::new(),
             focused_viewport: (!logical_root).then_some(ViewportId::ROOT),
             event_loop_proxy,
             accesskit_activation: AccessKitActivation::default(),
@@ -1892,7 +1902,12 @@ impl GlutinWindowContext {
         #[cfg(all(target_os = "linux", feature = "wayland"))]
         failed.on_document_attached(&window, visible);
         self.current_viewport = Some(id);
-        super::run::route_window(&mut self.viewport_from_window, window.id(), id);
+        super::run::route_window(
+            &mut self.viewport_from_window,
+            window.id(),
+            id,
+            &mut self.replaced_windows,
+        );
         self.window_from_viewport.insert(id, window.id());
         super::viewport_hooks::with(|hooks| hooks.window_created(id, &window));
         viewport.info = info;
@@ -2030,8 +2045,12 @@ impl GlutinWindowContext {
         }
 
         // This runs on every frame; report a window only when it is new for this viewport.
-        if super::run::route_window(&mut self.viewport_from_window, window.id(), viewport_id)
-            != Some(viewport_id)
+        if super::run::route_window(
+            &mut self.viewport_from_window,
+            window.id(),
+            viewport_id,
+            &mut self.replaced_windows,
+        ) != Some(viewport_id)
         {
             super::viewport_hooks::with(|hooks| hooks.window_created(viewport_id, window));
         }

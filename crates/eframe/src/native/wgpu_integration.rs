@@ -103,6 +103,9 @@ pub struct SharedState {
     /// that closes) holds back no allocation another viewport's later updates need.
     pending_delta: TexturesDelta,
     failed_opens: Option<super::windowless_root::FailedOpens>,
+
+    /// Windows replaced by a recreated viewport's new window, for [`WinitApp::take_replaced_windows`].
+    replaced_windows: Vec<(WindowId, WindowId)>,
 }
 
 impl Drop for SharedState {
@@ -182,6 +185,7 @@ impl<'app> WgpuWinitApp<'app> {
             clipboard_shortcuts,
             event_loop_proxy,
             failed_opens,
+            replaced_windows,
             ..
         } = &mut *shared;
 
@@ -192,6 +196,7 @@ impl<'app> WgpuWinitApp<'app> {
                         event_loop,
                         &running.integration.egui_ctx,
                         viewport_from_window,
+                        replaced_windows,
                         painter,
                         *clipboard_shortcuts,
                         event_loop_proxy,
@@ -209,6 +214,7 @@ impl<'app> WgpuWinitApp<'app> {
                 event_loop,
                 &running.integration.egui_ctx,
                 viewport_from_window,
+                replaced_windows,
                 painter,
                 *clipboard_shortcuts,
                 event_loop_proxy,
@@ -234,6 +240,7 @@ impl<'app> WgpuWinitApp<'app> {
             painter,
             clipboard_shortcuts,
             event_loop_proxy,
+            replaced_windows,
             ..
         } = &mut *running.shared.borrow_mut();
 
@@ -249,6 +256,7 @@ impl<'app> WgpuWinitApp<'app> {
             event_loop,
             egui_ctx,
             viewport_from_window,
+            replaced_windows,
             painter,
             *clipboard_shortcuts,
             event_loop_proxy,
@@ -457,6 +465,7 @@ impl<'app> WgpuWinitApp<'app> {
             accesskit_activation: AccessKitActivation::default(),
             pending_delta: Default::default(),
             failed_opens,
+            replaced_windows: Vec::new(),
         }));
 
         {
@@ -529,6 +538,12 @@ impl WinitApp for WgpuWinitApp<'_> {
                 .as_ref()?
                 .id(),
         )
+    }
+
+    fn take_replaced_windows(&mut self) -> Vec<(WindowId, WindowId)> {
+        self.running.as_ref().map_or_else(Vec::new, |running| {
+            core::mem::take(&mut running.shared.borrow_mut().replaced_windows)
+        })
     }
 
     fn save(&mut self) {
@@ -1429,6 +1444,7 @@ impl Viewport {
         event_loop: &ActiveEventLoop,
         egui_ctx: &egui::Context,
         windows_id: &mut HashMap<WindowId, ViewportId>,
+        replaced_windows: &mut Vec<(WindowId, WindowId)>,
         painter: &mut egui_wgpu::winit::Painter,
         clipboard_shortcuts: bool,
         event_loop_proxy: &EventLoopProxy<UserEvent>,
@@ -1471,18 +1487,20 @@ impl Viewport {
         self.show_after_first_paint = self.builder.visible != Some(false);
         #[cfg(all(target_os = "linux", feature = "wayland"))]
         failed.on_document_attached(&window, self.show_after_first_paint);
-        super::run::route_window(windows_id, window.id(), id);
+        super::run::route_window(windows_id, window.id(), id, replaced_windows);
         super::viewport_hooks::with(|hooks| hooks.window_created(id, &window));
         self.window = Some(window);
         self.egui_winit = Some(state);
         super::viewport_hooks::sync_window(&mut self.window_attachment, id, self.window.as_ref());
     }
 
+    #[allow(clippy::allow_attributes, clippy::too_many_arguments)]
     fn initialize_window(
         &mut self,
         event_loop: &ActiveEventLoop,
         egui_ctx: &egui::Context,
         windows_id: &mut HashMap<WindowId, ViewportId>,
+        replaced_windows: &mut Vec<(WindowId, WindowId)>,
         painter: &mut egui_wgpu::winit::Painter,
         clipboard_shortcuts: bool,
         event_loop_proxy: &EventLoopProxy<UserEvent>,
@@ -1500,16 +1518,20 @@ impl Viewport {
         let hidden_builder = self.builder.clone().with_visible(false);
         match egui_winit::create_window(egui_ctx, event_loop, &hidden_builder) {
             Ok(window) => {
-                super::run::route_window(windows_id, window.id(), viewport_id);
+                super::run::route_window(windows_id, window.id(), viewport_id, replaced_windows);
                 super::viewport_hooks::with(|hooks| hooks.window_created(viewport_id, &window));
 
                 let window = Arc::new(window);
 
-                if let Err(err) =
-                    pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(&window))))
-                {
-                    log::error!("on set_window: viewport_id {viewport_id:?} {err}");
-                }
+                let surface_attached = match pollster::block_on(
+                    painter.set_window(viewport_id, Some(Arc::clone(&window))),
+                ) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        log::error!("on set_window: viewport_id {viewport_id:?} {err}");
+                        false
+                    }
+                };
 
                 let mut egui_winit = egui_winit::State::new(
                     egui_ctx.clone(),
@@ -1529,11 +1551,14 @@ impl Viewport {
                 egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
                 self.show_after_first_paint = self.builder.visible != Some(false);
                 self.window = Some(window);
-                super::viewport_hooks::sync_window(
-                    &mut self.window_attachment,
-                    viewport_id,
-                    self.window.as_ref(),
-                );
+                // Without a surface the window isn't attached: `window_attached` promises one.
+                if surface_attached {
+                    super::viewport_hooks::sync_window(
+                        &mut self.window_attachment,
+                        viewport_id,
+                        self.window.as_ref(),
+                    );
+                }
             }
             Err(err) => {
                 log::error!("Failed to create window: {err}");
@@ -1605,6 +1630,7 @@ fn render_immediate_viewport(
             clipboard_shortcuts,
             event_loop_proxy,
             failed_opens,
+            replaced_windows,
             ..
         } = &mut *shared.borrow_mut();
 
@@ -1623,6 +1649,7 @@ fn render_immediate_viewport(
                         event_loop,
                         egui_ctx,
                         viewport_from_window,
+                        replaced_windows,
                         painter,
                         *clipboard_shortcuts,
                         event_loop_proxy,
@@ -1636,6 +1663,7 @@ fn render_immediate_viewport(
                         event_loop,
                         egui_ctx,
                         viewport_from_window,
+                        replaced_windows,
                         painter,
                         *clipboard_shortcuts,
                         event_loop_proxy,

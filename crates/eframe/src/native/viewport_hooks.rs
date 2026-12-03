@@ -60,6 +60,10 @@ pub trait ViewportHooks: Send + Sync {
     ///
     /// It may run while eframe is handling the viewport list; like the other hooks it must not
     /// call back into eframe.
+    ///
+    /// For an immediate viewport, this and [`Self::window_attached`] can run inside the app's own
+    /// call that shows the viewport, such as [`egui::Context::show_viewport_immediate`]: don't
+    /// take a lock in them that the app holds around that call.
     fn window_detached(&self, _key: ViewportWindowKey) {}
 
     /// The raw input of one viewport (`raw_input.viewport_id`), before egui processes it. Runs for
