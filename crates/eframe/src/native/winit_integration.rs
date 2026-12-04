@@ -106,6 +106,12 @@ pub trait WinitApp {
 
     fn window_id_from_viewport_id(&self, id: ViewportId) -> Option<WindowId>;
 
+    /// Windows replaced since the last call, each with its replacement: the earlier windows of
+    /// viewports whose window was recreated. Repaints pending for them move to the replacement.
+    fn take_replaced_windows(&mut self) -> Vec<(WindowId, WindowId)> {
+        Vec::new()
+    }
+
     fn save(&mut self);
 
     fn save_and_destroy(&mut self);
