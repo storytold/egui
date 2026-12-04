@@ -283,9 +283,10 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             .run_ui_and_paint(event_loop, window_id, PassMode::Full)
     }
 
-    fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
-        let now = Instant::now();
-
+    /// Moves the repaints of replaced windows to their replacements, then asks each window whose
+    /// repaint is due to redraw. Returns the due windows that are invisible, which won't get a
+    /// `RedrawRequested` (on Windows) and must be painted directly.
+    fn request_due_redraws(&mut self, now: Instant) -> Vec<WindowId> {
         let replaced = self.winit_app.take_replaced_windows();
         if !replaced.is_empty() {
             carry_over_repaints(
@@ -333,6 +334,13 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 }
                 false
             });
+
+        invisible_window_ids
+    }
+
+    fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let invisible_window_ids = self.request_due_redraws(now);
 
         // Paint invisible windows directly, since they won't receive
         // RedrawRequested events on Windows. This ensures that viewport
@@ -931,7 +939,9 @@ mod tests {
 
     use egui::ViewportId;
 
-    use super::{Duration, EventResult, Instant, PassMode};
+    use super::{
+        ActiveEventLoop, Duration, EventResult, Instant, PassMode, WinitApp, WinitAppWrapper,
+    };
     use super::{
         WindowRoute, after_skipping_document_redraw, carry_over_repaints,
         paint_due_logical_root_from_native_callback, route_window, take_quit_documents,
@@ -1228,5 +1238,102 @@ mod tests {
         route_window(&mut routes, second, document, &mut replaced);
         route_window(&mut routes, second, document, &mut replaced);
         assert_eq!(replaced, [(first, second)]);
+    }
+
+    /// Stands in for a renderer: reports one replaced window, and records which windows the
+    /// event loop asks for.
+    #[derive(Default)]
+    struct FakeApp {
+        replaced: Vec<(WindowId, WindowId)>,
+        looked_up: core::cell::RefCell<Vec<WindowId>>,
+    }
+
+    impl WinitApp for FakeApp {
+        fn egui_ctx(&self) -> Option<&egui::Context> {
+            None
+        }
+
+        fn window(&self, window_id: WindowId) -> Option<std::sync::Arc<winit::window::Window>> {
+            self.looked_up.borrow_mut().push(window_id);
+            None
+        }
+
+        fn window_id_from_viewport_id(&self, _: ViewportId) -> Option<WindowId> {
+            None
+        }
+
+        fn take_replaced_windows(&mut self) -> Vec<(WindowId, WindowId)> {
+            core::mem::take(&mut self.replaced)
+        }
+
+        fn save(&mut self) {}
+
+        fn save_and_destroy(&mut self) {}
+
+        fn run_ui_and_paint(
+            &mut self,
+            _: &ActiveEventLoop,
+            _: WindowId,
+            _: PassMode,
+        ) -> crate::Result<EventResult> {
+            Ok(EventResult::Wait)
+        }
+
+        fn suspended(&mut self, _: &ActiveEventLoop) -> crate::Result<EventResult> {
+            Ok(EventResult::Wait)
+        }
+
+        fn resumed(&mut self, _: &ActiveEventLoop) -> crate::Result<EventResult> {
+            Ok(EventResult::Wait)
+        }
+
+        fn device_event(
+            &mut self,
+            _: &ActiveEventLoop,
+            _: winit::event::DeviceId,
+            _: winit::event::DeviceEvent,
+        ) -> crate::Result<EventResult> {
+            Ok(EventResult::Wait)
+        }
+
+        fn window_event(
+            &mut self,
+            _: &ActiveEventLoop,
+            _: WindowId,
+            _: winit::event::WindowEvent,
+        ) -> crate::Result<EventResult> {
+            Ok(EventResult::Wait)
+        }
+
+        #[cfg(feature = "accesskit")]
+        fn on_accesskit_event(
+            &mut self,
+            _: egui_winit::accesskit_winit::Event,
+        ) -> crate::Result<EventResult> {
+            Ok(EventResult::Wait)
+        }
+    }
+
+    /// The event loop itself takes the renderer's replaced windows: a repaint due for a window
+    /// that a builder change replaced redraws the replacement, not the old window.
+    #[test]
+    fn the_event_loop_redraws_the_replacement_of_a_replaced_window() {
+        let (old, new) = (WindowId::from(1), WindowId::from(2));
+        let app = FakeApp {
+            replaced: vec![(old, new)],
+            ..Default::default()
+        };
+        let mut event_loop = WinitAppWrapper::new(app, true);
+        let now = Instant::now();
+        event_loop.windows_next_repaint_times.insert(old, now);
+
+        let invisible = event_loop.request_due_redraws(now);
+        assert!(invisible.is_empty(), "the fake has no windows to paint");
+        assert_eq!(
+            *event_loop.winit_app.looked_up.borrow(),
+            [new],
+            "the due repaint looks for the replacement window only"
+        );
+        assert!(event_loop.windows_next_repaint_times.is_empty());
     }
 }
