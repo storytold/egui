@@ -3953,11 +3953,9 @@ impl RecreatedWindowBounds {
     }
 
     fn at_destination(self, position: Option<PhysicalPosition<i32>>) -> bool {
-        self.outer_position
-            .zip(position)
-            .is_some_and(|(saved, position)| {
-                saved.x.abs_diff(position.x) <= 1 && saved.y.abs_diff(position.y) <= 1
-            })
+        Option::zip(self.outer_position, position).is_some_and(|(saved, position)| {
+            saved.x.abs_diff(position.x) <= 1 && saved.y.abs_diff(position.y) <= 1
+        })
     }
 
     /// Apply pending X11 bounds at the saved scale, or discard them after a later move elsewhere.
@@ -4462,11 +4460,11 @@ mod recreated_window_bounds_tests {
         );
         let show = [Visible(false), Visible(true)];
         assert_eq!(
-            replacement_visibility(Some(false), None, deferred.iter().chain(&show)),
+            replacement_visibility(Some(false), None, core::iter::chain(&deferred, &show)),
             Some(true)
         );
         assert_eq!(
-            replacement_visibility(Some(true), None, show.iter().chain(&deferred)),
+            replacement_visibility(Some(true), None, core::iter::chain(&show, &deferred)),
             Some(false)
         );
         let requested = replacement_visibility(Some(false), None, &show);

@@ -1207,7 +1207,8 @@ impl WgpuWinitRunning<'_> {
                 let visible = egui_winit::replacement_window_visibility(
                     viewport.requested_visible,
                     None,
-                    viewport.deferred_commands.iter().chain(
+                    core::iter::chain(
+                        &viewport.deferred_commands,
                         viewport_output
                             .get(&viewport_id)
                             .into_iter()
@@ -1853,7 +1854,8 @@ fn render_immediate_viewport(
         let visible = egui_winit::replacement_window_visibility(
             viewport.requested_visible,
             None,
-            viewport.deferred_commands.iter().chain(
+            core::iter::chain(
+                &viewport.deferred_commands,
                 viewport_output
                     .get(&ids.this)
                     .into_iter()
@@ -2119,7 +2121,7 @@ fn initialize_or_update_viewport<'a>(
                         viewport.requested_visible,
                         window.is_visible(),
                         viewport.show_after_first_paint,
-                        viewport.deferred_commands.iter().chain(&delta_commands),
+                        core::iter::chain(&viewport.deferred_commands, &delta_commands),
                     )
                 });
                 super::viewport_hooks::sync_window(
