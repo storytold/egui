@@ -175,6 +175,10 @@ struct Viewport {
     /// The window was created hidden and is shown once the viewport has painted.
     show_after_first_paint: bool,
 
+    /// The inner size before the commands applied when the window was first shown, so the
+    /// surface is resized if they changed it.
+    first_show_inner_size: Option<winit::dpi::PhysicalSize<u32>>,
+
     requested_visible: Option<bool>,
 
     /// The visibility of a window that was closed to be created again, for its replacement.
@@ -219,7 +223,6 @@ impl Viewport {
 
         egui_winit::RecreatedWindowBounds::update_pending_bounds(
             &mut self.restore_geometry,
-            &mut self.builder,
             &self.deferred_commands,
         );
         self.requested_visible = egui_winit::replacement_window_visibility(
@@ -1283,16 +1286,18 @@ impl GlowWinitRunning<'_> {
                     let mut positioning = egui_winit::take_window_positioning_commands(
                         &mut viewport.deferred_commands,
                     );
-                    if let Some(output) = viewport_output.get_mut(&viewport_id) {
+                    if !egui_winit::has_window_state_command(&viewport.deferred_commands)
+                        && let Some(output) = viewport_output.get_mut(&viewport_id)
+                    {
                         positioning.extend(egui_winit::take_window_positioning_commands(
                             &mut output.commands,
                         ));
                     }
                     egui_winit::RecreatedWindowBounds::update_pending_bounds(
                         &mut viewport.restore_geometry,
-                        &mut viewport.builder,
                         &positioning,
                     );
+                    viewport.first_show_inner_size = Some(window.inner_size());
                     egui_winit::process_viewport_commands(
                         &integration.egui_ctx,
                         &mut viewport.info,
@@ -1758,6 +1763,7 @@ impl GlutinWindowContext {
                 window: window.map(Arc::new),
                 egui_winit: None,
                 show_after_first_paint: false,
+                first_show_inner_size: None,
                 requested_visible: Some(true),
                 recreated_visible: None,
                 restore_geometry: None,
@@ -2275,7 +2281,10 @@ impl GlutinWindowContext {
                 viewport_ui_cb,
             );
 
-            let old_inner_size = viewport.window.as_ref().map(|window| window.inner_size());
+            let old_inner_size = viewport
+                .first_show_inner_size
+                .take()
+                .or_else(|| viewport.window.as_ref().map(|window| window.inner_size()));
 
             viewport.process_commands(egui_ctx, commands);
 
@@ -2366,6 +2375,7 @@ fn initialize_or_update_viewport<'a>(
                 egui_winit: None,
                 gl_surface: None,
                 show_after_first_paint: false,
+                first_show_inner_size: None,
                 recreated_visible: None,
                 restore_geometry: None,
                 transparent_hint: false,
@@ -2620,16 +2630,18 @@ fn render_immediate_viewport(
     if core::mem::take(&mut viewport.show_after_first_paint) {
         let mut positioning =
             egui_winit::take_window_positioning_commands(&mut viewport.deferred_commands);
-        if let Some(output) = viewport_output.get_mut(&viewport_id) {
+        if !egui_winit::has_window_state_command(&viewport.deferred_commands)
+            && let Some(output) = viewport_output.get_mut(&viewport_id)
+        {
             positioning.extend(egui_winit::take_window_positioning_commands(
                 &mut output.commands,
             ));
         }
         egui_winit::RecreatedWindowBounds::update_pending_bounds(
             &mut viewport.restore_geometry,
-            &mut viewport.builder,
             &positioning,
         );
+        viewport.first_show_inner_size = Some(window.inner_size());
         egui_winit::process_viewport_commands(
             egui_ctx,
             &mut viewport.info,
