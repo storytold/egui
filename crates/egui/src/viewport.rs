@@ -1219,6 +1219,14 @@ pub enum ViewportCommand {
     /// This is equivalent to the system keyboard shortcut for paste (e.g. CTRL + V).
     RequestPaste,
 
+    /// Request clipboard content for application-controlled insertion in a supporting native integration.
+    ///
+    /// The identifier must be unique among this viewport's pending requests. A live native viewport
+    /// receives exactly one [`crate::Event::PasteCompleted`], even for empty, failed or cancelled
+    /// reads. No ordinary paste event is emitted for this request, and keyboard pastes remain
+    /// independent. Closing the viewport destroys any undelivered response with its input.
+    RequestPasteWithId(u64),
+
     /// Run `eframe::App::ui` and paint a frame, even though this window is hidden.
     ///
     /// Integrations run no pass at all while a window is minimized or occluded
