@@ -1210,7 +1210,17 @@ impl Row {
             Some(glyph) if glyph.is_rtl() => glyph.max_x(),
             Some(glyph) => glyph.pos.x,
             None => match self.glyphs.last() {
-                Some(last) if last.is_rtl() => last.pos.x,
+                // Arabic shaping can leave the end of a ligature as zero-advance glyphs.
+                Some(last) if last.is_rtl() => {
+                    self.glyphs
+                        .iter()
+                        .rev()
+                        .take_while(|glyph| glyph.bidi_level == last.bidi_level)
+                        .find(|glyph| glyph.advance_width > 0.0)
+                        .unwrap_or(last)
+                        .pos
+                        .x
+                }
                 // A right-to-left row can end in left-to-right text, placed anywhere on it:
                 Some(last) if self.glyphs.iter().any(Glyph::is_rtl) => last.max_x(),
                 _ => self.size.x,

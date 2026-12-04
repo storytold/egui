@@ -3546,6 +3546,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rtl_ligature_continuations_keep_the_end_caret_at_the_cluster_left_edge() {
+        let galley = layout_without_fonts("abcd", MissingGlyphPolicy::Tofu);
+        let mut row = (*galley.rows[0].row).clone();
+
+        row.glyphs[0].pos.x = 30.0;
+        row.glyphs[0].advance_width = 10.0;
+        row.glyphs[0].bidi_level = 0;
+        row.glyphs[1].pos.x = 0.0;
+        row.glyphs[1].advance_width = 10.0;
+        row.glyphs[1].bidi_level = 1;
+        for glyph in &mut row.glyphs[2..] {
+            glyph.pos.x = 10.0;
+            glyph.advance_width = 0.0;
+            glyph.bidi_level = 1;
+        }
+
+        assert_eq!(row.x_offset(CharIndex(4)), 0.0);
+    }
+
     /// Regression test for <https://github.com/emilk/egui/issues/8576>.
     ///
     /// The shaper returns a right-to-left run in visual order, with decreasing
