@@ -121,6 +121,9 @@ struct GlutinWindowContext {
     viewport_from_window: HashMap<WindowId, ViewportId>,
     window_from_viewport: OrderedViewportIdMap<WindowId>,
 
+    /// Windows replaced by a recreated viewport's new window, for [`WinitApp::take_replaced_windows`].
+    replaced_windows: Vec<(WindowId, WindowId)>,
+
     focused_viewport: Option<ViewportId>,
 
     /// Each window's AccessKit adapter sends its events through this.
@@ -157,6 +160,11 @@ struct Viewport {
     /// The user-callback that shows the ui.
     /// None for immediate viewports.
     viewport_ui_cb: Option<Arc<DeferredViewportUiCallback>>,
+
+    /// What eframe reported to [`crate::ViewportHooks::window_attached`] for `window`.
+    ///
+    /// Declared before `window` so that dropping the viewport reports the detach first.
+    window_attachment: Option<super::viewport_hooks::WindowAttachment>,
 
     // These three live and die together.
     // TODO(emilk): clump them together into one struct!
@@ -655,6 +663,12 @@ impl WinitApp for GlowWinitApp<'_> {
             .copied()
     }
 
+    fn take_replaced_windows(&mut self) -> Vec<(WindowId, WindowId)> {
+        self.running.as_ref().map_or_else(Vec::new, |running| {
+            core::mem::take(&mut running.glutin.borrow_mut().replaced_windows)
+        })
+    }
+
     fn has_logical_root(&self) -> bool {
         self.running.is_some()
             && self.native_options.root_viewport_mode == RootViewportMode::Windowless
@@ -692,17 +706,24 @@ impl WinitApp for GlowWinitApp<'_> {
 
             // An accepted logical-root quit skips the pruning pass, so report the documents it
             // still publishes here, without a glutin borrow and before any exit callback or drop.
-            let documents = {
+            let (documents, detached) = {
                 let mut glutin = running.glutin.borrow_mut();
                 let glutin = &mut *glutin;
-                super::run::take_quit_documents(
+                let documents = super::run::take_quit_documents(
                     glutin.failed_opens.is_some(),
                     running.integration.should_close(),
                     glutin.viewports.keys().copied(),
                     &mut glutin.viewport_from_window,
-                )
+                );
+                let detached: Vec<_> = documents
+                    .iter()
+                    .filter_map(|id| glutin.viewports.get_mut(id)?.window_attachment.take())
+                    .collect();
+                (documents, detached)
             };
             super::run::notify_documents_destroyed(documents);
+            // Report their detaches too, in the same order.
+            drop(detached);
 
             running.integration.egui_ctx.on_exit();
             let window = running.glutin.borrow().window_opt(ViewportId::ROOT);
@@ -825,6 +846,8 @@ impl WinitApp for GlowWinitApp<'_> {
             let glutin = &mut *running.glutin.borrow_mut();
             if let Some(viewport_id) = glutin.viewport_from_window.get(&event.window_id).copied()
                 && let Some(viewport) = glutin.viewports.get_mut(&viewport_id)
+                // Not an earlier window of a recreated viewport, which the app may still hold.
+                && viewport.window.as_ref().is_some_and(|w| w.id() == event.window_id)
                 && let Some(egui_winit) = &mut viewport.egui_winit
             {
                 return Ok(winit_integration::on_accesskit_window_event(
@@ -1345,7 +1368,15 @@ impl GlowWinitRunning<'_> {
         event: &winit::event::WindowEvent,
     ) -> EventResult {
         let mut glutin = self.glutin.borrow_mut();
-        let viewport_id = glutin.viewport_from_window.get(&window_id).copied();
+        let route = super::run::window_route(&glutin.viewport_from_window, window_id, |id| {
+            let viewport = glutin.viewports.get(&id)?;
+            Some(viewport.window.as_ref().map(|window| window.id()))
+        });
+        let viewport_id = match route {
+            super::run::WindowRoute::Viewport(id) => Some(id),
+            super::run::WindowRoute::Unknown => None,
+            super::run::WindowRoute::Retired => return EventResult::Wait,
+        };
 
         // On Windows, if a window is resized by the user, it should repaint synchronously, inside the
         // event handler.
@@ -1721,6 +1752,7 @@ impl GlutinWindowContext {
                 info: viewport_info,
                 actions_requested: Default::default(),
                 viewport_ui_cb: None,
+                window_attachment: None,
                 gl_surface: None,
                 window: window.map(Arc::new),
                 egui_winit: None,
@@ -1749,6 +1781,7 @@ impl GlutinWindowContext {
             max_texture_side: None,
             clipboard_shortcuts: native_options.clipboard_shortcuts,
             window_from_viewport,
+            replaced_windows: Vec::new(),
             focused_viewport: (!logical_root).then_some(ViewportId::ROOT),
             event_loop_proxy,
             accesskit_activation: AccessKitActivation::default(),
@@ -1941,7 +1974,12 @@ impl GlutinWindowContext {
         #[cfg(all(target_os = "linux", feature = "wayland"))]
         failed.on_document_attached(&window, visible);
         self.current_viewport = Some(id);
-        self.viewport_from_window.insert(window.id(), id);
+        super::run::route_window(
+            &mut self.viewport_from_window,
+            window.id(),
+            id,
+            &mut self.replaced_windows,
+        );
         self.window_from_viewport.insert(id, window.id());
         super::viewport_hooks::with(|hooks| hooks.window_created(id, &window));
         viewport.info = info;
@@ -1950,6 +1988,11 @@ impl GlutinWindowContext {
         viewport.window = Some(window);
         viewport.show_after_first_paint = visible;
         viewport.transparent_hint = builder.transparent.unwrap_or(false);
+        super::viewport_hooks::sync_window(
+            &mut viewport.window_attachment,
+            id,
+            viewport.window.as_ref(),
+        );
     }
 
     /// Create a surface, window, and winit integration for the viewport, if missing.
@@ -2085,10 +2128,23 @@ impl GlutinWindowContext {
         }
 
         // This runs on every frame; report a window only when it is new for this viewport.
-        if self.viewport_from_window.insert(window.id(), viewport_id) != Some(viewport_id) {
+        if super::run::route_window(
+            &mut self.viewport_from_window,
+            window.id(),
+            viewport_id,
+            &mut self.replaced_windows,
+        ) != Some(viewport_id)
+        {
             super::viewport_hooks::with(|hooks| hooks.window_created(viewport_id, window));
         }
         self.window_from_viewport.insert(viewport_id, window.id());
+
+        // The window now has its surface and routing; this is a no-op unless the window is new.
+        super::viewport_hooks::sync_window(
+            &mut viewport.window_attachment,
+            viewport_id,
+            viewport.window.as_ref(),
+        );
 
         Ok(())
     }
@@ -2096,7 +2152,8 @@ impl GlutinWindowContext {
     /// only applies for android. but we basically drop surface + window and make context not current
     fn on_suspend(&mut self) -> Result {
         log::debug!("received suspend event. dropping window and surface");
-        for viewport in self.viewports.values_mut() {
+        for (id, viewport) in &mut self.viewports {
+            super::viewport_hooks::sync_window(&mut viewport.window_attachment, *id, None);
             viewport.gl_surface = None;
             viewport.window = None;
         }
@@ -2303,6 +2360,7 @@ fn initialize_or_update_viewport<'a>(
                 info: Default::default(),
                 actions_requested: Default::default(),
                 viewport_ui_cb,
+                window_attachment: None,
                 window: None,
                 egui_winit: None,
                 gl_surface: None,
@@ -2349,6 +2407,7 @@ fn initialize_or_update_viewport<'a>(
                         viewport.deferred_commands.iter().chain(&delta_commands),
                     )
                 });
+                super::viewport_hooks::sync_window(&mut viewport.window_attachment, ids.this, None);
                 viewport.window = None;
                 viewport.egui_winit = None;
                 viewport.gl_surface = None;
