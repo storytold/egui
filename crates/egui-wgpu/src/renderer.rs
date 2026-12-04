@@ -3,7 +3,7 @@ use std::borrow::Cow;
 
 use ahash::HashMap;
 use bytemuck::Zeroable as _;
-use epaint::{PaintCallbackInfo, Primitive, Vertex, emath::NumExt as _};
+use epaint::{PaintCallbackInfo, Primitive, Vertex};
 
 use wgpu::util::DeviceExt as _;
 
@@ -152,10 +152,154 @@ struct UniformBuffer {
     predictable_texture_filtering: u32,
 }
 
-struct SlicedBuffer {
+#[derive(Clone, Copy)]
+enum BufferKind {
+    Index,
+    Vertex,
+}
+
+impl BufferKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Index => "index",
+            Self::Vertex => "vertex",
+        }
+    }
+
+    fn create_buffer(self, device: &wgpu::Device, size: wgpu::BufferAddress) -> wgpu::Buffer {
+        match self {
+            Self::Index => create_index_buffer(device, size),
+            Self::Vertex => create_vertex_buffer(device, size),
+        }
+    }
+
+    fn mesh_bytes(self, mesh: &epaint::Mesh) -> &[u8] {
+        match self {
+            Self::Index => bytemuck::cast_slice(&mesh.indices),
+            Self::Vertex => bytemuck::cast_slice(&mesh.vertices),
+        }
+    }
+}
+
+struct BufferChunk {
     buffer: wgpu::Buffer,
-    slices: Vec<Range<usize>>,
     capacity: wgpu::BufferAddress,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BufferSlice {
+    chunk: usize,
+    range: Range<wgpu::BufferAddress>,
+}
+
+struct SlicedBuffer {
+    kind: BufferKind,
+    chunks: Vec<BufferChunk>,
+
+    /// One entry per [`Primitive::Mesh`] in `paint_jobs`; `None` when the mesh is empty or
+    /// exceeds `device.limits().max_buffer_size` and was skipped.
+    slices: Vec<Option<BufferSlice>>,
+}
+
+impl SlicedBuffer {
+    fn new(
+        device: &wgpu::Device,
+        kind: BufferKind,
+        start_capacity: wgpu::BufferAddress,
+        max_buffer_size: wgpu::BufferAddress,
+    ) -> Self {
+        let capacity = start_capacity.min(max_buffer_size);
+        Self {
+            kind,
+            chunks: vec![BufferChunk {
+                buffer: kind.create_buffer(device, capacity),
+                capacity,
+            }],
+            slices: Vec::with_capacity(64),
+        }
+    }
+
+    fn clear(&mut self, mesh_count: usize) {
+        self.slices.clear();
+        self.slices.resize(mesh_count, None);
+        self.chunks.truncate(1);
+    }
+
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        paint_jobs: &[epaint::ClippedPrimitive],
+        mesh_sizes: &[wgpu::BufferAddress],
+        max_buffer_size: wgpu::BufferAddress,
+    ) {
+        let (chunk_sizes, slices) = pack_chunks(mesh_sizes.iter().copied(), max_buffer_size);
+        self.slices = slices;
+
+        // Release any temporary extra chunks from earlier larger frames while keeping chunk 0 warm.
+        self.chunks.truncate(chunk_sizes.len().max(1));
+
+        if chunk_sizes.is_empty() {
+            return;
+        }
+
+        for (chunk_idx, &required) in chunk_sizes.iter().enumerate() {
+            if let Some(chunk) = self.chunks.get_mut(chunk_idx) {
+                if chunk.capacity < required {
+                    chunk.capacity =
+                        next_buffer_capacity(chunk.capacity, required, max_buffer_size);
+                    chunk.buffer = self.kind.create_buffer(device, chunk.capacity);
+                }
+            } else {
+                let capacity = next_buffer_capacity(0, required, max_buffer_size);
+                self.chunks.push(BufferChunk {
+                    buffer: self.kind.create_buffer(device, capacity),
+                    capacity,
+                });
+            }
+        }
+
+        // Slices are packed sequentially by chunk index, so we only keep one staging buffer open
+        // at a time.
+        let mut active_chunk: Option<(usize, wgpu::QueueWriteBufferView)> = None;
+        let mut mesh_slices = self.slices.iter();
+        for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
+            let Primitive::Mesh(mesh) = primitive else {
+                continue;
+            };
+            let Some(slice) = mesh_slices.next().and_then(Option::as_ref) else {
+                continue;
+            };
+
+            let staging = match &mut active_chunk {
+                Some((chunk_idx, view)) if *chunk_idx == slice.chunk => view,
+                _ => {
+                    active_chunk = None;
+                    let required = chunk_sizes[slice.chunk];
+                    let chunk = &self.chunks[slice.chunk];
+                    let Some(required_non_zero) = NonZeroU64::new(required) else {
+                        continue;
+                    };
+                    let Some(view) = queue.write_buffer_with(&chunk.buffer, 0, required_non_zero)
+                    else {
+                        panic!(
+                            "Failed to create staging buffer for {} data (chunk {}). Required size: {required}. Actual size {} and capacity: {} (bytes)",
+                            self.kind.label(),
+                            slice.chunk,
+                            chunk.buffer.size(),
+                            chunk.capacity
+                        );
+                    };
+                    let (_, view) = active_chunk.insert((slice.chunk, view));
+                    view
+                }
+            };
+
+            staging
+                .slice(slice.range.start as usize..slice.range.end as usize)
+                .copy_from_slice(self.kind.mesh_bytes(mesh));
+        }
+    }
 }
 
 pub struct Texture {
@@ -467,18 +611,22 @@ impl Renderer {
         const INDEX_BUFFER_START_CAPACITY: wgpu::BufferAddress =
             (core::mem::size_of::<u32>() * 1024 * 3) as _;
 
+        let max_buffer_size = aligned_max_buffer_size(device);
+
         Self {
             pipeline,
-            vertex_buffer: SlicedBuffer {
-                buffer: create_vertex_buffer(device, VERTEX_BUFFER_START_CAPACITY),
-                slices: Vec::with_capacity(64),
-                capacity: VERTEX_BUFFER_START_CAPACITY,
-            },
-            index_buffer: SlicedBuffer {
-                buffer: create_index_buffer(device, INDEX_BUFFER_START_CAPACITY),
-                slices: Vec::with_capacity(64),
-                capacity: INDEX_BUFFER_START_CAPACITY,
-            },
+            vertex_buffer: SlicedBuffer::new(
+                device,
+                BufferKind::Vertex,
+                VERTEX_BUFFER_START_CAPACITY,
+                max_buffer_size,
+            ),
+            index_buffer: SlicedBuffer::new(
+                device,
+                BufferKind::Index,
+                INDEX_BUFFER_START_CAPACITY,
+                max_buffer_size,
+            ),
             uniform_buffer,
             // Buffers on wgpu are zero initialized, so this is indeed its current state!
             previous_uniform_buffer_content: UniformBuffer::zeroed(),
@@ -569,19 +717,25 @@ impl Renderer {
                         .next()
                         .expect("You must call .update_buffers() before .render()");
 
+                    let (Some(index_buffer_slice), Some(vertex_buffer_slice)) =
+                        (index_buffer_slice, vertex_buffer_slice)
+                    else {
+                        continue;
+                    };
+
                     if let Some(Texture { bind_group, .. }) = self.textures.get(&mesh.texture_id) {
                         render_pass.set_bind_group(1, bind_group, &[]);
                         render_pass.set_index_buffer(
-                            self.index_buffer.buffer.slice(
-                                index_buffer_slice.start as u64..index_buffer_slice.end as u64,
-                            ),
+                            self.index_buffer.chunks[index_buffer_slice.chunk]
+                                .buffer
+                                .slice(index_buffer_slice.range.clone()),
                             wgpu::IndexFormat::Uint32,
                         );
                         render_pass.set_vertex_buffer(
                             0,
-                            self.vertex_buffer.buffer.slice(
-                                vertex_buffer_slice.start as u64..vertex_buffer_slice.end as u64,
-                            ),
+                            self.vertex_buffer.chunks[vertex_buffer_slice.chunk]
+                                .buffer
+                                .slice(vertex_buffer_slice.range.clone()),
                         );
                         render_pass.draw_indexed(0..mesh.indices.len() as u32, 0, 0..1);
                     } else {
@@ -988,14 +1142,40 @@ impl Renderer {
             self.previous_uniform_buffer_content = uniform_buffer_content;
         }
 
+        let max_buffer_size = aligned_max_buffer_size(device);
+
         // Determine how many vertices & indices need to be rendered, and gather prepare callbacks
         let mut callbacks = Vec::new();
+        let mut index_sizes = Vec::new();
+        let mut vertex_sizes = Vec::new();
         let (vertex_count, index_count) = {
             profiling::scope!("count_vertices_indices");
             paint_jobs.iter().fold((0, 0), |acc, clipped_primitive| {
                 match &clipped_primitive.primitive {
                     Primitive::Mesh(mesh) => {
-                        (acc.0 + mesh.vertices.len(), acc.1 + mesh.indices.len())
+                        let vertex_bytes = (mesh.vertices.len() * core::mem::size_of::<Vertex>())
+                            as wgpu::BufferAddress;
+                        let index_bytes = (mesh.indices.len() * core::mem::size_of::<u32>())
+                            as wgpu::BufferAddress;
+
+                        if vertex_bytes == 0 || index_bytes == 0 {
+                            vertex_sizes.push(0);
+                            index_sizes.push(0);
+                            acc
+                        } else if vertex_bytes > max_buffer_size || index_bytes > max_buffer_size {
+                            log::error!(
+                                "Skipping egui mesh that exceeds device max_buffer_size ({max_buffer_size} bytes): {} vertices ({vertex_bytes} bytes), {} indices ({index_bytes} bytes).",
+                                mesh.vertices.len(),
+                                mesh.indices.len(),
+                            );
+                            vertex_sizes.push(0);
+                            index_sizes.push(0);
+                            acc
+                        } else {
+                            vertex_sizes.push(vertex_bytes);
+                            index_sizes.push(index_bytes);
+                            (acc.0 + mesh.vertices.len(), acc.1 + mesh.indices.len())
+                        }
                     }
                     Primitive::Callback(callback) => {
                         if let Some(c) = callback.callback.downcast_ref::<Callback>() {
@@ -1011,93 +1191,17 @@ impl Renderer {
 
         if index_count > 0 {
             profiling::scope!("indices", index_count.to_string().as_str());
-
-            self.index_buffer.slices.clear();
-
-            let required_index_buffer_size = (core::mem::size_of::<u32>() * index_count) as u64;
-            if self.index_buffer.capacity < required_index_buffer_size {
-                // Resize index buffer if needed.
-                self.index_buffer.capacity =
-                    (self.index_buffer.capacity * 2).at_least(required_index_buffer_size);
-                self.index_buffer.buffer = create_index_buffer(device, self.index_buffer.capacity);
-            }
-
-            let index_buffer_staging = queue.write_buffer_with(
-                &self.index_buffer.buffer,
-                0,
-                #[expect(clippy::unwrap_used)] // Checked above
-                NonZeroU64::new(required_index_buffer_size).unwrap(),
-            );
-
-            let Some(mut index_buffer_staging) = index_buffer_staging else {
-                panic!(
-                    "Failed to create staging buffer for index data. Index count: {index_count}. Required index buffer size: {required_index_buffer_size}. Actual size {} and capacity: {} (bytes)",
-                    self.index_buffer.buffer.size(),
-                    self.index_buffer.capacity
-                );
-            };
-
-            let mut index_offset = 0;
-            for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
-                match primitive {
-                    Primitive::Mesh(mesh) => {
-                        let size = mesh.indices.len() * core::mem::size_of::<u32>();
-                        let slice = index_offset..(size + index_offset);
-                        index_buffer_staging
-                            .slice(slice.clone())
-                            .copy_from_slice(bytemuck::cast_slice(&mesh.indices));
-                        self.index_buffer.slices.push(slice);
-                        index_offset += size;
-                    }
-                    Primitive::Callback(_) => {}
-                }
-            }
+            self.index_buffer
+                .upload(device, queue, paint_jobs, &index_sizes, max_buffer_size);
+        } else {
+            self.index_buffer.clear(index_sizes.len());
         }
         if vertex_count > 0 {
             profiling::scope!("vertices", vertex_count.to_string().as_str());
-
-            self.vertex_buffer.slices.clear();
-
-            let required_vertex_buffer_size =
-                (core::mem::size_of::<Vertex>() * vertex_count) as u64;
-            if self.vertex_buffer.capacity < required_vertex_buffer_size {
-                // Resize vertex buffer if needed.
-                self.vertex_buffer.capacity =
-                    (self.vertex_buffer.capacity * 2).at_least(required_vertex_buffer_size);
-                self.vertex_buffer.buffer =
-                    create_vertex_buffer(device, self.vertex_buffer.capacity);
-            }
-
-            let vertex_buffer_staging = queue.write_buffer_with(
-                &self.vertex_buffer.buffer,
-                0,
-                #[expect(clippy::unwrap_used)] // Checked above
-                NonZeroU64::new(required_vertex_buffer_size).unwrap(),
-            );
-
-            let Some(mut vertex_buffer_staging) = vertex_buffer_staging else {
-                panic!(
-                    "Failed to create staging buffer for vertex data. Vertex count: {vertex_count}. Required vertex buffer size: {required_vertex_buffer_size}. Actual size {} and capacity: {} (bytes)",
-                    self.vertex_buffer.buffer.size(),
-                    self.vertex_buffer.capacity
-                );
-            };
-
-            let mut vertex_offset = 0;
-            for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
-                match primitive {
-                    Primitive::Mesh(mesh) => {
-                        let size = mesh.vertices.len() * core::mem::size_of::<Vertex>();
-                        let slice = vertex_offset..(size + vertex_offset);
-                        vertex_buffer_staging
-                            .slice(slice.clone())
-                            .copy_from_slice(bytemuck::cast_slice(&mesh.vertices));
-                        self.vertex_buffer.slices.push(slice);
-                        vertex_offset += size;
-                    }
-                    Primitive::Callback(_) => {}
-                }
-            }
+            self.vertex_buffer
+                .upload(device, queue, paint_jobs, &vertex_sizes, max_buffer_size);
+        } else {
+            self.vertex_buffer.clear(vertex_sizes.len());
         }
 
         let mut user_cmd_bufs = Vec::new();
@@ -1201,6 +1305,66 @@ fn create_sampler(
     })
 }
 
+fn aligned_max_buffer_size(device: &wgpu::Device) -> wgpu::BufferAddress {
+    let align = wgpu::COPY_BUFFER_ALIGNMENT;
+    let host_cap = u64::try_from(usize::MAX).unwrap_or(u64::MAX);
+    let limit = device.limits().max_buffer_size.min(host_cap);
+    (limit / align) * align
+}
+
+/// Computes the grown capacity for a GPU buffer chunk, clamping to `max_buffer_size`.
+fn next_buffer_capacity(
+    current: wgpu::BufferAddress,
+    required: wgpu::BufferAddress,
+    max_buffer_size: wgpu::BufferAddress,
+) -> wgpu::BufferAddress {
+    debug_assert!(
+        required <= max_buffer_size,
+        "chunk requirement {required} exceeds max_buffer_size {max_buffer_size}"
+    );
+    current.saturating_mul(2).max(required).min(max_buffer_size)
+}
+
+/// Packs mesh byte ranges into sequential chunks that each fit within `max_buffer_size`.
+///
+/// Entries of size `0` or larger than `max_buffer_size` produce `None` slices so callers can skip
+/// them without creating an oversized GPU buffer.
+fn pack_chunks(
+    sizes: impl IntoIterator<Item = wgpu::BufferAddress>,
+    max_buffer_size: wgpu::BufferAddress,
+) -> (Vec<wgpu::BufferAddress>, Vec<Option<BufferSlice>>) {
+    let iter = sizes.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut chunk_sizes: Vec<wgpu::BufferAddress> = Vec::new();
+    let mut slices = Vec::with_capacity(lower);
+
+    for size in iter {
+        if size == 0 || size > max_buffer_size {
+            slices.push(None);
+            continue;
+        }
+
+        let fits_current = chunk_sizes
+            .last()
+            .is_some_and(|&used| used.saturating_add(size) <= max_buffer_size);
+
+        if !fits_current {
+            chunk_sizes.push(0);
+        }
+
+        let chunk = chunk_sizes.len() - 1;
+        let start = chunk_sizes[chunk];
+        let end = start + size;
+        chunk_sizes[chunk] = end;
+        slices.push(Some(BufferSlice {
+            chunk,
+            range: start..end,
+        }));
+    }
+
+    (chunk_sizes, slices)
+}
+
 fn create_vertex_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
     profiling::function_scope!();
     device.create_buffer(&wgpu::BufferDescriptor {
@@ -1273,3 +1437,95 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Renderer>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_buffer_capacity_clamps_doubling_to_device_limit() {
+        let max = 256 * 1024 * 1024;
+        // Doubling 140 MiB would request 280 MiB (> 256 MiB); must clamp to the limit.
+        assert_eq!(
+            next_buffer_capacity(140 * 1024 * 1024, 150 * 1024 * 1024, max),
+            max,
+            "doubling past max_buffer_size must clamp to the limit"
+        );
+        // Normal doubling below the limit still applies.
+        assert_eq!(
+            next_buffer_capacity(64, 80, max),
+            128,
+            "growth below the limit should still double"
+        );
+        // Fresh chunk starts at the exact required size.
+        assert_eq!(
+            next_buffer_capacity(0, 120, max),
+            120,
+            "a newly allocated chunk should start at the required size"
+        );
+    }
+
+    #[test]
+    fn pack_chunks_splits_meshes_exceeding_max_buffer_size() {
+        let (chunk_sizes, slices) = pack_chunks([160, 120, 80, 180], 256);
+
+        assert_eq!(
+            chunk_sizes,
+            vec![160, 200, 180],
+            "each chunk must stay within max_buffer_size"
+        );
+        assert_eq!(
+            slices,
+            vec![
+                Some(BufferSlice {
+                    chunk: 0,
+                    range: 0..160,
+                }),
+                Some(BufferSlice {
+                    chunk: 1,
+                    range: 0..120,
+                }),
+                Some(BufferSlice {
+                    chunk: 1,
+                    range: 120..200,
+                }),
+                Some(BufferSlice {
+                    chunk: 2,
+                    range: 0..180,
+                }),
+            ],
+            "slices must reference the chunk and byte range where each mesh was placed"
+        );
+    }
+
+    #[test]
+    fn pack_chunks_skips_empty_and_oversized_meshes_without_affecting_neighbors() {
+        let (chunk_sizes, slices) = pack_chunks([0, 100, 300, 156, 20], 256);
+
+        assert_eq!(
+            chunk_sizes,
+            vec![256, 20],
+            "empty and oversized meshes must not consume chunk space"
+        );
+        assert_eq!(
+            slices,
+            vec![
+                None,
+                Some(BufferSlice {
+                    chunk: 0,
+                    range: 0..100,
+                }),
+                None,
+                Some(BufferSlice {
+                    chunk: 0,
+                    range: 100..256,
+                }),
+                Some(BufferSlice {
+                    chunk: 1,
+                    range: 0..20,
+                }),
+            ],
+            "empty and oversized meshes must yield None while valid neighbors stay packed"
+        );
+    }
+}
