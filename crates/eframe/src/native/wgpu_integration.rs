@@ -142,6 +142,18 @@ pub struct Viewport {
 
     /// The window was created hidden and is shown once the viewport has painted.
     show_after_first_paint: bool,
+
+    /// The window was created, but giving it a surface failed, so it isn't attached yet (see
+    /// [`crate::ViewportHooks::window_attached`]). It is once a later `set_window` succeeds.
+    surface_pending: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The viewport whose next surface retry (see `Viewport::attach_pending_surface`) a native
+    /// fixture makes fail.
+    static FAILED_SURFACE_RETRY_FOR_FIXTURE: core::cell::Cell<Option<ViewportId>> =
+        const { core::cell::Cell::new(None) };
 }
 
 // ----------------------------------------------------------------------------
@@ -442,6 +454,7 @@ impl<'app> WgpuWinitApp<'app> {
                 window,
                 egui_winit,
                 show_after_first_paint: false,
+                surface_pending: false,
             },
         );
         if let Some(root) = viewports.get_mut(&ViewportId::ROOT) {
@@ -943,6 +956,8 @@ impl WgpuWinitRunning<'_> {
                 window,
                 egui_winit,
                 info,
+                window_attachment,
+                surface_pending,
                 ..
             } = viewport;
 
@@ -964,6 +979,11 @@ impl WgpuWinitRunning<'_> {
             {
                 profiling::scope!("set_window");
                 pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(window))))?;
+            }
+            // The window has a surface now; if it didn't get one when it was created, it is
+            // attached here, before its UI pass.
+            if core::mem::take(surface_pending) {
+                super::viewport_hooks::sync_window(window_attachment, viewport_id, Some(window));
             }
 
             let Some(egui_winit) = egui_winit.as_mut() else {
@@ -1437,6 +1457,34 @@ impl Viewport {
         );
     }
 
+    /// Gives a window that got no surface when it was created its surface, and attaches it once
+    /// it has one. Does nothing for any other viewport.
+    fn attach_pending_surface(&mut self, painter: &mut egui_wgpu::winit::Painter) {
+        let Some(window) = self.window.as_ref().filter(|_| self.surface_pending) else {
+            return;
+        };
+        #[cfg(test)]
+        if FAILED_SURFACE_RETRY_FOR_FIXTURE.with(|selected| selected.take() == Some(self.ids.this))
+        {
+            log::warn!("fixture rejected the surface retry of {:?}", self.ids.this);
+            return;
+        }
+        match pollster::block_on(painter.set_window(self.ids.this, Some(Arc::clone(window)))) {
+            Ok(()) => {
+                self.surface_pending = false;
+                super::viewport_hooks::sync_window(
+                    &mut self.window_attachment,
+                    self.ids.this,
+                    self.window.as_ref(),
+                );
+            }
+            Err(err) => log::warn!(
+                "set_window for viewport {:?} still fails: {err}",
+                self.ids.this
+            ),
+        }
+    }
+
     /// Create winit window, if needed.
     #[allow(clippy::allow_attributes, clippy::too_many_arguments)]
     fn initialize_document(
@@ -1523,15 +1571,25 @@ impl Viewport {
 
                 let window = Arc::new(window);
 
-                let surface_attached = match pollster::block_on(
-                    painter.set_window(viewport_id, Some(Arc::clone(&window))),
-                ) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        log::error!("on set_window: viewport_id {viewport_id:?} {err}");
-                        false
+                #[cfg(test)]
+                let injected = super::windowless_root::failed_surface_for_fixture(viewport_id);
+                #[cfg(not(test))]
+                let injected = None::<crate::Error>;
+                let surface_attached = if let Some(err) = injected {
+                    log::error!("on set_window: viewport_id {viewport_id:?} {err}");
+                    false
+                } else {
+                    match pollster::block_on(
+                        painter.set_window(viewport_id, Some(Arc::clone(&window))),
+                    ) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            log::error!("on set_window: viewport_id {viewport_id:?} {err}");
+                            false
+                        }
                     }
                 };
+                self.surface_pending = !surface_attached;
 
                 let mut egui_winit = egui_winit::State::new(
                     egui_ctx.clone(),
@@ -1672,6 +1730,10 @@ fn render_immediate_viewport(
             });
         }
 
+        // An immediate viewport sets its surface only after its UI pass, so give a window that
+        // has none yet its surface here, and attach it before the UI pass.
+        viewport.attach_pending_surface(painter);
+
         let (Some(window), Some(egui_winit)) = (&viewport.window, &mut viewport.egui_winit) else {
             return;
         };
@@ -1732,12 +1794,22 @@ fn render_immediate_viewport(
 
     {
         profiling::scope!("set_window");
-        if let Err(err) = pollster::block_on(painter.set_window(ids.this, Some(Arc::clone(window))))
-        {
-            log::error!(
+        match pollster::block_on(painter.set_window(ids.this, Some(Arc::clone(window)))) {
+            // The first surface this window gets, if the earlier attempts failed: attach it now,
+            // before this paint, so a window that is painted (and shown) is also attached.
+            Ok(()) => {
+                if core::mem::take(&mut viewport.surface_pending) {
+                    super::viewport_hooks::sync_window(
+                        &mut viewport.window_attachment,
+                        ids.this,
+                        Some(window),
+                    );
+                }
+            }
+            Err(err) => log::error!(
                 "when rendering viewport_id={:?}, set_window Error {err}",
                 ids.this
-            );
+            ),
         }
     }
 
@@ -1971,6 +2043,7 @@ fn initialize_or_update_viewport<'a>(
                 window: None,
                 egui_winit: None,
                 show_after_first_paint: false,
+                surface_pending: false,
             })
         }
 
@@ -2485,6 +2558,146 @@ mod native_fixtures {
         assert!(observed.live.lock().is_empty());
         eprintln!(
             "lease fixture ({renderer:?}) held windows across close and recreation and exited cleanly"
+        );
+        Ok(())
+    }
+
+    fn late_surface_document() -> ViewportId {
+        ViewportId::from_hash_of("late surface fixture")
+    }
+
+    /// A windowed child viewport whose window gets no surface when it is created: it must be
+    /// attached once, when a later `set_window` gives it one, before any UI pass after that, and
+    /// before its window is first painted.
+    struct LateSurfaceProbe {
+        observed: Arc<Observations>,
+        mode: LateSurfaceMode,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LateSurfaceMode {
+        /// A deferred viewport; its creation fails to get a surface.
+        Deferred,
+
+        /// An immediate viewport; its creation fails to get a surface.
+        Immediate,
+
+        /// An immediate viewport; its creation and the retry before its first UI pass fail, and
+        /// the `set_window` before its first paint succeeds.
+        ImmediateRetryFails,
+    }
+
+    fn check_late_surface_pass(observed: &Observations, first_may_be_unattached: bool) {
+        let pass = observed.phase.fetch_add(1, Ordering::Relaxed);
+        assert!(
+            observed.attached_window(late_surface_document()).is_some()
+                || (first_may_be_unattached && pass == 0),
+            "attached before the viewport's UI pass"
+        );
+    }
+
+    impl App for LateSurfaceProbe {
+        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut crate::Frame) {
+            let ctx = ui.ctx().clone();
+            if ui.input(|input| input.viewport().close_requested()) {
+                return;
+            }
+            let builder = ViewportBuilder::default()
+                .with_title("Late surface fixture")
+                .with_inner_size([320.0, 200.0]);
+            if self.mode == LateSurfaceMode::Deferred {
+                let observed = Arc::clone(&self.observed);
+                ctx.show_viewport_deferred(late_surface_document(), builder, move |ui, _| {
+                    check_late_surface_pass(&observed, false);
+                    ui.label("Late surface fixture");
+                    ui.ctx().request_repaint();
+                });
+            } else {
+                let retry_fails = self.mode == LateSurfaceMode::ImmediateRetryFails;
+                ctx.show_viewport_immediate(late_surface_document(), builder, |ui, _| {
+                    check_late_surface_pass(&self.observed, retry_fails);
+                    ui.label("Late surface fixture");
+                });
+                // The immediate viewport has been painted by now: its window is attached.
+                assert!(
+                    self.observed
+                        .attached_window(late_surface_document())
+                        .is_some(),
+                    "attached by the time the immediate call that painted it returns"
+                );
+            }
+            if self.observed.phase.load(Ordering::Relaxed) >= 3 {
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(core::time::Duration::from_millis(40));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native Wayland session"]
+    fn late_surface_attaches_once_before_ui() -> crate::Result<()> {
+        let mode = match std::env::var("EFRAME_LATE_SURFACE_FIXTURE").as_deref() {
+            Ok("deferred") => LateSurfaceMode::Deferred,
+            Ok("immediate") => LateSurfaceMode::Immediate,
+            Ok("immediate-retry-fails") => LateSurfaceMode::ImmediateRetryFails,
+            other => panic!(
+                "choose EFRAME_LATE_SURFACE_FIXTURE=deferred, immediate or \
+                 immediate-retry-fails, not {other:?}"
+            ),
+        };
+        let observed = Arc::new(Observations::default());
+        let capture = Arc::clone(&observed);
+        FAILED_SURFACE_FOR_FIXTURE.with(|selected| selected.set(Some(late_surface_document())));
+        if mode == LateSurfaceMode::ImmediateRetryFails {
+            super::FAILED_SURFACE_RETRY_FOR_FIXTURE
+                .with(|selected| selected.set(Some(late_surface_document())));
+        }
+        let options = NativeOptions {
+            renderer: crate::Renderer::Wgpu,
+            viewport: ViewportBuilder::default().with_title("Late surface controller"),
+            event_loop_builder: Some(Box::new(|builder| {
+                builder.with_wayland().with_any_thread(true);
+            })),
+            viewport_hooks: Some(Arc::clone(&observed) as Arc<dyn crate::ViewportHooks>),
+            persistence_path: None,
+            persist_window: false,
+            ..Default::default()
+        };
+        crate::run_native(
+            "late surface fixture",
+            options,
+            Box::new(move |_| {
+                Ok(Box::new(LateSurfaceProbe {
+                    observed: capture,
+                    mode,
+                }))
+            }),
+        )?;
+        assert!(
+            observed.phase.load(Ordering::Relaxed) >= 3,
+            "the child ran its UI"
+        );
+        let attached: Vec<_> = observed
+            .attached
+            .lock()
+            .iter()
+            .filter(|key| key.viewport_id() == late_surface_document())
+            .copied()
+            .collect();
+        assert_eq!(attached.len(), 1, "attached exactly once: {attached:?}");
+        let detached = observed.detached.lock();
+        assert_eq!(
+            detached
+                .iter()
+                .filter(|key| key.viewport_id() == late_surface_document())
+                .collect::<Vec<_>>(),
+            [&attached[0]],
+            "and detached once, with the same key"
+        );
+        eprintln!(
+            "late surface fixture ({mode:?}) attached once; checked at each UI pass after the first \
+             surface, and in immediate modes when the showing call returns"
         );
         Ok(())
     }
