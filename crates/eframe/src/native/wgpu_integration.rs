@@ -963,6 +963,7 @@ impl WgpuWinitRunning<'_> {
 
             {
                 profiling::scope!("set_window");
+                painter.set_viewport_transparent(viewport_id, viewport.builder.transparent);
                 pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(window))))?;
             }
 
@@ -1523,6 +1524,9 @@ impl Viewport {
 
                 let window = Arc::new(window);
 
+                // Each window's surface takes its own builder's transparency, so a transparent
+                // window (a popup with rounded corners) can open beside opaque ones.
+                painter.set_viewport_transparent(viewport_id, self.builder.transparent);
                 let surface_attached = match pollster::block_on(
                     painter.set_window(viewport_id, Some(Arc::clone(&window))),
                 ) {
@@ -1732,6 +1736,7 @@ fn render_immediate_viewport(
 
     {
         profiling::scope!("set_window");
+        painter.set_viewport_transparent(ids.this, viewport.builder.transparent);
         if let Err(err) = pollster::block_on(painter.set_window(ids.this, Some(Arc::clone(window))))
         {
             log::error!(
