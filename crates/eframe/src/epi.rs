@@ -184,6 +184,14 @@ pub trait App {
     /// (A "viewport" in egui means an native OS window).
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame);
 
+    /// A document viewport could not be opened while the native root was windowless.
+    ///
+    /// Called on the event-loop thread before the next logical-root pass, not from inside
+    /// the failed viewport's UI callback. Other viewports remain owned by the app. Remove
+    /// the failed declaration before requesting that viewport again.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_viewport_open_failed(&mut self, _failure: &ViewportOpenFailure) {}
+
     /// Get a handle to the app.
     ///
     /// Can be used from web to interact or other external context.
@@ -304,6 +312,11 @@ pub struct NativeOptions {
     /// If you don't set an icon, a default egui icon will be used.
     /// To avoid this, set the icon to [`egui::IconData::default`].
     pub viewport: egui::ViewportBuilder,
+
+    /// Whether the root is a native window or a logical application controller.
+    ///
+    /// [`RootViewportMode::Windowed`] keeps the existing behavior.
+    pub root_viewport_mode: RootViewportMode,
 
     /// Set the level of the multisampling anti-aliasing (MSAA).
     ///
@@ -473,6 +486,7 @@ impl Default for NativeOptions {
     fn default() -> Self {
         Self {
             viewport: Default::default(),
+            root_viewport_mode: RootViewportMode::Windowed,
 
             multisampling: 0,
             depth_buffer: 0,
@@ -1186,3 +1200,54 @@ pub fn set_value<T: serde::Serialize>(storage: &mut dyn Storage, key: &str, valu
 
 /// [`Storage`] key used for app
 pub const APP_KEY: &str = "app";
+
+/// The application root's relationship to native windows.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RootViewportMode {
+    /// The root owns the primary window, as in previous versions.
+    #[default]
+    Windowed,
+
+    /// The root runs application logic without owning a window. Only child viewports present.
+    ///
+    /// The logical root has no native input or output target. Platform output from its logic
+    /// and UI passes (clipboard, URLs, IME and cursor changes) is discarded rather than sent to
+    /// a different window. Emit it from a document viewport's UI instead. Root viewport commands
+    /// other than close and cancel-close are ignored; for example, request screenshots from a
+    /// document viewport, not `ROOT`.
+    ///
+    /// Use [`egui::Context::try_show_viewport_immediate`] to handle a failed immediate document
+    /// attachment without panicking. An app also receives [`App::on_viewport_open_failed`].
+    ///
+    /// Native windowless startup on Linux requires Wayland, not X11 or `XWayland`. Glow on Wayland
+    /// additionally requires `EGL_KHR_surfaceless_context`. Android and iOS are not supported.
+    /// [`crate::run_native`] returns [`crate::Error::UnsupportedConfiguration`] for these
+    /// unsupported configurations; it does not fall back to a visible root window.
+    Windowless,
+}
+
+/// The resource that failed while opening a native document viewport.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewportOpenStage {
+    /// The native window could not be created.
+    Window,
+
+    /// A rendering surface or context could not be attached.
+    Surface,
+}
+
+/// A failed native document open, reported to a windowless-root app.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub struct ViewportOpenFailure {
+    /// The ID of the failed document, not its parent or its still-open siblings.
+    pub viewport_id: egui::ViewportId,
+
+    /// Where the failure occurred.
+    pub stage: ViewportOpenStage,
+
+    /// The underlying native or renderer error.
+    pub error: crate::Error,
+}

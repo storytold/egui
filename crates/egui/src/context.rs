@@ -5132,23 +5132,36 @@ impl Context {
         &self,
         new_viewport_id: ViewportId,
         builder: ViewportBuilder,
-        mut viewport_ui_cb: impl FnMut(&mut Ui, ViewportClass) -> T,
+        viewport_ui_cb: impl FnMut(&mut Ui, ViewportClass) -> T,
     ) -> T {
+        self.try_show_viewport_immediate(new_viewport_id, builder, viewport_ui_cb)
+            .expect("egui backend is implemented incorrectly - the user callback was never called")
+    }
+
+    /// Like [`Self::show_viewport_immediate`], but returns `None` when the backend cannot
+    /// run the viewport callback, for example if native window or surface creation fails.
+    /// A native app that can recover from a failed document open should use this entry point.
+    pub fn try_show_viewport_immediate<T>(
+        &self,
+        new_viewport_id: ViewportId,
+        builder: ViewportBuilder,
+        mut viewport_ui_cb: impl FnMut(&mut Ui, ViewportClass) -> T,
+    ) -> Option<T> {
         profiling::function_scope!();
 
         if self.embed_viewports() {
-            return self.show_embedded_viewport(new_viewport_id, builder, |ui| {
+            return Some(self.show_embedded_viewport(new_viewport_id, builder, |ui| {
                 viewport_ui_cb(ui, ViewportClass::EmbeddedWindow)
-            });
+            }));
         }
 
         IMMEDIATE_VIEWPORT_RENDERER.with(|immediate_viewport_renderer| {
             let immediate_viewport_renderer = immediate_viewport_renderer.borrow();
             let Some(immediate_viewport_renderer) = immediate_viewport_renderer.as_ref() else {
                 // This egui backend does not support multiple viewports.
-                return self.show_embedded_viewport(new_viewport_id, builder, |ui| {
+                return Some(self.show_embedded_viewport(new_viewport_id, builder, |ui| {
                     viewport_ui_cb(ui, ViewportClass::EmbeddedWindow)
-                });
+                }));
             };
 
             let ids = self.write(|ctx| {
@@ -5180,9 +5193,7 @@ impl Context {
                 immediate_viewport_renderer(self, viewport);
             }
 
-            out.expect(
-                "egui backend is implemented incorrectly - the user callback was never called",
-            )
+            out
         })
     }
 
