@@ -413,7 +413,7 @@ impl Painter {
             return Ok(());
         }
         let size = window.inner_size();
-        let surface = self.instance.create_surface(window)?;
+        let surface = self.instance.create_surface(Arc::clone(&window))?;
         if let Some(render_state) = &self.render_state {
             let formats = surface.get_capabilities(&render_state.adapter).formats;
             if !formats.contains(&render_state.target_format) {
@@ -424,7 +424,8 @@ impl Painter {
                 return Err(crate::WgpuError::NoSurfaceFormatsAvailable);
             }
         }
-        self.add_surface(surface, viewport_id, size).await
+        self.add_surface(surface, Some(window), viewport_id, size)
+            .await
     }
 
     async fn add_surface(
