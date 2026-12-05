@@ -110,6 +110,10 @@ pub struct Painter {
     config: WgpuConfiguration,
     options: RendererOptions,
     support_transparent_backbuffer: bool,
+
+    /// Set once the transparency warning has been logged, so a window that opens often
+    /// (a tooltip) does not log it each time.
+    warned_no_transparency: bool,
     screen_capture_state: Option<CaptureState>,
 
     instance: wgpu::Instance,
@@ -119,6 +123,10 @@ pub struct Painter {
     depth_texture_view: ViewportIdMap<wgpu::TextureView>,
     msaa_texture_view: ViewportIdMap<wgpu::TextureView>,
     surfaces: ViewportIdMap<SurfaceState>,
+
+    /// Viewports whose transparency differs from `support_transparent_backbuffer`
+    /// ([`Self::set_viewport_transparent`]).
+    transparent: ViewportIdMap<bool>,
 }
 
 impl Painter {
@@ -147,6 +155,7 @@ impl Painter {
             config,
             options,
             support_transparent_backbuffer,
+            warned_no_transparency: false,
             screen_capture_state: None,
 
             instance,
@@ -155,7 +164,74 @@ impl Painter {
             depth_texture_view: Default::default(),
             surfaces: Default::default(),
             msaa_texture_view: Default::default(),
+            transparent: Default::default(),
         }
+    }
+
+    /// Sets whether the surface of `viewport_id` has a transparent backbuffer; `None` takes the
+    /// painter's own setting (the `support_transparent_backbuffer` given to [`Self::new`]).
+    ///
+    /// Call it before [`set_window`](Self::set_window) to create the surface with it. A surface
+    /// that exists already is reconfigured before its next paint when its alpha mode changes.
+    pub fn set_viewport_transparent(&mut self, viewport_id: ViewportId, transparent: Option<bool>) {
+        let was = self.viewport_transparent(viewport_id);
+        match transparent {
+            Some(transparent) if transparent != self.support_transparent_backbuffer => {
+                self.transparent.insert(viewport_id, transparent);
+            }
+            _ => {
+                self.transparent.remove(&viewport_id);
+            }
+        }
+        let now = self.viewport_transparent(viewport_id);
+        if was == now {
+            return;
+        }
+        let Some(render_state) = self.render_state.as_ref() else {
+            return;
+        };
+        let Some(surface_state) = self.surfaces.get(&viewport_id) else {
+            return;
+        };
+        let supported = surface_state
+            .surface
+            .get_capabilities(&render_state.adapter)
+            .alpha_modes;
+        let alpha_mode = self.alpha_mode(now, &supported);
+        if let Some(surface_state) = self.surfaces.get_mut(&viewport_id)
+            && surface_state.alpha_mode != alpha_mode
+        {
+            surface_state.alpha_mode = alpha_mode;
+            surface_state.needs_reconfigure = true;
+        }
+    }
+
+    /// Whether the surface of `viewport_id` has a transparent backbuffer.
+    pub fn viewport_transparent(&self, viewport_id: ViewportId) -> bool {
+        self.transparent
+            .get(&viewport_id)
+            .copied()
+            .unwrap_or(self.support_transparent_backbuffer)
+    }
+
+    /// The alpha mode of a surface that supports `supported`, logging the first time a
+    /// transparent one has none with transparency.
+    fn alpha_mode(
+        &mut self,
+        transparent: bool,
+        supported: &[wgpu::CompositeAlphaMode],
+    ) -> wgpu::CompositeAlphaMode {
+        let alpha_mode = composite_alpha_mode(transparent, supported);
+        if transparent
+            && alpha_mode == wgpu::CompositeAlphaMode::Auto
+            && !self.warned_no_transparency
+        {
+            self.warned_no_transparency = true;
+            log::warn!(
+                "Transparent window was requested, but the active wgpu surface does not support a `CompositeAlphaMode` with transparency."
+            );
+        }
+        alpha_mode
     }
 
     /// Get the [`RenderState`].
@@ -437,29 +513,18 @@ impl Painter {
         resizing: bool,
     ) {
         let alpha_mode = {
-            // Panic: We use the same failure mode as `resize_and_generate_depth_texture_view_and_msaa_view`
-            let render_state = self
-                .render_state
-                .as_ref()
-                .expect("install_surface called before render_state initialization");
-            if self.support_transparent_backbuffer {
-                let supported_alpha_modes =
-                    surface.get_capabilities(&render_state.adapter).alpha_modes;
-                // Prefer pre multiplied over post multiplied!
-                if supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
-                    wgpu::CompositeAlphaMode::PreMultiplied
-                } else if supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied)
-                {
-                    wgpu::CompositeAlphaMode::PostMultiplied
-                } else {
-                    log::warn!(
-                        "Transparent window was requested, but the active wgpu surface does not support a `CompositeAlphaMode` with transparency."
-                    );
-                    wgpu::CompositeAlphaMode::Auto
-                }
+            let transparent = self.viewport_transparent(viewport_id);
+            let supported_alpha_modes = if transparent {
+                // Panic: We use the same failure mode as `resize_and_generate_depth_texture_view_and_msaa_view`
+                let render_state = self
+                    .render_state
+                    .as_ref()
+                    .expect("install_surface called before render_state initialization");
+                surface.get_capabilities(&render_state.adapter).alpha_modes
             } else {
-                wgpu::CompositeAlphaMode::Auto
-            }
+                Vec::new()
+            };
+            self.alpha_mode(transparent, &supported_alpha_modes)
         };
         let default_config = {
             // Panic: as before, at the first configure; the same failure mode as `alpha_mode` above.
@@ -999,6 +1064,8 @@ impl Painter {
             .retain(|id, _| active_viewports.contains(id));
         self.msaa_texture_view
             .retain(|id, _| active_viewports.contains(id));
+        self.transparent
+            .retain(|id, _| active_viewports.contains(id));
     }
 
     #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
@@ -1007,9 +1074,89 @@ impl Painter {
     }
 }
 
+/// The alpha mode of a surface that supports `supported`: one with transparency when
+/// `transparent` and the surface has one (pre-multiplied before post-multiplied), otherwise
+/// [`wgpu::CompositeAlphaMode::Auto`].
+fn composite_alpha_mode(
+    transparent: bool,
+    supported: &[wgpu::CompositeAlphaMode],
+) -> wgpu::CompositeAlphaMode {
+    if !transparent {
+        return wgpu::CompositeAlphaMode::Auto;
+    }
+    // Prefer pre multiplied over post multiplied!
+    if supported.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+        wgpu::CompositeAlphaMode::PreMultiplied
+    } else if supported.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
+        wgpu::CompositeAlphaMode::PostMultiplied
+    } else {
+        wgpu::CompositeAlphaMode::Auto
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::surface_fit;
+    use super::{composite_alpha_mode, surface_fit};
+    use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+
+    #[test]
+    fn a_transparent_surface_takes_an_alpha_mode_with_transparency() {
+        assert_eq!(
+            composite_alpha_mode(true, &[Opaque, PostMultiplied, PreMultiplied]),
+            PreMultiplied
+        );
+        assert_eq!(
+            composite_alpha_mode(true, &[Opaque, PostMultiplied]),
+            PostMultiplied
+        );
+        // Nothing with transparency: the surface stays as an opaque one would be.
+        assert_eq!(composite_alpha_mode(true, &[Opaque, Inherit]), Auto);
+        assert_eq!(composite_alpha_mode(false, &[Opaque, PreMultiplied]), Auto);
+    }
+
+    /// A painter whose instance has no backends, so no driver is loaded.
+    fn new_painter(support_transparent_backbuffer: bool) -> super::Painter {
+        let mut config = crate::WgpuConfiguration::default();
+        if let crate::WgpuSetup::CreateNew(create_new) = &mut config.wgpu_setup {
+            create_new.instance_descriptor.backends = wgpu::Backends::empty();
+        }
+        let mut future = core::pin::pin!(super::Painter::new(
+            egui::Context::default(),
+            config,
+            support_transparent_backbuffer,
+            crate::RendererOptions::default(),
+        ));
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            core::task::Poll::Ready(painter) => painter,
+            core::task::Poll::Pending => panic!("Painter::new did not finish at once"),
+        }
+    }
+
+    #[test]
+    fn one_viewport_is_transparent_while_the_others_are_not() {
+        use egui::ViewportId;
+        let popup = ViewportId::from_hash_of("popup");
+        let other = ViewportId::from_hash_of("other");
+
+        let mut painter = new_painter(false);
+        painter.set_viewport_transparent(popup, Some(true));
+        assert!(painter.viewport_transparent(popup));
+        assert!(!painter.viewport_transparent(ViewportId::ROOT));
+        assert!(!painter.viewport_transparent(other));
+        painter.set_viewport_transparent(popup, None);
+        assert!(!painter.viewport_transparent(popup));
+
+        // And the other way round: an opaque window in a painter that is transparent.
+        let mut painter = new_painter(true);
+        painter.set_viewport_transparent(popup, Some(false));
+        assert!(!painter.viewport_transparent(popup));
+        assert!(painter.viewport_transparent(ViewportId::ROOT));
+
+        // A viewport that is gone forgets its choice.
+        painter.gc_viewports(&core::iter::once(ViewportId::ROOT).collect());
+        assert!(painter.viewport_transparent(popup));
+    }
 
     #[test]
     fn surface_fit_keeps_windows_within_the_limit() {
