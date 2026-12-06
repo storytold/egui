@@ -262,6 +262,10 @@ pub struct State {
     /// is a drag and always gets a pass; the pointer-move gate only sees moves with none held.
     held_mouse_buttons: HeldMouseButtons,
 
+    /// The system is moving or resizing the window for [`egui::ViewportCommand::StartDrag`] or
+    /// [`egui::ViewportCommand::BeginResize`]. It owns the pointer until a mouse button changes.
+    system_drag: bool,
+
     #[cfg(feature = "accesskit")]
     pub accesskit: Option<accesskit_winit::Adapter>,
 
@@ -656,6 +660,7 @@ impl State {
             simulate_touch_screen: false,
             pointer_touch_id: None,
             held_mouse_buttons: HeldMouseButtons::default(),
+            system_drag: false,
 
             #[cfg(feature = "accesskit")]
             accesskit: None,
@@ -2321,6 +2326,7 @@ impl State {
                     self.held_keys.clear();
                     // A release that happens while another window has focus may never reach this one.
                     self.held_mouse_buttons.clear();
+                    self.system_drag = false;
                     #[cfg(target_os = "windows")]
                     self.pressed_processed_physical_keys.clear();
                     #[cfg(all(
@@ -2417,6 +2423,7 @@ impl State {
                 self.ime_reset.invalidate();
                 self.held_keys.clear();
                 self.held_mouse_buttons.clear();
+                self.system_drag = false;
                 self.modifiers = egui::Modifiers::default();
                 self.egui_input.focused = false;
                 self.egui_input
@@ -2858,6 +2865,12 @@ impl State {
     ///
     /// Returns `true` if the event was sent to egui.
     pub fn on_mouse_motion(&mut self, delta: (f64, f64)) -> bool {
+        // While the system moves or resizes the window, the motion moves the window: nothing egui
+        // shows follows it. Passing it on would run a pass per motion with the button still held, and
+        // on Windows the system's move loop waits for each one, so the window trails the pointer.
+        if self.system_drag {
+            return false;
+        }
         if !self.is_pointer_in_window() && !self.any_pointer_button_down {
             return false;
         }
@@ -2918,6 +2931,8 @@ impl State {
         state: winit::event::ElementState,
         button: winit::event::MouseButton,
     ) {
+        // The system's move or resize ended: winit reports the release that ended it.
+        self.system_drag = false;
         // Also outside the window: a drag that leaves it keeps the button held.
         self.held_mouse_buttons
             .set(button, state == winit::event::ElementState::Pressed);
@@ -4575,10 +4590,11 @@ fn process_viewport_command(
         }
         ViewportCommand::StartDrag => {
             // If `.has_focus()` is not checked on x11 the input will be permanently taken until the app is killed!
-            if window.has_focus()
-                && let Err(err) = window.drag_window()
-            {
-                log::warn!("{command:?}: {err}");
+            if window.has_focus() {
+                match window.drag_window() {
+                    Ok(()) => state.system_drag = true,
+                    Err(err) => log::warn!("{command:?}: {err}"),
+                }
             }
         }
         ViewportCommand::InnerSize(size) => {
@@ -4619,6 +4635,8 @@ fn process_viewport_command(
                 egui::viewport::ResizeDirection::SouthWest => ResizeDirection::SouthWest,
             }) {
                 log::warn!("{command:?}: {err}");
+            } else {
+                state.system_drag = true;
             }
         }
         ViewportCommand::Title(title) => {
@@ -5345,7 +5363,7 @@ mod tests {
     mod pointer_move_gate {
         use super::*;
 
-        struct NoDisplay;
+        pub(super) struct NoDisplay;
 
         impl HasDisplayHandle for NoDisplay {
             fn display_handle(
@@ -5367,7 +5385,7 @@ mod tests {
             state
         }
 
-        fn press(state: &mut State, button: winit::event::MouseButton, pressed: bool) {
+        pub(super) fn press(state: &mut State, button: winit::event::MouseButton, pressed: bool) {
             let element = if pressed {
                 winit::event::ElementState::Pressed
             } else {
@@ -5444,6 +5462,43 @@ mod tests {
             assert!(
                 state.mouse_motion_needs_repaint(),
                 "motion with the pointer outside the window keeps its repaint"
+            );
+        }
+    }
+
+    mod system_drag {
+        use super::pointer_move_gate::*;
+        use super::*;
+
+        /// A drag the system took over: the press reached egui, then `StartDrag` handed the move to the system.
+        fn dragging() -> State {
+            let ctx = egui::Context::default();
+            let mut state = State::new(ctx, ViewportId::ROOT, &NoDisplay, Some(1.0), None, None);
+            state.pointer_pos_in_points = Some(egui::pos2(10.0, 10.0));
+            press(&mut state, winit::event::MouseButton::Left, true);
+            state.egui_input.events.clear();
+            state.system_drag = true;
+            state
+        }
+
+        #[test]
+        fn raw_motion_while_the_system_moves_the_window_reaches_no_one() {
+            let mut state = dragging();
+            assert!(
+                !state.on_mouse_motion((4.0, 0.0)),
+                "the motion moves the window, so no pass runs for it"
+            );
+            assert!(state.egui_input.events.is_empty(), "and egui never sees it");
+        }
+
+        #[test]
+        fn the_release_that_ends_the_move_gives_motion_back() {
+            let mut state = dragging();
+            press(&mut state, winit::event::MouseButton::Left, false);
+            assert!(!state.system_drag);
+            assert!(
+                state.on_mouse_motion((4.0, 0.0)),
+                "motion after the move is egui's again"
             );
         }
     }
