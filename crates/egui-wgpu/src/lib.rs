@@ -37,6 +37,9 @@ pub mod capture;
 #[cfg(feature = "winit")]
 pub mod winit;
 
+#[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+mod wayland_hdr;
+
 use std::sync::Arc;
 
 use epaint::mutex::RwLock;
@@ -135,6 +138,13 @@ pub struct RenderState {
 
     /// The target texture format used for presenting to the window.
     pub target_format: wgpu::TextureFormat,
+
+    /// Color space of the HDR window, when the application requested one.
+    pub hdr_color_space: Option<wgpu::SurfaceColorSpace>,
+
+    /// Current peak luminance relative to SDR white for the root viewport.
+    /// The native painter refreshes this while the HDR window is visible.
+    pub display_headroom: Arc<RwLock<Option<f32>>>,
 
     /// Egui renderer responsible for drawing the UI.
     pub renderer: Arc<RwLock<Renderer>>,
@@ -255,9 +265,18 @@ impl RenderState {
 
                 let (device, queue) = {
                     profiling::scope!("request_device");
-                    adapter
-                        .request_device(&(*device_descriptor)(&adapter))
-                        .await?
+                    let desc = (*device_descriptor)(&adapter);
+                    #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+                    let with_metadata = config
+                        .prefer_hdr
+                        .then(|| wayland_hdr::open_device(&adapter, &desc))
+                        .flatten();
+                    #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
+                    let with_metadata = None;
+                    match with_metadata {
+                        Some(pair) => pair,
+                        None => adapter.request_device(&desc).await?,
+                    }
                 };
 
                 (instance.clone(), adapter, device, queue)
@@ -280,16 +299,21 @@ impl RenderState {
             || vec![wgpu::TextureFormat::Rgba8Unorm],
             |c| c.formats.clone(),
         );
-        let hdr_format = if config.prefer_hdr {
-            capabilities
-                .as_ref()
-                .and_then(crate::preferred_hdr_framebuffer_format)
+        let info = compatible_surface
+            .filter(|_| config.prefer_hdr)
+            .map(|s| s.display_hdr_info(&adapter));
+        let headroom = info
+            .as_ref()
+            .and_then(wgpu::DisplayHdrInfo::tone_map_headroom);
+        // DWM can change the appearance of an FP16 window on SDR-only outputs.
+        let hdr_color_space = capabilities
+            .as_ref()
+            .filter(|_| config.prefer_hdr && (!cfg!(windows) || headroom.is_some_and(|h| h > 1.0)))
+            .and_then(hdr_color_space);
+        let target_format = if hdr_color_space.is_some() {
+            wgpu::TextureFormat::Rgba16Float
         } else {
-            None
-        };
-        let target_format = match hdr_format {
-            Some(format) => format,
-            None => crate::preferred_framebuffer_format(&surface_formats)?,
+            crate::preferred_framebuffer_format(&surface_formats)?
         };
 
         // Return startup pipeline errors so eframe's caller can retry with another renderer.
@@ -312,6 +336,8 @@ impl RenderState {
             device,
             queue,
             target_format,
+            hdr_color_space,
+            display_headroom: Arc::new(RwLock::new(headroom)),
             renderer: Arc::new(RwLock::new(renderer)),
         })
     }
@@ -369,22 +395,11 @@ pub struct WgpuConfiguration {
     pub on_surface_status:
         Arc<dyn Fn(&wgpu::CurrentSurfaceTexture) -> SurfaceErrorAction + Send + Sync>,
 
-    /// Prefer an HDR surface.
-    ///
-    /// When `true` and the surface offers [`wgpu::TextureFormat::Rgba16Float`] in the extended
-    /// linear sRGB color space (scRGB: `1.0` is SDR white, larger values are brighter), that becomes
-    /// the [`RenderState::target_format`] (see [`preferred_hdr_framebuffer_format`]). egui itself
-    /// keeps drawing at SDR white, so the UI looks close to how it looks on an 8-bit surface (the
-    /// float target blends in linear light, so antialiased edges and translucent fills differ
-    /// slightly); apps can paint values above `1.0` (e.g. in a [`Callback`]) to show HDR content on
-    /// HDR displays. Screenshots of an HDR surface come back as sRGB, with values above `1.0` clipped.
-    ///
-    /// When the surface doesn't offer it (SDR displays, platforms without HDR support), the
-    /// usual 8-bit format is used.
-    ///
-    /// Read once, when the [`RenderState`] is created: changing it afterwards has no effect.
-    ///
-    /// Default: `false`.
+    /// Prefer a floating-point HDR window when the surface supports it. The native
+    /// painter uses extended linear sRGB or, with `wayland-hdr`, BT.2100 PQ.
+    /// On Windows this requires an HDR display at startup. The renderer reads this
+    /// option once. Window screenshots use SDR sRGB and clip highlights above white.
+    /// Defaults to `false`.
     pub prefer_hdr: bool,
 }
 
@@ -500,6 +515,20 @@ pub fn preferred_hdr_framebuffer_format(
             .color_spaces(format)
             .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR))
     .then_some(format)
+}
+
+fn hdr_color_space(capabilities: &wgpu::SurfaceCapabilities) -> Option<wgpu::SurfaceColorSpace> {
+    if preferred_hdr_framebuffer_format(capabilities).is_some() {
+        return Some(wgpu::SurfaceColorSpace::ExtendedSrgbLinear);
+    }
+    // Some Wayland compositors advertise PQ as their only HDR presentation space.
+    let format = wgpu::TextureFormat::Rgba16Float;
+    (cfg!(all(target_os = "linux", feature = "wayland-hdr"))
+        && capabilities.formats.contains(&format)
+        && capabilities
+            .color_spaces(format)
+            .contains(wgpu::SurfaceColorSpaces::BT2100_PQ))
+    .then_some(wgpu::SurfaceColorSpace::Bt2100Pq)
 }
 
 /// Take's epi's depth/stencil bits and returns the corresponding wgpu format.

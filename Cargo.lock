@@ -1370,16 +1370,21 @@ name = "egui-wgpu"
 version = "0.37.0"
 dependencies = [
  "ahash",
+ "ash",
  "bytemuck",
  "document-features",
  "egui",
  "epaint",
  "log",
+ "pollster 1.0.1",
  "profiling",
  "thiserror 2.0.20",
  "type-map",
+ "wayland-client",
+ "wayland-protocols",
  "web-time",
  "wgpu",
+ "wgpu-hal",
  "winit",
 ]
 

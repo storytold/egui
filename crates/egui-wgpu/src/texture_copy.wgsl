@@ -37,7 +37,24 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 @binding(0)
 var r_color: texture_2d<f32>;
 
+// x is SDR white in framebuffer units for scRGB, or in nits for PQ; y selects PQ.
+@group(0) @binding(1) var<uniform> output_params: vec4f;
+
+fn pq(nits: vec3f) -> vec3f {
+    let p = pow(clamp(nits / 10000.0, vec3f(0.0), vec3f(1.0)), vec3f(2610.0 / 16384.0));
+    return pow((3424.0 / 4096.0 + 2413.0 / 128.0 * p) / (1.0 + 2392.0 / 128.0 * p), vec3f(2523.0 / 32.0));
+}
+
 @fragment
 fn fs_main(vertex: VertexOutput) -> @location(0) vec4<f32> {
-    return textureLoad(r_color, vec2i(vertex.position.xy), 0);
+    let rgba = textureLoad(r_color, vec2i(vertex.position.xy), 0);
+    let rgb = rgba.rgb * output_params.x;
+    if output_params.y != 0.0 {
+        // Linear sRGB to BT.2020, followed by SMPTE ST 2084 after all UI blending.
+        let to_2020 = mat3x3f(vec3f(0.627404, 0.069097, 0.016391),
+                              vec3f(0.329283, 0.919540, 0.088013),
+                              vec3f(0.043313, 0.011362, 0.895595));
+        return vec4f(pq(to_2020 * rgb), rgba.a);
+    }
+    return vec4f(rgb, rgba.a);
 }

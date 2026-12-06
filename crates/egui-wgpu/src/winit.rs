@@ -9,7 +9,10 @@ use core::num::NonZeroU32;
 use egui::{Context, ViewportId, ViewportIdMap, ViewportIdSet};
 use std::sync::Arc;
 
+mod hdr;
+
 struct SurfaceState {
+    hdr: hdr::WindowHdr,
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
     width: u32,
@@ -210,6 +213,7 @@ impl Painter {
         let mut surf_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: render_state.target_format,
+            color_space: render_state.hdr_color_space.unwrap_or_default(),
             present_mode,
             alpha_mode: surface_state.alpha_mode,
             view_formats: vec![render_state.target_format],
@@ -226,6 +230,12 @@ impl Painter {
         surface_state
             .surface
             .configure(&render_state.device, &surf_config);
+        #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+        if let Some(space) = render_state.hdr_color_space {
+            surface_state
+                .hdr
+                .set_metadata(&render_state.device, &surface_state.surface, space);
+        }
     }
 
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
@@ -403,6 +413,7 @@ impl Painter {
         self.surfaces.insert(
             viewport_id,
             SurfaceState {
+                hdr: Default::default(),
                 surface,
                 width: fit_width,
                 height: fit_height,
@@ -671,6 +682,24 @@ impl Painter {
             return vsync_sec;
         };
 
+        if let Some(space) = render_state.hdr_color_space {
+            surface_state
+                .hdr
+                .refresh(window, &surface_state.surface, render_state, space);
+            if viewport_id == ViewportId::ROOT {
+                let mut headroom = render_state.display_headroom.write();
+                if *headroom != surface_state.hdr.headroom {
+                    *headroom = surface_state.hdr.headroom;
+                    self.context.request_repaint_of(viewport_id);
+                }
+            }
+            self.context
+                .request_repaint_after_for(hdr::REFRESH_INTERVAL, viewport_id);
+        }
+        let pq = render_state.hdr_color_space == Some(wgpu::SurfaceColorSpace::Bt2100Pq);
+        let white = surface_state.hdr.white;
+        let transform_output = pq || white != 1.0;
+
         let mut encoder =
             render_state
                 .device
@@ -759,7 +788,7 @@ impl Painter {
         {
             let renderer = render_state.renderer.read();
 
-            let target_texture = if capture {
+            let target_texture = if capture || transform_output {
                 // The frame we would have presented decides the capture, when there is one.
                 // Without it we have only the surface we configured, which is the same thing
                 // as long as no resize is in flight.
@@ -785,6 +814,7 @@ impl Painter {
                     .screen_capture_state
                     .get_or_insert_with(|| CaptureState::new(&render_state.device, size, format));
                 capture_state.update(&render_state.device, size);
+                capture_state.set_output(&render_state.queue, white, pq);
 
                 &capture_state.texture
             } else if let Some(output_frame) = &output_frame {
@@ -866,6 +896,11 @@ impl Painter {
                     output_frame.as_ref(),
                     &mut encoder,
                 ));
+            } else if transform_output
+                && let Some(state) = &self.screen_capture_state
+                && let Some(output) = &output_frame
+            {
+                state.present(&output.texture, &mut encoder);
             }
         }
 

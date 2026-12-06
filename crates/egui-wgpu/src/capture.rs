@@ -17,6 +17,7 @@ use wgpu::{BindGroupLayout, MultisampleState, StoreOp};
 /// be captured.
 pub struct CaptureState {
     padding: BufferPadding,
+    output: wgpu::Buffer,
     pub texture: wgpu::Texture,
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
@@ -54,11 +55,19 @@ impl CaptureState {
 
         let bind_group_layout = pipeline.get_bind_group_layout(0);
 
+        use wgpu::util::DeviceExt as _;
+        let output = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("egui presentation transform"),
+            contents: bytemuck::bytes_of(&[1.0f32, 0.0, 0.0, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
         let (texture, padding, bind_group) =
-            Self::create_texture(device, size, format, &bind_group_layout);
+            Self::create_texture(device, size, format, &bind_group_layout, &output);
 
         Self {
             padding,
+            output,
             texture,
             pipeline,
             bind_group,
@@ -70,6 +79,7 @@ impl CaptureState {
         size: wgpu::Extent3d,
         format: wgpu::TextureFormat,
         layout: &BindGroupLayout,
+        output: &wgpu::Buffer,
     ) -> (wgpu::Texture, BufferPadding, wgpu::BindGroup) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("egui_screen_capture_texture"),
@@ -90,10 +100,16 @@ impl CaptureState {
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: output.as_entire_binding(),
+                },
+            ],
             label: None,
         });
 
@@ -109,6 +125,7 @@ impl CaptureState {
                 size,
                 format,
                 &self.pipeline.get_bind_group_layout(0),
+                &self.output,
             );
             self.texture = new_texture;
             self.padding = padding;
@@ -158,32 +175,41 @@ impl CaptureState {
             tex_extent,
         );
 
-        // Blit to the surface, for the frame that is actually shown. A hidden window has no
-        // surface texture to blit to, and nothing to show: the capture above is all we want.
-        if let Some(output_frame) = output_frame {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("texture_copy"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &output_frame.texture.create_view(&Default::default()),
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-                multiview_mask: None,
-            });
-
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.draw(0..3, 0..1);
+        if let Some(output) = output_frame {
+            self.present(&output.texture, encoder);
         }
-
         buffer
+    }
+
+    pub(crate) fn set_output(&self, queue: &wgpu::Queue, white: f32, pq: bool) {
+        queue.write_buffer(
+            &self.output,
+            0,
+            bytemuck::bytes_of(&[white, f32::from(u8::from(pq)), 0.0, 0.0]),
+        );
+    }
+
+    pub(crate) fn present(&self, output: &wgpu::Texture, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("texture_copy"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &output.create_view(&Default::default()),
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Handles copying from the [`CaptureState`] texture to the surface texture and the cpu
@@ -319,6 +345,68 @@ impl BufferPadding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hdr_blit_preserves_highlights_and_encodes_pq_after_composition() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("No GPU adapter available for the HDR readback");
+            return;
+        };
+        eprintln!("HDR readback adapter: {:?}", adapter.get_info().name);
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let size = wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let scene = CaptureState::new(&device, size, wgpu::TextureFormat::Rgba16Float);
+        let mut output = CaptureState::new(&device, size, wgpu::TextureFormat::Rgba16Float);
+        for (white, pq, expected) in [
+            (2.0, false, [4.0, 2.0, 1.0]),
+            (100.0, true, [0.556326, 0.514262, 0.452572]),
+        ] {
+            scene.set_output(&queue, white, pq);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let view = scene.texture.create_view(&Default::default());
+            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 2.0,
+                            g: 1.0,
+                            b: 0.5,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            }));
+            scene.present(&output.texture, &mut encoder);
+            let readback = output.copy_textures(&device, None, &mut encoder);
+            queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            readback
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            rx.recv().unwrap().unwrap();
+            let data = readback.slice(..).get_mapped_range().unwrap();
+            for (bytes, expected) in data.chunks_exact(2).zip(expected) {
+                let value = f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
+                assert!(
+                    (value - expected).abs() < 0.001,
+                    "{value} vs {expected} (PQ {pq})"
+                );
+            }
+        }
+    }
 
     #[test]
     fn half_floats_decode() {
