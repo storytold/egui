@@ -1553,24 +1553,28 @@ impl Viewport {
         }
         let id = self.ids.this;
         let builder = self.builder.clone().with_visible(false);
-        let Some(window) = failed.prepare(id, || {
-            let window =
-                super::windowless_root::create_document_window(egui_ctx, event_loop, &builder)
-                    .map(Arc::new)
-                    .map_err(|error| (ViewportOpenStage::Window, error.into()))?;
-            #[cfg(test)]
-            if let Some(error) = super::windowless_root::failed_surface_for_fixture(id) {
-                return Err((ViewportOpenStage::Surface, error));
-            }
-            super::windowless_root::attach_wgpu_window(painter, id, &window)
-                .map_err(|error| (ViewportOpenStage::Surface, error))?;
-            Ok(window)
+        let restore_geometry = self.restore_geometry;
+        let Some((window, (), pending_geometry)) = failed.prepare(id, || {
+            super::windowless_root::open_document_window(
+                || {
+                    super::windowless_root::create_document_window(egui_ctx, event_loop, &builder)
+                        .map(Arc::new)
+                        .map_err(|error| (ViewportOpenStage::Window, error.into()))
+                },
+                |window| restore_geometry?.apply(egui_ctx, &builder, window),
+                |window| {
+                    #[cfg(test)]
+                    if let Some(error) = super::windowless_root::failed_surface_for_fixture(id) {
+                        return Err((ViewportOpenStage::Surface, error));
+                    }
+                    super::windowless_root::attach_wgpu_window(painter, id, window)
+                        .map_err(|error| (ViewportOpenStage::Surface, error))
+                },
+            )
         }) else {
             return;
         };
-        if let Some(geometry) = self.restore_geometry.take() {
-            self.restore_geometry = geometry.apply(egui_ctx, &self.builder, &window);
-        }
+        self.restore_geometry = pending_geometry;
         let mut state = egui_winit::State::new(
             egui_ctx.clone(),
             id,
