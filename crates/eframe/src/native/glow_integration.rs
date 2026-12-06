@@ -1911,60 +1911,69 @@ impl GlutinWindowContext {
         let builder = viewport.builder.clone().with_visible(false);
         let visible = viewport.builder.visible != Some(false);
         let restore_geometry = viewport.restore_geometry;
-        let Some((window, mut info, surface)) = failed.prepare(id, || {
-            let (window, info) = create_window_for_viewport(
-                &self.egui_ctx,
-                &self.gl_config,
-                &builder,
-                event_loop,
-                false,
-                restore_geometry,
-            )
-            .map_err(|error| (ViewportOpenStage::Window, error))?;
-            #[cfg(test)]
-            if let Some(error) = super::windowless_root::failed_surface_for_fixture(id) {
-                return Err((ViewportOpenStage::Surface, error));
-            }
-            let surface_error = |error| (ViewportOpenStage::Surface, error);
-            let handle = window.window_handle().map_err(|error| {
-                surface_error(crate::Error::UnsupportedConfiguration(error.to_string()))
-            })?;
-            let size = window.inner_size();
-            let attributes =
-                glutin::surface::SurfaceAttributesBuilder::<glutin::surface::WindowSurface>::new()
+        let Some(((window, mut info), surface, pending_geometry)) = failed.prepare(id, || {
+            super::windowless_root::open_document_window(
+                || {
+                    create_window_for_viewport(
+                        &self.egui_ctx,
+                        &self.gl_config,
+                        &builder,
+                        event_loop,
+                        false,
+                        restore_geometry,
+                    )
+                    .map_err(|error| (ViewportOpenStage::Window, error))
+                },
+                |(window, _)| restore_geometry?.apply(&self.egui_ctx, &builder, window),
+                |(window, _)| {
+                    #[cfg(test)]
+                    if let Some(error) = super::windowless_root::failed_surface_for_fixture(id) {
+                        return Err((ViewportOpenStage::Surface, error));
+                    }
+                    let surface_error = |error| (ViewportOpenStage::Surface, error);
+                    let handle = window.window_handle().map_err(|error| {
+                        surface_error(crate::Error::UnsupportedConfiguration(error.to_string()))
+                    })?;
+                    let size = window.inner_size();
+                    let attributes = glutin::surface::SurfaceAttributesBuilder::<
+                        glutin::surface::WindowSurface,
+                    >::new()
                     .build(
                         handle.as_raw(),
                         NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN),
                         NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN),
                     );
-            // SAFETY: this window stays owned alongside the surface, and outlives it.
-            let surface = unsafe {
-                self.gl_config
-                    .display()
-                    .create_window_surface(&self.gl_config, &attributes)
-            }
-            .map_err(|error| surface_error(error.into()))?;
-            let context = self.current_gl_context.as_ref().ok_or_else(|| {
-                surface_error(crate::Error::UnsupportedConfiguration(
-                    "missing Glow resource context".into(),
-                ))
-            })?;
-            // Binding by reference does not consume our shared context if the new surface fails.
-            context
-                .make_current(&surface)
-                .map_err(|error| surface_error(error.into()))?;
-            if let Err(error) = surface.set_swap_interval(context, self.swap_interval) {
-                log::warn!("could not set swap interval for document {id:?}: {error}");
-            }
-            Ok((window, info, surface))
+                    // SAFETY: this window stays owned alongside the surface, and outlives it.
+                    let surface = unsafe {
+                        self.gl_config
+                            .display()
+                            .create_window_surface(&self.gl_config, &attributes)
+                    }
+                    .map_err(|error| surface_error(error.into()))?;
+                    let context = self.current_gl_context.as_ref().ok_or_else(|| {
+                        surface_error(crate::Error::UnsupportedConfiguration(
+                            "missing Glow resource context".into(),
+                        ))
+                    })?;
+                    // Binding by reference does not consume our shared context if the new surface
+                    // fails.
+                    context
+                        .make_current(&surface)
+                        .map_err(|error| surface_error(error.into()))?;
+                    if let Err(error) = surface.set_swap_interval(context, self.swap_interval) {
+                        log::warn!("could not set swap interval for document {id:?}: {error}");
+                    }
+                    Ok(surface)
+                },
+            )
         }) else {
             if failed.has_pending() {
                 self.egui_ctx.request_repaint_of(ViewportId::ROOT);
             }
             return;
         };
-        if let Some(geometry) = viewport.restore_geometry.take() {
-            viewport.restore_geometry = geometry.apply(&self.egui_ctx, &viewport.builder, &window);
+        if restore_geometry.is_some() {
+            viewport.restore_geometry = pending_geometry;
             egui_winit::update_viewport_info(&mut info, &self.egui_ctx, &window, true);
         }
         let mut state = egui_winit::State::new(
