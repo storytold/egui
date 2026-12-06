@@ -96,6 +96,13 @@ fn remove_surfaces<T>(
     }
 }
 
+/// Whether [`remove_surfaces`] leaks the surfaces it removes: only after the device was lost,
+/// and only on Vulkan, the backend that panics when such a surface is dropped. On other
+/// backends the surfaces are dropped and their windows released.
+fn leaks_removed_surfaces(device_lost: bool, backend: wgpu::Backend) -> bool {
+    device_lost && backend == wgpu::Backend::Vulkan
+}
+
 /// Runs `f` and returns an error it raises on `device`, instead of
 /// handing it to wgpu's uncaptured-error handler, which panics by default.
 ///
@@ -1049,14 +1056,23 @@ impl Painter {
             .is_some_and(RenderState::is_device_lost)
     }
 
-    /// Removes the surfaces `remove` selects. On a lost device they are leaked, and their
-    /// windows are hidden, since a leaked surface keeps its window open.
+    /// Removes the surfaces `remove` selects. On a lost Vulkan device they are leaked (see
+    /// [`leaks_removed_surfaces`]), and their windows are hidden, since a leaked surface keeps
+    /// its window open. Where winit can't hide a window (Wayland), it is minimized instead.
     fn remove_surfaces(&mut self, remove: impl FnMut(ViewportId) -> bool) {
-        let device_lost = self.device_lost();
-        remove_surfaces(&mut self.surfaces, remove, device_lost, |state| {
+        // `get_info` clones the adapter's strings, so it is only called on a lost device.
+        let leak = self.render_state.as_ref().is_some_and(|render_state| {
+            render_state.is_device_lost()
+                && leaks_removed_surfaces(true, render_state.adapter.get_info().backend)
+        });
+        remove_surfaces(&mut self.surfaces, remove, leak, |state| {
             log::warn!("The graphics device was lost: leaking the surface of a closed window");
             if let Some(window) = &state.window {
                 window.set_visible(false);
+                // `is_visible` returns `None` where `set_visible` is unsupported.
+                if window.is_visible().is_none() {
+                    window.set_minimized(true);
+                }
             }
         });
     }
@@ -1079,7 +1095,24 @@ mod tests {
 
     use egui::{ViewportId, ViewportIdMap};
 
-    use super::{remove_surfaces, surface_fit};
+    use super::{leaks_removed_surfaces, remove_surfaces, surface_fit};
+
+    #[test]
+    fn only_a_lost_vulkan_device_leaks_removed_surfaces() {
+        assert!(leaks_removed_surfaces(true, wgpu::Backend::Vulkan));
+        assert!(!leaks_removed_surfaces(false, wgpu::Backend::Vulkan));
+        for backend in [
+            wgpu::Backend::Metal,
+            wgpu::Backend::Dx12,
+            wgpu::Backend::Gl,
+            wgpu::Backend::Noop,
+        ] {
+            assert!(
+                !leaks_removed_surfaces(true, backend),
+                "a lost {backend:?} device leaked its surfaces"
+            );
+        }
+    }
 
     /// Counts its drops.
     struct Counted<'a>(&'a Cell<usize>);
