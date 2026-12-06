@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 struct SurfaceState {
     surface: wgpu::Surface<'static>,
+    // The window `surface` holds on to, if it holds one (not with `set_window_unsafe`).
+    window: Option<Arc<winit::window::Window>>,
     alpha_mode: wgpu::CompositeAlphaMode,
 
     /// The surface's default configuration, asked for once when the surface is installed:
@@ -63,6 +65,42 @@ pub fn surface_fit(width: u32, height: u32, max_side: u32) -> (u32, u32, f32) {
         }
     };
     (fit(width), fit(height), scale as f32)
+}
+
+/// Removes the entries of `surfaces` that `remove` selects and drops them, or, while
+/// `device_lost`, calls `before_leak` on each and leaks it.
+///
+/// When a frame is presented after its device was lost, wgpu keeps the frame in the surface,
+/// and wgpu's Vulkan backend panics when that surface is dropped (`Trying to destroy a
+/// SwapchainAcquireSemaphore that is still in use by a SurfaceTexture`,
+/// <https://github.com/gfx-rs/wgpu/issues/9277>).
+///
+/// Remove the leak once the oldest `wgpu` release this crate supports includes the fix for
+/// wgpu#9277 (wgpu 30.0.2 does not).
+fn remove_surfaces<T>(
+    surfaces: &mut ViewportIdMap<T>,
+    mut remove: impl FnMut(ViewportId) -> bool,
+    device_lost: bool,
+    mut before_leak: impl FnMut(&T),
+) {
+    let ids: Vec<ViewportId> = surfaces.keys().copied().filter(|id| remove(*id)).collect();
+    for id in ids {
+        let Some(surface) = surfaces.remove(&id) else {
+            continue;
+        };
+        if device_lost {
+            before_leak(&surface);
+            #[expect(clippy::mem_forget, reason = "dropping it panics on a lost device")]
+            core::mem::forget(surface);
+        }
+    }
+}
+
+/// Whether [`remove_surfaces`] leaks the surfaces it removes: only after the device was lost,
+/// and only on Vulkan, the backend that panics when such a surface is dropped. On other
+/// backends the surfaces are dropped and their windows released.
+fn leaks_removed_surfaces(device_lost: bool, backend: wgpu::Backend) -> bool {
+    device_lost && backend == wgpu::Backend::Vulkan
 }
 
 /// Runs `f` and returns an error it raises on `device`, instead of
@@ -320,6 +358,10 @@ impl Painter {
     ) -> Result<(), crate::WgpuError> {
         profiling::function_scope!();
 
+        // A lost device can't configure a new surface, and its old one can't be dropped.
+        if self.device_lost() {
+            return Ok(());
+        }
         let Some(old_state) = self.surfaces.remove(&viewport_id) else {
             return Ok(());
         };
@@ -328,6 +370,7 @@ impl Painter {
         // The window's size; `width` and `height` may have been fitted.
         self.install_surface(
             surface,
+            Some(Arc::clone(window)),
             viewport_id,
             old_state.window_width,
             old_state.window_height,
@@ -367,12 +410,13 @@ impl Painter {
         if let Some(window) = window {
             let size = window.inner_size();
             if !self.surfaces.contains_key(&viewport_id) {
-                let surface = self.instance.create_surface(window)?;
-                self.add_surface(surface, viewport_id, size).await?;
+                let surface = self.instance.create_surface(Arc::clone(&window))?;
+                self.add_surface(surface, Some(window), viewport_id, size)
+                    .await?;
             }
         } else {
             log::warn!("No window - clearing all surfaces");
-            self.surfaces.clear();
+            self.remove_surfaces(|_| true);
         }
         Ok(())
     }
@@ -397,11 +441,11 @@ impl Painter {
                     self.instance
                         .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::from_window(&window)?)?
                 };
-                self.add_surface(surface, viewport_id, size).await?;
+                self.add_surface(surface, None, viewport_id, size).await?;
             }
         } else {
             log::warn!("No window - clearing all surfaces");
-            self.surfaces.clear();
+            self.remove_surfaces(|_| true);
         }
         Ok(())
     }
@@ -452,7 +496,7 @@ impl Painter {
             return Ok(());
         }
         let size = window.inner_size();
-        let surface = self.instance.create_surface(window)?;
+        let surface = self.instance.create_surface(Arc::clone(&window))?;
         if let Some(render_state) = &self.render_state {
             let formats = surface.get_capabilities(&render_state.adapter).formats;
             if !formats.contains(&render_state.target_format) {
@@ -463,12 +507,14 @@ impl Painter {
                 return Err(crate::WgpuError::NoSurfaceFormatsAvailable);
             }
         }
-        self.add_surface(surface, viewport_id, size).await
+        self.add_surface(surface, Some(window), viewport_id, size)
+            .await
     }
 
     async fn add_surface(
         &mut self,
         surface: wgpu::Surface<'static>,
+        window: Option<Arc<winit::window::Window>>,
         viewport_id: ViewportId,
         size: winit::dpi::PhysicalSize<u32>,
     ) -> Result<(), crate::WgpuError> {
@@ -488,11 +534,11 @@ impl Painter {
         // Nothing is kept for the window. A window whose size is zero here is first configured
         // later, on resize, outside this.
         let installed = catch_errors(&device, || {
-            self.install_surface(surface, viewport_id, size.width, size.height, false);
+            self.install_surface(surface, window, viewport_id, size.width, size.height, false);
         })
         .await;
         if let Err(error) = installed {
-            self.surfaces.remove(&viewport_id);
+            self.remove_surfaces(|id| id == viewport_id);
             self.depth_texture_view.remove(&viewport_id);
             self.msaa_texture_view.remove(&viewport_id);
             return Err(crate::WgpuError::ConfigureSurface(error));
@@ -507,6 +553,7 @@ impl Painter {
     fn install_surface(
         &mut self,
         surface: wgpu::Surface<'static>,
+        window: Option<Arc<winit::window::Window>>,
         viewport_id: ViewportId,
         width: u32,
         height: u32,
@@ -543,6 +590,7 @@ impl Painter {
             viewport_id,
             SurfaceState {
                 surface,
+                window,
                 width: fit_width,
                 height: fit_height,
                 window_width: width,
@@ -1059,7 +1107,7 @@ impl Painter {
     }
 
     pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
-        self.surfaces.retain(|id, _| active_viewports.contains(id));
+        self.remove_surfaces(|id| !active_viewports.contains(&id));
         self.depth_texture_view
             .retain(|id, _| active_viewports.contains(id));
         self.msaa_texture_view
@@ -1068,9 +1116,43 @@ impl Painter {
             .retain(|id, _| active_viewports.contains(id));
     }
 
+    /// Whether the device has been lost; see [`RenderState::is_device_lost`].
+    fn device_lost(&self) -> bool {
+        self.render_state
+            .as_ref()
+            .is_some_and(RenderState::is_device_lost)
+    }
+
+    /// Removes the surfaces `remove` selects. On a lost Vulkan device they are leaked (see
+    /// [`leaks_removed_surfaces`]), and their windows are hidden, since a leaked surface keeps
+    /// its window open. Where winit can't hide a window (Wayland), it is minimized instead.
+    fn remove_surfaces(&mut self, remove: impl FnMut(ViewportId) -> bool) {
+        // `get_info` clones the adapter's strings, so it is only called on a lost device.
+        let leak = self.render_state.as_ref().is_some_and(|render_state| {
+            render_state.is_device_lost()
+                && leaks_removed_surfaces(true, render_state.adapter.get_info().backend)
+        });
+        remove_surfaces(&mut self.surfaces, remove, leak, |state| {
+            log::warn!("The graphics device was lost: leaking the surface of a closed window");
+            if let Some(window) = &state.window {
+                window.set_visible(false);
+                // `is_visible` returns `None` where `set_visible` is unsupported.
+                if window.is_visible().is_none() {
+                    window.set_minimized(true);
+                }
+            }
+        });
+    }
+
     #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
     pub fn destroy(&mut self) {
         // TODO(emilk): something here?
+    }
+}
+
+impl Drop for Painter {
+    fn drop(&mut self) {
+        self.remove_surfaces(|_| true);
     }
 }
 
@@ -1096,8 +1178,75 @@ fn composite_alpha_mode(
 
 #[cfg(test)]
 mod tests {
-    use super::{composite_alpha_mode, surface_fit};
+    use core::cell::Cell;
+
+    use egui::{ViewportId, ViewportIdMap};
     use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+
+    use super::{composite_alpha_mode, leaks_removed_surfaces, remove_surfaces, surface_fit};
+
+    #[test]
+    fn only_a_lost_vulkan_device_leaks_removed_surfaces() {
+        assert!(leaks_removed_surfaces(true, wgpu::Backend::Vulkan));
+        assert!(!leaks_removed_surfaces(false, wgpu::Backend::Vulkan));
+        for backend in [
+            wgpu::Backend::Metal,
+            wgpu::Backend::Dx12,
+            wgpu::Backend::Gl,
+            wgpu::Backend::Noop,
+        ] {
+            assert!(
+                !leaks_removed_surfaces(true, backend),
+                "a lost {backend:?} device leaked its surfaces"
+            );
+        }
+    }
+
+    /// Counts its drops.
+    struct Counted<'a>(&'a Cell<usize>);
+
+    impl Drop for Counted<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    fn two_viewports(drops: &Cell<usize>) -> (ViewportIdMap<Counted<'_>>, ViewportId) {
+        let closed = ViewportId::from_hash_of("closed");
+        let mut surfaces = ViewportIdMap::default();
+        surfaces.insert(ViewportId::ROOT, Counted(drops));
+        surfaces.insert(closed, Counted(drops));
+        (surfaces, closed)
+    }
+
+    #[test]
+    fn removed_surfaces_are_dropped_while_the_device_works() {
+        let (drops, leaks) = (Cell::new(0), Cell::new(0));
+        let (mut surfaces, closed) = two_viewports(&drops);
+        let leak = |_: &Counted<'_>| leaks.set(leaks.get() + 1);
+        remove_surfaces(&mut surfaces, |id| id == closed, false, leak);
+        assert_eq!(drops.get(), 1, "the closed surface was not dropped");
+        assert_eq!(leaks.get(), 0, "a surface was leaked");
+        let ids: Vec<ViewportId> = surfaces.keys().copied().collect();
+        assert_eq!(ids, [ViewportId::ROOT], "the wrong surface was removed");
+    }
+
+    #[test]
+    fn removed_surfaces_of_a_lost_device_are_leaked() {
+        let (drops, leaks) = (Cell::new(0), Cell::new(0));
+        let (mut surfaces, closed) = two_viewports(&drops);
+        let leak = |_: &Counted<'_>| leaks.set(leaks.get() + 1);
+        remove_surfaces(&mut surfaces, |id| id == closed, true, leak);
+        assert_eq!(drops.get(), 0, "a surface of a lost device was dropped");
+        assert_eq!(leaks.get(), 1, "the closed surface was not leaked");
+        let ids: Vec<ViewportId> = surfaces.keys().copied().collect();
+        assert_eq!(ids, [ViewportId::ROOT], "the wrong surface was removed");
+
+        remove_surfaces(&mut surfaces, |_| true, true, leak);
+        assert_eq!(drops.get(), 0, "a surface of a lost device was dropped");
+        assert_eq!(leaks.get(), 2, "the remaining surface was not leaked");
+        assert!(surfaces.is_empty(), "a surface was left behind");
+    }
 
     #[test]
     fn a_transparent_surface_takes_an_alpha_mode_with_transparency() {
@@ -1135,7 +1284,6 @@ mod tests {
 
     #[test]
     fn one_viewport_is_transparent_while_the_others_are_not() {
-        use egui::ViewportId;
         let popup = ViewportId::from_hash_of("popup");
         let other = ViewportId::from_hash_of("other");
 
