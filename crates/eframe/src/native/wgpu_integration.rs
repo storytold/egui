@@ -142,6 +142,18 @@ pub struct Viewport {
 
     /// The window was created hidden and is shown once the viewport has painted.
     show_after_first_paint: bool,
+
+    /// The inner size before the commands applied when the window was first shown, so the
+    /// surface is resized if they changed it.
+    first_show_inner_size: Option<winit::dpi::PhysicalSize<u32>>,
+
+    requested_visible: Option<bool>,
+
+    /// The visibility of a window that was closed to be created again, for its replacement.
+    recreated_visible: Option<bool>,
+
+    /// The size and position of a window that was closed to be created again, for its replacement.
+    restore_geometry: Option<egui_winit::RecreatedWindowBounds>,
 }
 
 // ----------------------------------------------------------------------------
@@ -442,6 +454,10 @@ impl<'app> WgpuWinitApp<'app> {
                 window,
                 egui_winit,
                 show_after_first_paint: false,
+                first_show_inner_size: None,
+                requested_visible: Some(true),
+                recreated_visible: None,
+                restore_geometry: None,
             },
         );
         if let Some(root) = viewports.get_mut(&ViewportId::ROOT) {
@@ -1174,7 +1190,41 @@ impl WgpuWinitRunning<'_> {
                 integration.post_rendering(window);
             }
             if core::mem::take(&mut viewport.show_after_first_paint) {
-                window.set_visible(true);
+                let mut positioning =
+                    egui_winit::take_window_positioning_commands(&mut viewport.deferred_commands);
+                if !egui_winit::has_window_state_command(&viewport.deferred_commands)
+                    && let Some(output) = viewport_output.get_mut(&viewport_id)
+                {
+                    positioning.extend(egui_winit::take_window_positioning_commands(
+                        &mut output.commands,
+                    ));
+                }
+                egui_winit::RecreatedWindowBounds::update_pending_bounds(
+                    &mut viewport.restore_geometry,
+                    &positioning,
+                );
+                viewport.first_show_inner_size = Some(window.inner_size());
+                egui_winit::process_viewport_commands(
+                    &integration.egui_ctx,
+                    &mut viewport.info,
+                    positioning,
+                    window,
+                    egui_winit,
+                    &mut viewport.actions_requested,
+                );
+                let visible = egui_winit::replacement_window_visibility(
+                    viewport.requested_visible,
+                    None,
+                    core::iter::chain(
+                        &viewport.deferred_commands,
+                        viewport_output
+                            .get(&viewport_id)
+                            .into_iter()
+                            .flat_map(|output| &output.commands),
+                    ),
+                ) != Some(false);
+                window.set_visible(visible);
+                viewport.requested_visible = Some(visible);
             }
 
             vsync_secs
@@ -1380,6 +1430,13 @@ impl WgpuWinitRunning<'_> {
         let event_response = viewport_id
             .and_then(|viewport_id| {
                 let viewport = shared.viewports.get_mut(&viewport_id)?;
+                egui_winit::RecreatedWindowBounds::apply_pending(
+                    &mut viewport.restore_geometry,
+                    &integration.egui_ctx,
+                    &viewport.builder,
+                    viewport.window.as_deref()?,
+                    event,
+                );
                 Some(integration.on_window_event(
                     viewport.window.as_deref()?,
                     viewport.egui_winit.as_mut()?,
@@ -1428,6 +1485,15 @@ impl Viewport {
             return;
         };
 
+        egui_winit::RecreatedWindowBounds::update_pending_bounds(
+            &mut self.restore_geometry,
+            &self.deferred_commands,
+        );
+        self.requested_visible = egui_winit::replacement_window_visibility(
+            self.requested_visible,
+            None,
+            &self.deferred_commands,
+        );
         egui_winit::process_viewport_commands(
             egui_ctx,
             &mut self.info,
@@ -1471,6 +1537,9 @@ impl Viewport {
         }) else {
             return;
         };
+        if let Some(geometry) = self.restore_geometry.take() {
+            self.restore_geometry = geometry.apply(egui_ctx, &self.builder, &window);
+        }
         let mut state = egui_winit::State::new(
             egui_ctx.clone(),
             id,
@@ -1517,9 +1586,23 @@ impl Viewport {
         // Hidden until the first paint, so no unpainted window shows; an AccessKit adapter must
         // also be attached before the window is first shown.
         let hidden_builder = self.builder.clone().with_visible(false);
-        match egui_winit::create_window(egui_ctx, event_loop, &hidden_builder) {
+        let attributes = egui_winit::apply_monitor_to_window_attributes(
+            egui_winit::create_winit_window_attributes(egui_ctx, hidden_builder.clone()),
+            &hidden_builder,
+            event_loop,
+        );
+        let attributes = if let Some(geometry) = self.restore_geometry {
+            geometry.apply_to_window_attributes(attributes, event_loop)
+        } else {
+            attributes
+        };
+        match event_loop.create_window(attributes) {
             Ok(window) => {
+                egui_winit::apply_viewport_builder_to_window(egui_ctx, &window, &hidden_builder);
                 super::run::route_window(windows_id, window.id(), viewport_id, replaced_windows);
+                if let Some(geometry) = self.restore_geometry.take() {
+                    self.restore_geometry = geometry.apply(egui_ctx, &self.builder, &window);
+                }
                 super::viewport_hooks::with(|hooks| hooks.window_created(viewport_id, &window));
 
                 let window = Arc::new(window);
@@ -1553,7 +1636,9 @@ impl Viewport {
                 self.egui_winit = Some(egui_winit);
 
                 egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
-                self.show_after_first_paint = self.builder.visible != Some(false);
+                self.requested_visible = self.recreated_visible.take().or(self.requested_visible);
+                self.show_after_first_paint =
+                    self.requested_visible.or(self.builder.visible) != Some(false);
                 self.window = Some(window);
                 // Without a surface the window isn't attached: `window_attached` promises one.
                 if surface_attached {
@@ -1757,7 +1842,41 @@ fn render_immediate_viewport(
         window,
     );
     if core::mem::take(&mut viewport.show_after_first_paint) {
-        window.set_visible(true);
+        let mut positioning =
+            egui_winit::take_window_positioning_commands(&mut viewport.deferred_commands);
+        if !egui_winit::has_window_state_command(&viewport.deferred_commands)
+            && let Some(output) = viewport_output.get_mut(&ids.this)
+        {
+            positioning.extend(egui_winit::take_window_positioning_commands(
+                &mut output.commands,
+            ));
+        }
+        egui_winit::RecreatedWindowBounds::update_pending_bounds(
+            &mut viewport.restore_geometry,
+            &positioning,
+        );
+        viewport.first_show_inner_size = Some(window.inner_size());
+        egui_winit::process_viewport_commands(
+            &egui_ctx,
+            &mut viewport.info,
+            positioning,
+            window,
+            egui_winit,
+            &mut viewport.actions_requested,
+        );
+        let visible = egui_winit::replacement_window_visibility(
+            viewport.requested_visible,
+            None,
+            core::iter::chain(
+                &viewport.deferred_commands,
+                viewport_output
+                    .get(&ids.this)
+                    .into_iter()
+                    .flat_map(|output| &output.commands),
+            ),
+        ) != Some(false);
+        window.set_visible(visible);
+        viewport.requested_visible = Some(visible);
     }
 
     // As in the regular frame path, an `IMEAllowed` command must take effect before this
@@ -1856,7 +1975,10 @@ fn handle_viewport_output(
         let viewport =
             initialize_or_update_viewport(viewports, ids, class, builder, viewport_ui_cb, painter);
 
-        let old_inner_size = viewport.window.as_ref().map(|window| window.inner_size());
+        let old_inner_size = viewport
+            .first_show_inner_size
+            .take()
+            .or_else(|| viewport.window.as_ref().map(|window| window.inner_size()));
 
         viewport.process_commands(egui_ctx, commands);
 
@@ -1967,6 +2089,7 @@ fn initialize_or_update_viewport<'a>(
             entry.insert(Viewport {
                 ids,
                 class,
+                requested_visible: Some(builder.visible.unwrap_or(true)),
                 builder,
                 deferred_commands: vec![],
                 info: Default::default(),
@@ -1976,6 +2099,9 @@ fn initialize_or_update_viewport<'a>(
                 window: None,
                 egui_winit: None,
                 show_after_first_paint: false,
+                first_show_inner_size: None,
+                recreated_visible: None,
+                restore_geometry: None,
             })
         }
 
@@ -1987,6 +2113,8 @@ fn initialize_or_update_viewport<'a>(
             viewport.ids.parent = ids.parent;
             viewport.viewport_ui_cb = viewport_ui_cb;
 
+            let previous_position = viewport.builder.position;
+            let previous_inner_size = viewport.builder.inner_size;
             let (mut delta_commands, recreate) = viewport.builder.patch(builder);
 
             if recreate {
@@ -1995,6 +2123,24 @@ fn initialize_or_update_viewport<'a>(
                     ids.this,
                     viewport.builder.title
                 );
+                viewport.restore_geometry = viewport.window.as_deref().and_then(|window| {
+                    egui_winit::RecreatedWindowBounds::capture(window, &viewport.info)
+                });
+                if let Some(geometry) = &mut viewport.restore_geometry {
+                    geometry.retain_unchanged_geometry(
+                        previous_position,
+                        previous_inner_size,
+                        &viewport.builder,
+                    );
+                }
+                viewport.recreated_visible = viewport.window.as_deref().and_then(|window| {
+                    egui_winit::recreated_window_visibility(
+                        viewport.requested_visible,
+                        window.is_visible(),
+                        viewport.show_after_first_paint,
+                        core::iter::chain(&viewport.deferred_commands, &delta_commands),
+                    )
+                });
                 super::viewport_hooks::sync_window(
                     &mut viewport.window_attachment,
                     viewport.ids.this,
