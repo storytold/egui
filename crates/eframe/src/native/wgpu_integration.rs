@@ -121,6 +121,11 @@ pub struct Viewport {
     ids: ViewportIdPair,
     class: ViewportClass,
     builder: ViewportBuilder,
+
+    /// The transparency set by the last [`egui::ViewportCommand::Transparent`], which
+    /// `builder` does not record. See [`Self::transparent`].
+    commanded_transparent: Option<bool>,
+
     deferred_commands: Vec<egui::viewport::ViewportCommand>,
     info: ViewportInfo,
     actions_requested: Vec<ActionRequested>,
@@ -446,6 +451,7 @@ impl<'app> WgpuWinitApp<'app> {
                 ids: ViewportIdPair::ROOT,
                 class: ViewportClass::Root,
                 builder,
+                commanded_transparent: None,
                 deferred_commands: vec![],
                 info: viewport_info,
                 actions_requested: Default::default(),
@@ -979,7 +985,12 @@ impl WgpuWinitRunning<'_> {
 
             {
                 profiling::scope!("set_window");
-                painter.set_viewport_transparent(viewport_id, viewport.builder.transparent);
+                painter.set_viewport_transparent(
+                    viewport_id,
+                    viewport
+                        .commanded_transparent
+                        .or(viewport.builder.transparent),
+                );
                 pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(window))))?;
             }
 
@@ -1460,6 +1471,12 @@ impl WgpuWinitRunning<'_> {
 }
 
 impl Viewport {
+    /// Whether the window is transparent: the last [`egui::ViewportCommand::Transparent`], or
+    /// else the builder's setting. `None` takes the painter's own setting.
+    fn transparent(&self) -> Option<bool> {
+        self.commanded_transparent.or(self.builder.transparent)
+    }
+
     /// Forward raw mouse motion to egui.
     ///
     /// Returns the window if the event was used, and whether it needs a repaint.
@@ -1478,6 +1495,20 @@ impl Viewport {
         mut commands: Vec<egui::ViewportCommand>,
     ) {
         self.deferred_commands.append(&mut commands);
+
+        // The deferred commands are newer than any already applied, and include the commands
+        // of a builder change, so the last `Transparent` among them is the current setting.
+        if let Some(transparent) =
+            self.deferred_commands
+                .iter()
+                .rev()
+                .find_map(|command| match command {
+                    egui::ViewportCommand::Transparent(transparent) => Some(*transparent),
+                    _ => None,
+                })
+        {
+            self.commanded_transparent = Some(transparent);
+        }
 
         // Commands that touch IME now need the owning `State`, not just the window. Keep the
         // accumulated commands deferred until both exist.
@@ -1585,7 +1616,9 @@ impl Viewport {
 
         // Hidden until the first paint, so no unpainted window shows; an AccessKit adapter must
         // also be attached before the window is first shown.
-        let hidden_builder = self.builder.clone().with_visible(false);
+        // A window created again keeps the transparency its surface is given below.
+        let mut hidden_builder = self.builder.clone().with_visible(false);
+        hidden_builder.transparent = self.transparent();
         let attributes = egui_winit::apply_monitor_to_window_attributes(
             egui_winit::create_winit_window_attributes(egui_ctx, hidden_builder.clone()),
             &hidden_builder,
@@ -1609,7 +1642,7 @@ impl Viewport {
 
                 // Each window's surface takes its own builder's transparency, so a transparent
                 // window (a popup with rounded corners) can open beside opaque ones.
-                painter.set_viewport_transparent(viewport_id, self.builder.transparent);
+                painter.set_viewport_transparent(viewport_id, self.transparent());
                 let surface_attached = match pollster::block_on(
                     painter.set_window(viewport_id, Some(Arc::clone(&window))),
                 ) {
@@ -1821,7 +1854,12 @@ fn render_immediate_viewport(
 
     {
         profiling::scope!("set_window");
-        painter.set_viewport_transparent(ids.this, viewport.builder.transparent);
+        painter.set_viewport_transparent(
+            ids.this,
+            viewport
+                .commanded_transparent
+                .or(viewport.builder.transparent),
+        );
         if let Err(err) = pollster::block_on(painter.set_window(ids.this, Some(Arc::clone(window))))
         {
             log::error!(
@@ -2091,6 +2129,7 @@ fn initialize_or_update_viewport<'a>(
                 class,
                 requested_visible: Some(builder.visible.unwrap_or(true)),
                 builder,
+                commanded_transparent: None,
                 deferred_commands: vec![],
                 info: Default::default(),
                 actions_requested: Vec::new(),
@@ -2212,6 +2251,71 @@ mod tests {
                 "once the interval has passed, a tree goes through"
             );
         }
+    }
+
+    /// A painter whose instance has no backends, so no driver is loaded.
+    fn painter_without_backends() -> egui_wgpu::winit::Painter {
+        let mut config = egui_wgpu::WgpuConfiguration::default();
+        if let egui_wgpu::WgpuSetup::CreateNew(create_new) = &mut config.wgpu_setup {
+            create_new.instance_descriptor.backends = egui_wgpu::wgpu::Backends::empty();
+        }
+        let mut future = core::pin::pin!(egui_wgpu::winit::Painter::new(
+            egui::Context::default(),
+            config,
+            false,
+            egui_wgpu::RendererOptions::default(),
+        ));
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            core::task::Poll::Ready(painter) => painter,
+            core::task::Poll::Pending => panic!("Painter::new did not finish at once"),
+        }
+    }
+
+    /// A `Transparent` command sets the transparency the window's surface is given, until a
+    /// builder change sets it again.
+    #[test]
+    fn a_transparent_command_sets_the_surface_transparency() {
+        let ctx = egui::Context::default();
+        let mut painter = painter_without_backends();
+        let mut viewports = Viewports::default();
+        let ids = ViewportIdPair::from_self_and_parent(
+            ViewportId::from_hash_of("popup"),
+            ViewportId::ROOT,
+        );
+        let mut frame = |builder: ViewportBuilder, commands: Vec<egui::ViewportCommand>| {
+            let viewport = initialize_or_update_viewport(
+                &mut viewports,
+                ids,
+                ViewportClass::Deferred,
+                builder,
+                None,
+                &mut painter,
+            );
+            viewport.process_commands(&ctx, commands);
+            viewport.transparent()
+        };
+
+        let opaque = ViewportBuilder::default();
+        assert_eq!(frame(opaque.clone(), vec![]), None);
+        assert_eq!(
+            frame(
+                opaque.clone(),
+                vec![egui::ViewportCommand::Transparent(true)]
+            ),
+            Some(true),
+            "the command makes the surface transparent"
+        );
+        assert_eq!(
+            frame(opaque.clone(), vec![]),
+            Some(true),
+            "an unchanged builder keeps the command's setting"
+        );
+        assert_eq!(
+            frame(opaque.with_transparent(false), vec![]),
+            Some(false),
+            "a builder that changes the transparency sets it again"
+        );
     }
 }
 
