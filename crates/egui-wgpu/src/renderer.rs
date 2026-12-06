@@ -727,6 +727,24 @@ impl Renderer {
                     None
                 },
             )
+        } else if let Some(Texture {
+            texture: Some(texture),
+            bind_group,
+            options: Some(options),
+        }) = self
+            .textures
+            .get(&id)
+            .is_some_and(|existing| reusable(existing, size))
+            .then(|| self.textures.remove(&id))
+            .flatten()
+        {
+            // A full update at the size the texture already has writes into it, so an image that
+            // is set again every frame does not allocate a new texture every frame.
+            (
+                texture,
+                wgpu::Origin3d::ZERO,
+                (image_delta.options == options).then_some(bind_group),
+            )
         } else {
             // allocate a new texture
             let texture = {
@@ -1181,6 +1199,22 @@ fn address_mode_wrap_flag(address_mode: wgpu::AddressMode) -> u32 {
 fn texture_flags(nearest: bool, wrap_mode: u32) -> usize {
     let nearest = if nearest { TEX_FLAG_NEAREST } else { 0 };
     (nearest | (wrap_mode << 1)) as usize
+}
+
+/// Whether a full update of `size` can be written into `existing`: a texture that
+/// [`Renderer::update_texture`] made (not one registered by the app) of exactly that size.
+fn reusable(existing: &Texture, size: wgpu::Extent3d) -> bool {
+    existing.options.is_some()
+        && existing.texture.as_ref().is_some_and(|texture| {
+            texture.size() == size
+                && texture.format() == wgpu::TextureFormat::Rgba8Unorm
+                && texture.mip_level_count() == 1
+                && texture.sample_count() == 1
+                && texture.dimension() == wgpu::TextureDimension::D2
+                && texture
+                    .usage()
+                    .contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST)
+        })
 }
 
 fn create_sampler(

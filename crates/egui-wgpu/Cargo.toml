@@ -85,3 +85,4 @@ ash = { version = "0.38", default-features = false, optional = true }
 
 [dev-dependencies]
 pollster.workspace = true
+wgpu = { workspace = true, features = ["noop"] }
