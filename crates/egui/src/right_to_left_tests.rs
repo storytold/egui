@@ -3,8 +3,9 @@
 use core::cell::Cell;
 
 use crate::{
-    Button, Checkbox, CollapsingHeader, Color32, ComboBox, Context, Event, Id, Modifiers,
-    PointerButton, Popup, Pos2, RadioButton, RawInput, Rect, Resize, Ui, Window,
+    Align, Button, Checkbox, CollapsingHeader, Color32, ComboBox, Context, Event, Id, Layout,
+    Modifiers, PointerButton, Popup, PopupKind, Pos2, RadioButton, RawInput, Rect, Resize,
+    Response, Ui, Window,
     collapsing_header::CollapsingState,
     color_picker::{Alpha, color_picker_color32},
     epaint::{ClippedShape, Shape},
@@ -589,4 +590,48 @@ fn menu_item_shortcut_at_the_right() {
 fn menu_item_shortcut_at_the_left_right_to_left() {
     let (label, shortcut) = menu_item_shortcut(true);
     assert!(shortcut.right() < label.left(), "{label:?} {shortcut:?}");
+}
+
+/// Shows a popup whose caller aligned its contents to the right, and returns how far a label is
+/// from the right edge of the space it has, in the first sizing pass and once visible.
+fn right_aligned_popup(right_to_left: bool, popup: fn(&Response) -> Popup<'_>) -> (f32, f32) {
+    let ctx = context(right_to_left);
+    let sizing = Cell::new(None);
+    let visible = Cell::new(None);
+    run_frames(&ctx, |ui| {
+        let response = ui.button("Button");
+        popup(&response)
+            .open(true)
+            .layout(Layout::top_down(Align::Max))
+            .show(|ui| {
+                let right = ui.max_rect().right();
+                let gap = right - ui.label("Popup").rect.right();
+                let pass = if ui.is_sizing_pass() {
+                    &sizing
+                } else {
+                    &visible
+                };
+                pass.set(pass.get().or(Some(gap)));
+            });
+    });
+    (
+        sizing.get().expect("No sizing pass"),
+        visible.get().expect("Never visible"),
+    )
+}
+
+/// Only egui's own right-to-left menu layout is measured from the left, not one the caller set.
+#[test]
+fn popup_layout_set_by_the_caller_is_kept_in_the_sizing_pass() {
+    let popups: [fn(&Response) -> Popup<'_>; 3] = [
+        |response| Popup::from_response(response),
+        |response| Popup::from_response(response).kind(PopupKind::Tooltip),
+        |response| Popup::menu(response),
+    ];
+    for right_to_left in [false, true] {
+        for popup in popups {
+            let (sizing, visible) = right_aligned_popup(right_to_left, popup);
+            assert!((sizing - visible).abs() <= 1.0, "{sizing} {visible}");
+        }
+    }
 }
