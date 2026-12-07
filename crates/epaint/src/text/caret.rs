@@ -159,11 +159,11 @@ impl Row {
             && c < self.glyphs.len()
             && self.glyphs[c - 1].bidi_level != self.glyphs[c].bidi_level
         {
-            let before = &self.glyphs[grapheme::previous_boundary(&self.text(), column).0];
-            return if before.is_rtl() {
-                before.pos.x
+            let last = &self.glyphs[c - 1];
+            return if last.is_rtl() {
+                last.rtl_end_x(&self.glyphs[..c - 1])
             } else {
-                before.max_x()
+                self.glyphs[grapheme::previous_boundary(&self.text(), column).0].max_x()
             };
         }
         self.x_offset(column)

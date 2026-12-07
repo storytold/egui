@@ -1109,6 +1109,17 @@ impl Glyph {
     pub fn is_rtl(&self) -> bool {
         self.bidi_level % 2 == 1
     }
+
+    /// The left edge of an RTL cluster, including when its last glyph is a continuation.
+    pub(super) fn rtl_end_x(&self, preceding: &[Self]) -> f32 {
+        core::iter::once(self)
+            .chain(preceding.iter().rev())
+            .take_while(|glyph| glyph.bidi_level == self.bidi_level)
+            .find(|glyph| glyph.advance_width > 0.0)
+            .unwrap_or(self)
+            .pos
+            .x
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -1209,20 +1220,10 @@ impl Row {
         match self.glyphs.get(column.0) {
             Some(glyph) if glyph.is_rtl() => glyph.max_x(),
             Some(glyph) => glyph.pos.x,
-            None => match self.glyphs.last() {
-                // Arabic shaping can leave the end of a ligature as zero-advance glyphs.
-                Some(last) if last.is_rtl() => {
-                    self.glyphs
-                        .iter()
-                        .rev()
-                        .take_while(|glyph| glyph.bidi_level == last.bidi_level)
-                        .find(|glyph| glyph.advance_width > 0.0)
-                        .unwrap_or(last)
-                        .pos
-                        .x
-                }
+            None => match self.glyphs.as_slice() {
+                [preceding @ .., last] if last.is_rtl() => last.rtl_end_x(preceding),
                 // A right-to-left row can end in left-to-right text, placed anywhere on it:
-                Some(last) if self.glyphs.iter().any(Glyph::is_rtl) => last.max_x(),
+                [.., last] if self.glyphs.iter().any(Glyph::is_rtl) => last.max_x(),
                 _ => self.size.x,
             },
         }
