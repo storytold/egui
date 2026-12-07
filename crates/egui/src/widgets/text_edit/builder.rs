@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 
 use emath::{Rect, TSTransform};
-use epaint::text::{Galley, LayoutJob, TextWrapMode, cursor::CCursor};
+use epaint::text::{CharIndex, Galley, LayoutJob, TextWrapMode, cursor::CCursor};
 
 use crate::{
     Align, Align2, AsIdSalt, AtomExt as _, AtomKind, Atoms, Color32, Context, CursorIcon, Event,
@@ -1462,8 +1462,41 @@ fn events(
                 key,
                 pressed: true,
                 ..
-            } => check_for_mutating_key_press(os, &cursor_range, text, galley, modifiers, *key)
-                .map(CursorMutation::Selection),
+            } => {
+                let mac_control = os == OperatingSystem::Mac && is_bare_ctrl(modifiers);
+                if let Some(range) = mac_control
+                    .then(|| {
+                        check_for_mac_control_key_press(
+                            ui,
+                            &cursor_range,
+                            text,
+                            *key,
+                            multiline,
+                            char_limit,
+                        )
+                    })
+                    .flatten()
+                {
+                    Some(CursorMutation::Selection(range))
+                } else {
+                    // Ctrl+K, Ctrl+U and Ctrl+W keep what they delete, for Ctrl+Y to paste back.
+                    let before =
+                        (mac_control && !password && matches!(key, Key::K | Key::U | Key::W))
+                            .then(|| text.as_str().to_owned());
+                    let range = check_for_mutating_key_press(
+                        os,
+                        &cursor_range,
+                        text,
+                        galley,
+                        modifiers,
+                        *key,
+                    );
+                    if let (Some(before), Some(range)) = (before, &range) {
+                        keep_killed_text(ui, &before, text.as_str(), range.primary.index);
+                    }
+                    range.map(CursorMutation::Selection)
+                }
+            }
             Event::Ime(ime_event) if owns_ime_events => {
                 /// Both `ImeEvent::Preedit("")` and `ImeEvent::Commit("")`
                 /// might be emitted from different integrations to signify that
@@ -1857,6 +1890,100 @@ fn accesskit_set_text_request(ui: &Ui, id: Id) -> Option<String> {
 }
 
 // ----------------------------------------------------------------------------
+
+/// Control alone, the modifier of the macOS text system's Emacs-style keys.
+fn is_bare_ctrl(modifiers: &Modifiers) -> bool {
+    modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd
+}
+
+/// Where the text that Ctrl+K, Ctrl+U and Ctrl+W deleted last is kept, for Ctrl+Y. One for the
+/// whole app, as in the macOS text system, and apart from the clipboard.
+fn kill_buffer_id() -> Id {
+    Id::unique("egui::text_edit::kill_buffer")
+}
+
+/// Keeps the text a delete removed from `before`, leaving `after` with the cursor at `start`.
+fn keep_killed_text(ui: &Ui, before: &str, after: &str, start: CharIndex) {
+    let removed = before.chars().count().saturating_sub(after.chars().count());
+    if removed == 0 {
+        return;
+    }
+    let killed: String = before.chars().skip(start.0).take(removed).collect();
+    ui.data_mut(|data| data.insert_temp(kill_buffer_id(), killed));
+}
+
+/// The Emacs-style keys of the macOS text system that delete forward (Ctrl+D), swap the characters
+/// around the cursor (Ctrl+T), open a line (Ctrl+O) and paste back what was deleted last (Ctrl+Y).
+/// Returns `Some(new_cursor)` if we did mutate `text`.
+fn check_for_mac_control_key_press(
+    ui: &Ui,
+    cursor_range: &CCursorRange,
+    text: &mut dyn TextBuffer,
+    key: Key,
+    multiline: bool,
+    char_limit: usize,
+) -> Option<CCursorRange> {
+    match key {
+        Key::D => {
+            let ccursor = if let Some(cursor) = cursor_range.single() {
+                text.delete_next_char(cursor)
+            } else {
+                text.delete_selected(cursor_range)
+            };
+            Some(CCursorRange::one(CCursor {
+                prefer_next_row: true,
+                ..ccursor
+            }))
+        }
+        Key::T => transpose_characters(text, cursor_range.single()?).map(CCursorRange::one),
+        Key::O if multiline => {
+            let ccursor = text.delete_selected(cursor_range);
+            let mut after = ccursor;
+            text.insert_text_at(&mut after, "\n", char_limit);
+            Some(CCursorRange::one(CCursor {
+                prefer_next_row: true,
+                ..ccursor
+            }))
+        }
+        Key::Y => {
+            let killed = ui.data(|data| data.get_temp::<String>(kill_buffer_id()))?;
+            if killed.is_empty() {
+                return None;
+            }
+            let ccursor =
+                insert_replacing_selection(text, cursor_range, &killed, multiline, char_limit);
+            Some(CCursorRange::one(ccursor))
+        }
+        _ => None,
+    }
+}
+
+/// Swaps the characters before and after `cursor` and moves past them; at the end of a line,
+/// swaps the two before it. Does nothing at the start of a line or of the text.
+fn transpose_characters(text: &mut dyn TextBuffer, cursor: CCursor) -> Option<CCursor> {
+    let s = text.as_str();
+    let at = cursor.index;
+    let len = CharIndex(s.chars().count());
+    let at_line_end = at == len || text.char_range(at..at.saturating_add(1)) == "\n";
+    let mid = if at_line_end {
+        epaint::text::grapheme::previous_boundary(s, at)
+    } else {
+        at
+    };
+    let start = epaint::text::grapheme::previous_boundary(s, mid);
+    let end = epaint::text::grapheme::next_boundary(s, mid);
+    if start == mid || mid == end {
+        return None;
+    }
+    let first = text.char_range(start..mid).to_owned();
+    let second = text.char_range(mid..end).to_owned();
+    if first == "\n" || second == "\n" {
+        return None;
+    }
+    text.delete_char_range(start..end);
+    text.insert_text(&format!("{second}{first}"), start);
+    Some(CCursor::new(end))
+}
 
 /// Returns `Some(new_cursor)` if we did mutate `text`.
 fn check_for_mutating_key_press(
