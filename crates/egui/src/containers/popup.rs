@@ -712,6 +712,16 @@ impl<'a> Popup<'a> {
 
         let (pivot, anchor) = best_align.pivot_pos(&anchor_rect, gap);
 
+        // Measure from the left: aligned to the right, the content would start at the far side of
+        // the default-width area, and a left-aligned child (`Ui::vertical`, a grid, a scroll area)
+        // would stretch the measured size over all of it.
+        let sizing_pass = sizing_pass || !was_open_last_frame;
+        let layout = if sizing_pass && layout.is_vertical() && layout.cross_align == Align::Max {
+            layout.with_cross_align(Align::Min)
+        } else {
+            layout
+        };
+
         let mut area = Area::new(id)
             .order(kind.order())
             .pivot(pivot)
@@ -719,7 +729,7 @@ impl<'a> Popup<'a> {
             .sense(sense)
             .interactable(interactable)
             .layout(layout)
-            .sizing_pass(sizing_pass || !was_open_last_frame)
+            .sizing_pass(sizing_pass)
             .max_height_from_constrain(max_height_from_constrain)
             .info(info.unwrap_or_else(|| {
                 UiStackInfo::new(kind.into()).with_tag_value(

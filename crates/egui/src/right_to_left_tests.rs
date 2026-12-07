@@ -3,9 +3,10 @@
 use core::cell::Cell;
 
 use crate::{
-    Button, Checkbox, CollapsingHeader, ComboBox, Context, Event, Id, Modifiers, PointerButton,
-    Popup, Pos2, RadioButton, RawInput, Rect, Resize, Ui, Window,
+    Button, Checkbox, CollapsingHeader, Color32, ComboBox, Context, Event, Id, Modifiers,
+    PointerButton, Popup, Pos2, RadioButton, RawInput, Rect, Resize, Ui, Window,
     collapsing_header::CollapsingState,
+    color_picker::{Alpha, color_picker_color32},
     epaint::{ClippedShape, Shape},
     vec2,
 };
@@ -517,4 +518,75 @@ fn combo_box_options_start_at_the_right_right_to_left() {
     let (list, short) = combo_box_options(true);
     assert!(list.right() - short.right() < 30.0, "{list:?} {short:?}");
     assert!(short.left() - list.left() > 100.0, "{list:?} {short:?}");
+}
+
+/// Returns the width of an open menu with these contents.
+fn menu_width(right_to_left: bool, mut contents: impl FnMut(&mut Ui)) -> f32 {
+    let ctx = context(right_to_left);
+    let menu = Cell::new(Rect::NOTHING);
+    run_frames(&ctx, |ui| {
+        ui.add_space(100.0);
+        ui.horizontal(|ui| {
+            ui.add_space(300.0);
+            let response = ui.button("Menu");
+            if let Some(inner) = Popup::menu(&response).open(true).show(&mut contents) {
+                menu.set(inner.response.rect);
+            }
+        });
+    });
+    menu.get().width()
+}
+
+/// Contents that align themselves to the left don't stretch a right-to-left menu.
+#[test]
+fn menu_is_as_wide_as_its_contents_in_both_directions() {
+    let vertical = |ui: &mut Ui| {
+        ui.button("Item").clicked();
+        ui.vertical(|ui| ui.label("Short"));
+    };
+    let color_picker = |ui: &mut Ui| {
+        let mut color = Color32::RED;
+        color_picker_color32(ui, &mut color, Alpha::Opaque);
+    };
+    for (left_to_right, right_to_left) in [
+        (menu_width(false, vertical), menu_width(true, vertical)),
+        (
+            menu_width(false, color_picker),
+            menu_width(true, color_picker),
+        ),
+    ] {
+        assert!(
+            (left_to_right - right_to_left).abs() <= 1.0,
+            "{left_to_right} {right_to_left}"
+        );
+    }
+}
+
+/// Returns the rects of a menu item's label and of its shortcut, under a longer item.
+fn menu_item_shortcut(right_to_left: bool) -> (Rect, Rect) {
+    let ctx = context(right_to_left);
+    let shapes = run_frames(&ctx, |ui| {
+        ui.add_space(100.0);
+        ui.horizontal(|ui| {
+            ui.add_space(300.0);
+            let response = ui.button("Menu");
+            Popup::menu(&response).open(true).show(|ui| {
+                ui.button("A much, much longer item").clicked();
+                ui.add(Button::new("Save").shortcut_text("Ctrl+S"));
+            });
+        });
+    });
+    (text_rect(&shapes, "Save"), text_rect(&shapes, "Ctrl+S"))
+}
+
+#[test]
+fn menu_item_shortcut_at_the_right() {
+    let (label, shortcut) = menu_item_shortcut(false);
+    assert!(label.right() < shortcut.left(), "{label:?} {shortcut:?}");
+}
+
+#[test]
+fn menu_item_shortcut_at_the_left_right_to_left() {
+    let (label, shortcut) = menu_item_shortcut(true);
+    assert!(shortcut.right() < label.left(), "{label:?} {shortcut:?}");
 }
