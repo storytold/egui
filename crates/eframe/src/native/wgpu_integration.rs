@@ -121,6 +121,11 @@ pub struct Viewport {
     ids: ViewportIdPair,
     class: ViewportClass,
     builder: ViewportBuilder,
+
+    /// The transparency set by the last [`egui::ViewportCommand::Transparent`], which
+    /// `builder` does not record. See [`Self::transparent`].
+    commanded_transparent: Option<bool>,
+
     deferred_commands: Vec<egui::viewport::ViewportCommand>,
     info: ViewportInfo,
     actions_requested: Vec<ActionRequested>,
@@ -142,6 +147,18 @@ pub struct Viewport {
 
     /// The window was created hidden and is shown once the viewport has painted.
     show_after_first_paint: bool,
+
+    /// The inner size before the commands applied when the window was first shown, so the
+    /// surface is resized if they changed it.
+    first_show_inner_size: Option<winit::dpi::PhysicalSize<u32>>,
+
+    requested_visible: Option<bool>,
+
+    /// The visibility of a window that was closed to be created again, for its replacement.
+    recreated_visible: Option<bool>,
+
+    /// The size and position of a window that was closed to be created again, for its replacement.
+    restore_geometry: Option<egui_winit::RecreatedWindowBounds>,
 }
 
 // ----------------------------------------------------------------------------
@@ -434,6 +451,7 @@ impl<'app> WgpuWinitApp<'app> {
                 ids: ViewportIdPair::ROOT,
                 class: ViewportClass::Root,
                 builder,
+                commanded_transparent: None,
                 deferred_commands: vec![],
                 info: viewport_info,
                 actions_requested: Default::default(),
@@ -442,6 +460,10 @@ impl<'app> WgpuWinitApp<'app> {
                 window,
                 egui_winit,
                 show_after_first_paint: false,
+                first_show_inner_size: None,
+                requested_visible: Some(true),
+                recreated_visible: None,
+                restore_geometry: None,
             },
         );
         if let Some(root) = viewports.get_mut(&ViewportId::ROOT) {
@@ -963,6 +985,12 @@ impl WgpuWinitRunning<'_> {
 
             {
                 profiling::scope!("set_window");
+                painter.set_viewport_transparent(
+                    viewport_id,
+                    viewport
+                        .commanded_transparent
+                        .or(viewport.builder.transparent),
+                );
                 pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(window))))?;
             }
 
@@ -1173,7 +1201,41 @@ impl WgpuWinitRunning<'_> {
                 integration.post_rendering(window);
             }
             if core::mem::take(&mut viewport.show_after_first_paint) {
-                window.set_visible(true);
+                let mut positioning =
+                    egui_winit::take_window_positioning_commands(&mut viewport.deferred_commands);
+                if !egui_winit::has_window_state_command(&viewport.deferred_commands)
+                    && let Some(output) = viewport_output.get_mut(&viewport_id)
+                {
+                    positioning.extend(egui_winit::take_window_positioning_commands(
+                        &mut output.commands,
+                    ));
+                }
+                egui_winit::RecreatedWindowBounds::update_pending_bounds(
+                    &mut viewport.restore_geometry,
+                    &positioning,
+                );
+                viewport.first_show_inner_size = Some(window.inner_size());
+                egui_winit::process_viewport_commands(
+                    &integration.egui_ctx,
+                    &mut viewport.info,
+                    positioning,
+                    window,
+                    egui_winit,
+                    &mut viewport.actions_requested,
+                );
+                let visible = egui_winit::replacement_window_visibility(
+                    viewport.requested_visible,
+                    None,
+                    core::iter::chain(
+                        &viewport.deferred_commands,
+                        viewport_output
+                            .get(&viewport_id)
+                            .into_iter()
+                            .flat_map(|output| &output.commands),
+                    ),
+                ) != Some(false);
+                window.set_visible(visible);
+                viewport.requested_visible = Some(visible);
             }
 
             vsync_secs
@@ -1379,6 +1441,13 @@ impl WgpuWinitRunning<'_> {
         let event_response = viewport_id
             .and_then(|viewport_id| {
                 let viewport = shared.viewports.get_mut(&viewport_id)?;
+                egui_winit::RecreatedWindowBounds::apply_pending(
+                    &mut viewport.restore_geometry,
+                    &integration.egui_ctx,
+                    &viewport.builder,
+                    viewport.window.as_deref()?,
+                    event,
+                );
                 Some(integration.on_window_event(
                     viewport.window.as_deref()?,
                     viewport.egui_winit.as_mut()?,
@@ -1402,6 +1471,12 @@ impl WgpuWinitRunning<'_> {
 }
 
 impl Viewport {
+    /// Whether the window is transparent: the last [`egui::ViewportCommand::Transparent`], or
+    /// else the builder's setting. `None` takes the painter's own setting.
+    fn transparent(&self) -> Option<bool> {
+        self.commanded_transparent.or(self.builder.transparent)
+    }
+
     /// Forward raw mouse motion to egui.
     ///
     /// Returns the window if the event was used, and whether it needs a repaint.
@@ -1421,12 +1496,35 @@ impl Viewport {
     ) {
         self.deferred_commands.append(&mut commands);
 
+        // The deferred commands are newer than any already applied, and include the commands
+        // of a builder change, so the last `Transparent` among them is the current setting.
+        if let Some(transparent) =
+            self.deferred_commands
+                .iter()
+                .rev()
+                .find_map(|command| match command {
+                    egui::ViewportCommand::Transparent(transparent) => Some(*transparent),
+                    _ => None,
+                })
+        {
+            self.commanded_transparent = Some(transparent);
+        }
+
         // Commands that touch IME now need the owning `State`, not just the window. Keep the
         // accumulated commands deferred until both exist.
         let (Some(window), Some(state)) = (self.window.as_ref(), self.egui_winit.as_mut()) else {
             return;
         };
 
+        egui_winit::RecreatedWindowBounds::update_pending_bounds(
+            &mut self.restore_geometry,
+            &self.deferred_commands,
+        );
+        self.requested_visible = egui_winit::replacement_window_visibility(
+            self.requested_visible,
+            None,
+            &self.deferred_commands,
+        );
         egui_winit::process_viewport_commands(
             egui_ctx,
             &mut self.info,
@@ -1455,21 +1553,28 @@ impl Viewport {
         }
         let id = self.ids.this;
         let builder = self.builder.clone().with_visible(false);
-        let Some(window) = failed.prepare(id, || {
-            let window =
-                super::windowless_root::create_document_window(egui_ctx, event_loop, &builder)
-                    .map(Arc::new)
-                    .map_err(|error| (ViewportOpenStage::Window, error.into()))?;
-            #[cfg(test)]
-            if let Some(error) = super::windowless_root::failed_surface_for_fixture(id) {
-                return Err((ViewportOpenStage::Surface, error));
-            }
-            super::windowless_root::attach_wgpu_window(painter, id, &window)
-                .map_err(|error| (ViewportOpenStage::Surface, error))?;
-            Ok(window)
+        let restore_geometry = self.restore_geometry;
+        let Some((window, (), pending_geometry)) = failed.prepare(id, || {
+            super::windowless_root::open_document_window(
+                || {
+                    super::windowless_root::create_document_window(egui_ctx, event_loop, &builder)
+                        .map(Arc::new)
+                        .map_err(|error| (ViewportOpenStage::Window, error.into()))
+                },
+                |window| restore_geometry?.apply(egui_ctx, &builder, window),
+                |window| {
+                    #[cfg(test)]
+                    if let Some(error) = super::windowless_root::failed_surface_for_fixture(id) {
+                        return Err((ViewportOpenStage::Surface, error));
+                    }
+                    super::windowless_root::attach_wgpu_window(painter, id, window)
+                        .map_err(|error| (ViewportOpenStage::Surface, error))
+                },
+            )
         }) else {
             return;
         };
+        self.restore_geometry = pending_geometry;
         let mut state = egui_winit::State::new(
             egui_ctx.clone(),
             id,
@@ -1515,14 +1620,33 @@ impl Viewport {
 
         // Hidden until the first paint, so no unpainted window shows; an AccessKit adapter must
         // also be attached before the window is first shown.
-        let hidden_builder = self.builder.clone().with_visible(false);
-        match egui_winit::create_window(egui_ctx, event_loop, &hidden_builder) {
+        // A window created again keeps the transparency its surface is given below.
+        let mut hidden_builder = self.builder.clone().with_visible(false);
+        hidden_builder.transparent = self.transparent();
+        let attributes = egui_winit::apply_monitor_to_window_attributes(
+            egui_winit::create_winit_window_attributes(egui_ctx, hidden_builder.clone()),
+            &hidden_builder,
+            event_loop,
+        );
+        let attributes = if let Some(geometry) = self.restore_geometry {
+            geometry.apply_to_window_attributes(attributes, event_loop)
+        } else {
+            attributes
+        };
+        match event_loop.create_window(attributes) {
             Ok(window) => {
+                egui_winit::apply_viewport_builder_to_window(egui_ctx, &window, &hidden_builder);
                 super::run::route_window(windows_id, window.id(), viewport_id, replaced_windows);
+                if let Some(geometry) = self.restore_geometry.take() {
+                    self.restore_geometry = geometry.apply(egui_ctx, &self.builder, &window);
+                }
                 super::viewport_hooks::with(|hooks| hooks.window_created(viewport_id, &window));
 
                 let window = Arc::new(window);
 
+                // Each window's surface takes its own builder's transparency, so a transparent
+                // window (a popup with rounded corners) can open beside opaque ones.
+                painter.set_viewport_transparent(viewport_id, self.transparent());
                 let surface_attached = match pollster::block_on(
                     painter.set_window(viewport_id, Some(Arc::clone(&window))),
                 ) {
@@ -1549,7 +1673,9 @@ impl Viewport {
                 self.egui_winit = Some(egui_winit);
 
                 egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
-                self.show_after_first_paint = self.builder.visible != Some(false);
+                self.requested_visible = self.recreated_visible.take().or(self.requested_visible);
+                self.show_after_first_paint =
+                    self.requested_visible.or(self.builder.visible) != Some(false);
                 self.window = Some(window);
                 // Without a surface the window isn't attached: `window_attached` promises one.
                 if surface_attached {
@@ -1732,6 +1858,12 @@ fn render_immediate_viewport(
 
     {
         profiling::scope!("set_window");
+        painter.set_viewport_transparent(
+            ids.this,
+            viewport
+                .commanded_transparent
+                .or(viewport.builder.transparent),
+        );
         if let Err(err) = pollster::block_on(painter.set_window(ids.this, Some(Arc::clone(window))))
         {
             log::error!(
@@ -1752,7 +1884,41 @@ fn render_immediate_viewport(
         window,
     );
     if core::mem::take(&mut viewport.show_after_first_paint) {
-        window.set_visible(true);
+        let mut positioning =
+            egui_winit::take_window_positioning_commands(&mut viewport.deferred_commands);
+        if !egui_winit::has_window_state_command(&viewport.deferred_commands)
+            && let Some(output) = viewport_output.get_mut(&ids.this)
+        {
+            positioning.extend(egui_winit::take_window_positioning_commands(
+                &mut output.commands,
+            ));
+        }
+        egui_winit::RecreatedWindowBounds::update_pending_bounds(
+            &mut viewport.restore_geometry,
+            &positioning,
+        );
+        viewport.first_show_inner_size = Some(window.inner_size());
+        egui_winit::process_viewport_commands(
+            &egui_ctx,
+            &mut viewport.info,
+            positioning,
+            window,
+            egui_winit,
+            &mut viewport.actions_requested,
+        );
+        let visible = egui_winit::replacement_window_visibility(
+            viewport.requested_visible,
+            None,
+            core::iter::chain(
+                &viewport.deferred_commands,
+                viewport_output
+                    .get(&ids.this)
+                    .into_iter()
+                    .flat_map(|output| &output.commands),
+            ),
+        ) != Some(false);
+        window.set_visible(visible);
+        viewport.requested_visible = Some(visible);
     }
 
     // As in the regular frame path, an `IMEAllowed` command must take effect before this
@@ -1851,7 +2017,10 @@ fn handle_viewport_output(
         let viewport =
             initialize_or_update_viewport(viewports, ids, class, builder, viewport_ui_cb, painter);
 
-        let old_inner_size = viewport.window.as_ref().map(|window| window.inner_size());
+        let old_inner_size = viewport
+            .first_show_inner_size
+            .take()
+            .or_else(|| viewport.window.as_ref().map(|window| window.inner_size()));
 
         viewport.process_commands(egui_ctx, commands);
 
@@ -1962,7 +2131,9 @@ fn initialize_or_update_viewport<'a>(
             entry.insert(Viewport {
                 ids,
                 class,
+                requested_visible: Some(builder.visible.unwrap_or(true)),
                 builder,
+                commanded_transparent: None,
                 deferred_commands: vec![],
                 info: Default::default(),
                 actions_requested: Vec::new(),
@@ -1971,6 +2142,9 @@ fn initialize_or_update_viewport<'a>(
                 window: None,
                 egui_winit: None,
                 show_after_first_paint: false,
+                first_show_inner_size: None,
+                recreated_visible: None,
+                restore_geometry: None,
             })
         }
 
@@ -1982,6 +2156,8 @@ fn initialize_or_update_viewport<'a>(
             viewport.ids.parent = ids.parent;
             viewport.viewport_ui_cb = viewport_ui_cb;
 
+            let previous_position = viewport.builder.position;
+            let previous_inner_size = viewport.builder.inner_size;
             let (mut delta_commands, recreate) = viewport.builder.patch(builder);
 
             if recreate {
@@ -1990,6 +2166,24 @@ fn initialize_or_update_viewport<'a>(
                     ids.this,
                     viewport.builder.title
                 );
+                viewport.restore_geometry = viewport.window.as_deref().and_then(|window| {
+                    egui_winit::RecreatedWindowBounds::capture(window, &viewport.info)
+                });
+                if let Some(geometry) = &mut viewport.restore_geometry {
+                    geometry.retain_unchanged_geometry(
+                        previous_position,
+                        previous_inner_size,
+                        &viewport.builder,
+                    );
+                }
+                viewport.recreated_visible = viewport.window.as_deref().and_then(|window| {
+                    egui_winit::recreated_window_visibility(
+                        viewport.requested_visible,
+                        window.is_visible(),
+                        viewport.show_after_first_paint,
+                        core::iter::chain(&viewport.deferred_commands, &delta_commands),
+                    )
+                });
                 super::viewport_hooks::sync_window(
                     &mut viewport.window_attachment,
                     viewport.ids.this,
@@ -2061,6 +2255,71 @@ mod tests {
                 "once the interval has passed, a tree goes through"
             );
         }
+    }
+
+    /// A painter whose instance has no backends, so no driver is loaded.
+    fn painter_without_backends() -> egui_wgpu::winit::Painter {
+        let mut config = egui_wgpu::WgpuConfiguration::default();
+        if let egui_wgpu::WgpuSetup::CreateNew(create_new) = &mut config.wgpu_setup {
+            create_new.instance_descriptor.backends = egui_wgpu::wgpu::Backends::empty();
+        }
+        let mut future = core::pin::pin!(egui_wgpu::winit::Painter::new(
+            egui::Context::default(),
+            config,
+            false,
+            egui_wgpu::RendererOptions::default(),
+        ));
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            core::task::Poll::Ready(painter) => painter,
+            core::task::Poll::Pending => panic!("Painter::new did not finish at once"),
+        }
+    }
+
+    /// A `Transparent` command sets the transparency the window's surface is given, until a
+    /// builder change sets it again.
+    #[test]
+    fn a_transparent_command_sets_the_surface_transparency() {
+        let ctx = egui::Context::default();
+        let mut painter = painter_without_backends();
+        let mut viewports = Viewports::default();
+        let ids = ViewportIdPair::from_self_and_parent(
+            ViewportId::from_hash_of("popup"),
+            ViewportId::ROOT,
+        );
+        let mut frame = |builder: ViewportBuilder, commands: Vec<egui::ViewportCommand>| {
+            let viewport = initialize_or_update_viewport(
+                &mut viewports,
+                ids,
+                ViewportClass::Deferred,
+                builder,
+                None,
+                &mut painter,
+            );
+            viewport.process_commands(&ctx, commands);
+            viewport.transparent()
+        };
+
+        let opaque = ViewportBuilder::default();
+        assert_eq!(frame(opaque.clone(), vec![]), None);
+        assert_eq!(
+            frame(
+                opaque.clone(),
+                vec![egui::ViewportCommand::Transparent(true)]
+            ),
+            Some(true),
+            "the command makes the surface transparent"
+        );
+        assert_eq!(
+            frame(opaque.clone(), vec![]),
+            Some(true),
+            "an unchanged builder keeps the command's setting"
+        );
+        assert_eq!(
+            frame(opaque.with_transparent(false), vec![]),
+            Some(false),
+            "a builder that changes the transparency sets it again"
+        );
     }
 }
 

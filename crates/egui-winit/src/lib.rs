@@ -3750,6 +3750,1095 @@ pub fn outer_rect_in_points(window: &Window, pixels_per_point: f32) -> Option<Re
     Some(outer_rect_px / pixels_per_point)
 }
 
+/// The inner size and outer position of a window in physical pixels, taken from a window that is
+/// about to be replaced and given to its replacement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecreatedWindowBounds {
+    pub inner_size: Option<PhysicalSize<u32>>,
+    pub outer_position: Option<PhysicalPosition<i32>>,
+
+    /// Scale factor of the old window, without egui zoom.
+    pub scale_factor: f64,
+
+    scale_changed: bool,
+    destination_reached: bool,
+
+    /// Size limits set by commands while the bounds are pending, in points.
+    size_limits: PendingSizeLimits,
+}
+
+/// Minimum and maximum inner size from commands.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PendingSizeLimits {
+    min_inner_size: SizeLimit,
+    max_inner_size: SizeLimit,
+}
+
+/// A size limit from a command, or the viewport builder's limit when no command set one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum SizeLimit {
+    #[default]
+    Builder,
+    Set(Option<Vec2>),
+}
+
+impl SizeLimit {
+    fn or_builder(self, builder: Option<Vec2>) -> Option<Vec2> {
+        match self {
+            Self::Builder => builder,
+            Self::Set(limit) => limit,
+        }
+    }
+}
+
+impl RecreatedWindowBounds {
+    /// Read the window's current geometry.
+    ///
+    /// Returns `None` when the window is minimized, maximized or fullscreen, or has no area,
+    /// so the replacement opens with the viewport builder's own size and position.
+    pub fn capture(window: &Window, info: &ViewportInfo) -> Option<Self> {
+        let (minimized, maximized) = if cfg!(target_os = "macos") {
+            (info.minimized, info.maximized.unwrap_or(false))
+        } else {
+            (window.is_minimized(), window.is_maximized())
+        };
+        Self::from_state(
+            minimized,
+            maximized,
+            window.fullscreen().is_some(),
+            window.inner_size(),
+            window.outer_position().ok(),
+            window.scale_factor(),
+        )
+    }
+
+    fn from_state(
+        minimized: Option<bool>,
+        maximized: bool,
+        fullscreen: bool,
+        inner_size: PhysicalSize<u32>,
+        outer_position: Option<PhysicalPosition<i32>>,
+        scale_factor: f64,
+    ) -> Option<Self> {
+        if minimized == Some(true)
+            || maximized
+            || fullscreen
+            || inner_size.width == 0
+            || inner_size.height == 0
+            || !(scale_factor.is_finite() && scale_factor > 0.0)
+        {
+            return None;
+        }
+        Some(Self {
+            inner_size: Some(inner_size),
+            outer_position,
+            scale_factor,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        })
+    }
+
+    /// Discard saved geometry for fields that changed in the viewport builder.
+    pub fn retain_unchanged_geometry(
+        &mut self,
+        previous_position: Option<Pos2>,
+        previous_inner_size: Option<Vec2>,
+        builder: &ViewportBuilder,
+    ) {
+        if previous_position != builder.position {
+            self.outer_position = None;
+        }
+        if previous_inner_size != builder.inner_size {
+            self.inner_size = None;
+        }
+    }
+
+    /// Set the saved X11 position in the replacement's creation attributes.
+    pub fn apply_to_window_attributes(
+        self,
+        attributes: winit::window::WindowAttributes,
+        event_loop: &ActiveEventLoop,
+    ) -> winit::window::WindowAttributes {
+        let is_x11 = matches!(
+            event_loop.display_handle().map(|handle| handle.as_raw()),
+            Ok(raw_window_handle::RawDisplayHandle::Xlib(_)
+                | raw_window_handle::RawDisplayHandle::Xcb(_))
+        );
+        self.with_creation_position(attributes, is_x11)
+    }
+
+    fn with_creation_position(
+        self,
+        attributes: winit::window::WindowAttributes,
+        is_x11: bool,
+    ) -> winit::window::WindowAttributes {
+        if is_x11 && let Some(position) = self.outer_position {
+            attributes.with_position(position)
+        } else {
+            attributes
+        }
+    }
+
+    /// Discard pending restoration when the caller processes a newer resize command.
+    pub fn cancel_pending_resize(pending: &mut Option<Self>, commands: &[ViewportCommand]) {
+        if commands
+            .iter()
+            .any(|command| matches!(command, ViewportCommand::InnerSize(_)))
+        {
+            *pending = None;
+        }
+    }
+
+    /// Update the size limits for pending bounds and cancel them for an explicit resize.
+    pub fn update_pending_bounds(pending: &mut Option<Self>, commands: &[ViewportCommand]) {
+        if let Some(bounds) = pending {
+            for command in commands {
+                match command {
+                    ViewportCommand::MinInnerSize(size) => {
+                        bounds.size_limits.min_inner_size = SizeLimit::Set(
+                            (size.is_finite() && *size != Vec2::ZERO).then_some(*size),
+                        );
+                    }
+                    ViewportCommand::MaxInnerSize(size) => {
+                        bounds.size_limits.max_inner_size = SizeLimit::Set(
+                            (size.is_finite() && *size != Vec2::INFINITY).then_some(*size),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self::cancel_pending_resize(pending, commands);
+    }
+
+    /// Move the replacement `window` to the old window's position, then give it the old size,
+    /// kept within the builder's minimum and maximum inner size.
+    ///
+    /// A replacement that was created maximized or fullscreen keeps its state and bounds.
+    /// This returns pending bounds when X11 has not reported the destination scale yet.
+    /// The caller forwards subsequent window events to [`Self::apply_pending`] for pending bounds.
+    pub fn apply(
+        self,
+        egui_ctx: &egui::Context,
+        builder: &ViewportBuilder,
+        window: &Window,
+    ) -> Option<Self> {
+        if window.is_maximized() || window.fullscreen().is_some() {
+            return None;
+        }
+        if let Some(position) = self.outer_position {
+            if cfg!(target_os = "macos") {
+                // Mac places windows in points of the window's own monitor.
+                window.set_outer_position(position.to_logical::<f64>(self.scale_factor));
+            } else {
+                window.set_outer_position(position);
+            }
+        }
+        let is_x11 = matches!(
+            window.display_handle().map(|handle| handle.as_raw()),
+            Ok(raw_window_handle::RawDisplayHandle::Xlib(_)
+                | raw_window_handle::RawDisplayHandle::Xcb(_))
+        );
+        let scale_factor = window.scale_factor();
+        if self.waits_for_scale(scale_factor, is_x11) {
+            return Some(self);
+        }
+        if let Some(size) = self.apply_size_limits(egui_ctx, builder, window, scale_factor) {
+            let _ = window.request_inner_size(size);
+        }
+        None
+    }
+
+    fn waits_for_scale(self, scale_factor: f64, is_x11: bool) -> bool {
+        is_x11 && self.outer_position.is_some() && scale_factor != self.scale_factor
+    }
+
+    /// Keep pending X11 bounds until the saved scale arrives or a later move changes the position.
+    fn pending_step(
+        &mut self,
+        scale_factor: Option<f64>,
+        position: Option<PhysicalPosition<i32>>,
+    ) -> PendingStep {
+        if position.is_some() {
+            self.destination_reached = self.at_destination(position);
+        }
+        let at_destination = self.destination_reached;
+        match scale_factor {
+            Some(scale_factor) if self.waits_for_scale(scale_factor, true) => {
+                self.scale_changed = true;
+                PendingStep::Keep
+            }
+            Some(_) if at_destination => PendingStep::Apply,
+            Some(_) => PendingStep::Discard,
+            None if self.scale_changed && position.is_some() && !at_destination => {
+                PendingStep::Discard
+            }
+            None => PendingStep::Keep,
+        }
+    }
+
+    fn at_destination(self, position: Option<PhysicalPosition<i32>>) -> bool {
+        Option::zip(self.outer_position, position).is_some_and(|(saved, position)| {
+            saved.x.abs_diff(position.x) <= 1 && saved.y.abs_diff(position.y) <= 1
+        })
+    }
+
+    /// Apply pending X11 bounds at the saved scale, or discard them after a later move elsewhere.
+    pub fn apply_pending(
+        pending: &mut Option<Self>,
+        egui_ctx: &egui::Context,
+        builder: &ViewportBuilder,
+        window: &Window,
+        event: &winit::event::WindowEvent,
+    ) {
+        if pending.is_none() {
+            return;
+        }
+        let scale = match event {
+            winit::event::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                Some(*scale_factor)
+            }
+            _ => None,
+        };
+        let position = match event {
+            winit::event::WindowEvent::Moved(position) => Some(*position),
+            winit::event::WindowEvent::ScaleFactorChanged { .. } => window.outer_position().ok(),
+            _ => return,
+        };
+        let scale = scale.or_else(|| {
+            pending
+                .as_ref()
+                .filter(|bounds| bounds.at_destination(position))
+                .map(|_| window.scale_factor())
+        });
+        match pending
+            .as_mut()
+            .map(|bounds| bounds.pending_step(scale, position))
+        {
+            Some(PendingStep::Discard) => {
+                *pending = None;
+                return;
+            }
+            Some(PendingStep::Apply) => {}
+            Some(PendingStep::Keep) | None => return,
+        }
+        if let Some(bounds) = pending.take()
+            && !window.is_maximized()
+            && window.fullscreen().is_none()
+            && let Some(scale_factor) = scale
+            && let Some(size) = bounds.apply_size_limits(egui_ctx, builder, window, scale_factor)
+        {
+            let size = size.to_physical::<u32>(scale_factor);
+            if let winit::event::WindowEvent::ScaleFactorChanged {
+                inner_size_writer, ..
+            } = event
+            {
+                let _ = inner_size_writer.clone().request_inner_size(size);
+                // On X11, `request_inner_size` also sets the fixed size hints of a window that is
+                // not resizable, and keeps the limits that `Resizable(true)` restores.
+                if !window.is_resizable() {
+                    let _ = window.request_inner_size(size);
+                }
+            } else {
+                let _ = window.request_inner_size(size);
+            }
+        }
+    }
+
+    /// The minimum and maximum inner size in points: limits from commands, else the builder's.
+    fn size_limits(self, builder: &ViewportBuilder) -> (Option<Vec2>, Option<Vec2>) {
+        (
+            self.size_limits
+                .min_inner_size
+                .or_builder(builder.min_inner_size),
+            max_inner_size_limit(
+                self.size_limits
+                    .max_inner_size
+                    .or_builder(builder.max_inner_size),
+            ),
+        )
+    }
+
+    fn apply_size_limits(
+        self,
+        egui_ctx: &egui::Context,
+        builder: &ViewportBuilder,
+        window: &Window,
+        scale_factor: f64,
+    ) -> Option<winit::dpi::Size> {
+        let pixels_per_point = scale_factor as f32 * egui_ctx.zoom_factor();
+        let (min_inner_size, max_inner_size) = self.size_limits(builder);
+        if let Some(size) = min_inner_size {
+            window.set_min_inner_size(Some(PhysicalSize::new(
+                pixels_per_point * size.x,
+                pixels_per_point * size.y,
+            )));
+        }
+        if let Some(size) = max_inner_size {
+            window.set_max_inner_size(Some(PhysicalSize::new(
+                pixels_per_point * size.x,
+                pixels_per_point * size.y,
+            )));
+        }
+        let is_wayland = matches!(
+            window.display_handle().map(|handle| handle.as_raw()),
+            Ok(raw_window_handle::RawDisplayHandle::Wayland(_))
+        );
+        self.target_size(
+            scale_factor,
+            egui_ctx.zoom_factor(),
+            min_inner_size,
+            max_inner_size,
+            is_wayland,
+        )
+    }
+
+    /// Return the replacement's inner size, using logical units on Wayland.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "zoom factor is manually accounted for"
+    )]
+    fn target_size(
+        self,
+        new_scale_factor: f64,
+        zoom_factor: f32,
+        min_points: Option<Vec2>,
+        max_points: Option<Vec2>,
+        is_wayland: bool,
+    ) -> Option<winit::dpi::Size> {
+        let inner_size = self.inner_size?;
+        let mut width = f64::from(inner_size.width);
+        let mut height = f64::from(inner_size.height);
+        if is_wayland {
+            width /= self.scale_factor;
+            height /= self.scale_factor;
+        } else if cfg!(target_os = "macos") {
+            // Mac keeps the size in points when a window changes monitor.
+            width *= new_scale_factor / self.scale_factor;
+            height *= new_scale_factor / self.scale_factor;
+        }
+        let pixels_per_point = if is_wayland { 1.0 } else { new_scale_factor };
+        let pixels_per_point = pixels_per_point * f64::from(zoom_factor);
+        if let Some(max) = max_points {
+            width = width.min(f64::from(max.x) * pixels_per_point);
+            height = height.min(f64::from(max.y) * pixels_per_point);
+        }
+        if let Some(min) = min_points {
+            width = width.max(f64::from(min.x) * pixels_per_point);
+            height = height.max(f64::from(min.y) * pixels_per_point);
+        }
+        Some(if is_wayland {
+            winit::dpi::LogicalSize::new(width, height).into()
+        } else {
+            PhysicalSize::new(width, height).into()
+        })
+    }
+}
+
+/// Return the last visibility command, the last requested visibility, or the native visibility.
+pub fn replacement_window_visibility<'a>(
+    requested_visible: Option<bool>,
+    window_visible: Option<bool>,
+    commands: impl IntoIterator<Item = &'a ViewportCommand>,
+) -> Option<bool> {
+    let commanded = commands
+        .into_iter()
+        .filter_map(|command| match command {
+            ViewportCommand::Visible(visible) => Some(*visible),
+            _ => None,
+        })
+        .last();
+    commanded.or(requested_visible).or(window_visible)
+}
+
+/// Return the visibility for a recreated viewport, including queued commands.
+pub fn recreated_window_visibility<'a>(
+    requested_visible: Option<bool>,
+    window_visible: Option<bool>,
+    show_after_first_paint: bool,
+    commands: impl IntoIterator<Item = &'a ViewportCommand>,
+) -> Option<bool> {
+    replacement_window_visibility(
+        window_visible.filter(|_| !show_after_first_paint),
+        requested_visible,
+        commands,
+    )
+}
+
+/// Return whether `commands` maximize, minimize or fullscreen the window, or undo one of these.
+pub fn has_window_state_command(commands: &[ViewportCommand]) -> bool {
+    commands.iter().any(is_window_state_command)
+}
+
+fn is_window_state_command(command: &ViewportCommand) -> bool {
+    matches!(
+        command,
+        ViewportCommand::Maximized(_)
+            | ViewportCommand::Minimized(_)
+            | ViewportCommand::Fullscreen(_)
+    )
+}
+
+/// Remove and return size and position commands in their original order.
+///
+/// Commands after a maximize, minimize or fullscreen command stay in `commands`, so they still
+/// run after it.
+pub fn take_window_positioning_commands(
+    commands: &mut Vec<ViewportCommand>,
+) -> Vec<ViewportCommand> {
+    let mut positioning = Vec::new();
+    let mut after_state_change = false;
+    commands.retain(|command| {
+        after_state_change |= is_window_state_command(command);
+        if !after_state_change
+            && matches!(
+                command,
+                ViewportCommand::OuterPosition(_)
+                    | ViewportCommand::InnerSize(_)
+                    | ViewportCommand::MinInnerSize(_)
+                    | ViewportCommand::MaxInnerSize(_)
+            )
+        {
+            positioning.push(command.clone());
+            false
+        } else {
+            true
+        }
+    });
+    positioning
+}
+
+/// The builder's maximum inner size as a window limit: a maximum that is unbounded on both axes means no maximum,
+/// as for [`ViewportCommand::MaxInnerSize`]. A maximum with one finite axis keeps it.
+fn max_inner_size_limit(size: Option<Vec2>) -> Option<Vec2> {
+    size.filter(|size| size.x.is_finite() || size.y.is_finite())
+}
+
+/// What a window event does to pending [`RecreatedWindowBounds`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingStep {
+    Keep,
+    Apply,
+    Discard,
+}
+
+#[cfg(test)]
+mod recreated_window_bounds_tests {
+    use super::{
+        PendingSizeLimits, PhysicalPosition, PhysicalSize, RecreatedWindowBounds as Bounds,
+        SizeLimit,
+    };
+
+    #[test]
+    fn x11_creation_attributes_use_the_retained_position() {
+        let position = PhysicalPosition::new(2100, -50);
+        let mut bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(position),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        let builder_position = PhysicalPosition::new(20, 30);
+        let attributes = winit::window::Window::default_attributes();
+        let x11 = bounds.with_creation_position(attributes.clone(), true);
+        assert_eq!(x11.position, Some(position.into()));
+        let other = bounds.with_creation_position(attributes, false);
+        assert_eq!(other.position, None);
+        let attributes =
+            winit::window::Window::default_attributes().with_position(builder_position);
+        let x11 = bounds.with_creation_position(attributes.clone(), true);
+        assert_eq!(x11.position, Some(position.into()));
+        bounds.retain_unchanged_geometry(
+            None,
+            None,
+            &egui::ViewportBuilder::default().with_position(egui::pos2(20.0, 30.0)),
+        );
+        let x11 = bounds.with_creation_position(attributes, true);
+        assert_eq!(x11.position, Some(builder_position.into()));
+    }
+
+    #[test]
+    fn pending_bounds_survive_intermediate_scales_until_a_later_move() {
+        use super::PendingStep;
+        let mut bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        let elsewhere = Some(PhysicalPosition::new(20, 30));
+        assert_eq!(bounds.pending_step(None, elsewhere), PendingStep::Keep);
+        assert_eq!(bounds.pending_step(Some(1.5), None), PendingStep::Keep);
+        assert_eq!(bounds.pending_step(Some(1.25), None), PendingStep::Keep);
+        assert_eq!(bounds.pending_step(None, None), PendingStep::Keep);
+        let saved_position = bounds.outer_position;
+        assert_eq!(bounds.pending_step(None, saved_position), PendingStep::Keep);
+        let mut moved = bounds;
+        assert_eq!(moved.pending_step(None, elsewhere), PendingStep::Discard);
+        assert_eq!(bounds.pending_step(Some(2.0), None), PendingStep::Apply);
+    }
+
+    #[test]
+    fn pending_bounds_require_both_the_destination_and_scale() {
+        use super::PendingStep;
+        let original = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        let destination = original.outer_position;
+        let elsewhere = Some(PhysicalPosition::new(20, 30));
+
+        let mut bounds = original;
+        assert_eq!(bounds.pending_step(None, destination), PendingStep::Keep);
+        assert_eq!(
+            bounds.pending_step(Some(1.5), destination),
+            PendingStep::Keep
+        );
+        assert_eq!(bounds.pending_step(None, destination), PendingStep::Keep);
+        assert_eq!(
+            bounds.pending_step(Some(2.0), destination),
+            PendingStep::Apply
+        );
+
+        let mut bounds = original;
+        assert_eq!(bounds.pending_step(Some(1.5), elsewhere), PendingStep::Keep);
+        assert_eq!(bounds.pending_step(None, destination), PendingStep::Keep);
+        assert_eq!(
+            bounds.pending_step(Some(2.0), destination),
+            PendingStep::Apply
+        );
+
+        let mut bounds = original;
+        assert_eq!(bounds.pending_step(None, elsewhere), PendingStep::Keep);
+        assert_eq!(bounds.pending_step(Some(1.5), elsewhere), PendingStep::Keep);
+        assert_eq!(
+            bounds.pending_step(Some(2.0), elsewhere),
+            PendingStep::Discard
+        );
+        assert_eq!(bounds.pending_step(Some(2.0), None), PendingStep::Discard);
+    }
+
+    #[test]
+    fn pending_destination_allows_only_one_pixel_of_rounding() {
+        let bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        for dx in -2..=2 {
+            for dy in -2..=2 {
+                assert_eq!(
+                    bounds.at_destination(Some(PhysicalPosition::new(2100 + dx, -50 + dy))),
+                    (-1..=1).contains(&dx) && (-1..=1).contains(&dy)
+                );
+            }
+        }
+        assert!(!bounds.at_destination(None));
+        let bounds = Bounds {
+            outer_position: Some(PhysicalPosition::new(i32::MIN, i32::MAX)),
+            ..bounds
+        };
+        assert!(!bounds.at_destination(Some(PhysicalPosition::new(i32::MAX, i32::MIN))));
+        assert!(
+            !Bounds {
+                outer_position: None,
+                ..bounds
+            }
+            .at_destination(Some(PhysicalPosition::new(0, 0)))
+        );
+    }
+
+    #[test]
+    fn pending_bounds_use_the_latest_size_limits() {
+        use egui::{ViewportBuilder, ViewportCommand};
+        let bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        let mut pending = Some(bounds);
+        let builder = ViewportBuilder::default()
+            .with_min_inner_size([100.0, 100.0])
+            .with_max_inner_size([200.0, 200.0]);
+        let limits = |pending: &Option<Bounds>| {
+            pending
+                .map(|bounds| bounds.size_limits(&builder))
+                .unwrap_or_default()
+        };
+        Bounds::update_pending_bounds(
+            &mut pending,
+            &[
+                ViewportCommand::MinInnerSize(egui::vec2(300.0, 300.0)),
+                ViewportCommand::MaxInnerSize(egui::vec2(800.0, 800.0)),
+                ViewportCommand::MinInnerSize(egui::vec2(600.0, 100.0)),
+                ViewportCommand::MaxInnerSize(egui::vec2(2000.0, 200.0)),
+            ],
+        );
+        assert_eq!(
+            pending,
+            Some(Bounds {
+                size_limits: PendingSizeLimits {
+                    min_inner_size: SizeLimit::Set(Some(egui::vec2(600.0, 100.0))),
+                    max_inner_size: SizeLimit::Set(Some(egui::vec2(2000.0, 200.0))),
+                },
+                ..bounds
+            })
+        );
+        let (min, max) = limits(&pending);
+        assert_eq!(min, Some(egui::vec2(600.0, 100.0)));
+        assert_eq!(max, Some(egui::vec2(2000.0, 200.0)));
+        assert_eq!(
+            bounds.target_size(2.0, 1.0, min, max, false),
+            Some(PhysicalSize::new(1200.0, 400.0).into())
+        );
+        Bounds::update_pending_bounds(
+            &mut pending,
+            &[
+                ViewportCommand::MinInnerSize(egui::Vec2::ZERO),
+                ViewportCommand::MaxInnerSize(egui::Vec2::INFINITY),
+            ],
+        );
+        assert_eq!(
+            pending.map(|bounds| bounds.size_limits),
+            Some(PendingSizeLimits {
+                min_inner_size: SizeLimit::Set(None),
+                max_inner_size: SizeLimit::Set(None),
+            })
+        );
+        let (min, max) = limits(&pending);
+        assert_eq!(
+            bounds.target_size(2.0, 1.0, min, max, false),
+            Some(PhysicalSize::new(1000.0, 600.0).into())
+        );
+        Bounds::update_pending_bounds(
+            &mut pending,
+            &[ViewportCommand::InnerSize(egui::vec2(400.0, 300.0))],
+        );
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn pending_size_limits_override_the_builder() {
+        use egui::{ViewportBuilder, ViewportCommand};
+        let mut pending = Some(Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        });
+        let builder = ViewportBuilder::default()
+            .with_min_inner_size([100.0, 100.0])
+            .with_max_inner_size([200.0, 200.0]);
+        let bounds = pending.unwrap_or_else(|| panic!("pending bounds"));
+        assert_eq!(
+            bounds.size_limits(&builder),
+            (
+                Some(egui::vec2(100.0, 100.0)),
+                Some(egui::vec2(200.0, 200.0))
+            )
+        );
+        Bounds::update_pending_bounds(
+            &mut pending,
+            &[ViewportCommand::MaxInnerSize(egui::vec2(800.0, 800.0))],
+        );
+        let bounds = pending.unwrap_or_else(|| panic!("pending bounds"));
+        assert_eq!(
+            bounds.size_limits(&builder),
+            (
+                Some(egui::vec2(100.0, 100.0)),
+                Some(egui::vec2(800.0, 800.0))
+            )
+        );
+        Bounds::update_pending_bounds(
+            &mut pending,
+            &[ViewportCommand::MinInnerSize(egui::Vec2::ZERO)],
+        );
+        let bounds = pending.unwrap_or_else(|| panic!("pending bounds"));
+        assert_eq!(
+            bounds.size_limits(&builder),
+            (None, Some(egui::vec2(800.0, 800.0)))
+        );
+        assert_eq!(builder.min_inner_size, Some(egui::vec2(100.0, 100.0)));
+        assert_eq!(builder.max_inner_size, Some(egui::vec2(200.0, 200.0)));
+    }
+
+    #[test]
+    fn positioning_commands_stay_after_a_window_state_command() {
+        use super::take_window_positioning_commands;
+        use egui::ViewportCommand::{Fullscreen, Maximized, Minimized, OuterPosition, Visible};
+        let position = OuterPosition(egui::pos2(2100.0, -50.0));
+        for state in [Maximized(true), Fullscreen(true), Minimized(true)] {
+            let mut commands = vec![Visible(true), state.clone(), position.clone()];
+            assert!(take_window_positioning_commands(&mut commands).is_empty());
+            assert_eq!(commands, vec![Visible(true), state, position.clone()]);
+        }
+    }
+
+    #[test]
+    fn recreation_preserves_native_visibility_after_first_paint() {
+        use super::recreated_window_visibility as visibility;
+        use egui::ViewportCommand::Visible;
+        for requested in [false, true] {
+            for native in [false, true] {
+                assert_eq!(
+                    visibility(Some(requested), Some(native), false, &[]),
+                    Some(native)
+                );
+                assert_eq!(
+                    visibility(Some(requested), Some(native), true, &[]),
+                    Some(requested)
+                );
+                assert_eq!(
+                    visibility(
+                        Some(requested),
+                        Some(native),
+                        false,
+                        &[Visible(true), Visible(false)],
+                    ),
+                    Some(false)
+                );
+                assert_eq!(
+                    visibility(
+                        Some(requested),
+                        Some(native),
+                        false,
+                        &[Visible(false), Visible(true)],
+                    ),
+                    Some(true)
+                );
+            }
+            assert_eq!(
+                visibility(Some(requested), None, false, &[]),
+                Some(requested)
+            );
+        }
+        assert_eq!(visibility(None, None, false, &[]), None);
+    }
+
+    #[test]
+    fn positioning_commands_keep_their_order_before_first_show() {
+        use super::take_window_positioning_commands;
+        use egui::ViewportCommand::{
+            InnerSize, MaxInnerSize, MinInnerSize, OuterPosition, Visible,
+        };
+        let position = OuterPosition(egui::pos2(2100.0, -50.0));
+        let size = InnerSize(egui::vec2(400.0, 300.0));
+        let min = MinInnerSize(egui::vec2(200.0, 100.0));
+        let max = MaxInnerSize(egui::vec2(800.0, 600.0));
+        let mut deferred = vec![Visible(false), position.clone(), min.clone()];
+        let mut current = vec![max.clone(), Visible(true), size.clone(), position.clone()];
+        let mut positioning = take_window_positioning_commands(&mut deferred);
+        positioning.extend(take_window_positioning_commands(&mut current));
+        assert_eq!(
+            positioning,
+            vec![position.clone(), min, max, size, position]
+        );
+        assert_eq!(deferred, vec![Visible(false)]);
+        assert_eq!(current, vec![Visible(true)]);
+        assert!(take_window_positioning_commands(&mut current).is_empty());
+        assert!(take_window_positioning_commands(&mut Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_replacement_keeps_the_old_windows_visibility() {
+        use super::replacement_window_visibility as replacement_visibility;
+        use egui::ViewportCommand::{InnerSize, Visible};
+        assert_eq!(
+            replacement_visibility(Some(true), Some(false), &[]),
+            Some(true)
+        );
+        assert_eq!(replacement_visibility(None, Some(false), &[]), Some(false));
+        assert_eq!(replacement_visibility(Some(false), None, &[]), Some(false));
+        assert_eq!(
+            replacement_visibility(Some(false), Some(true), &[]),
+            Some(false)
+        );
+        assert_eq!(replacement_visibility(None, None, &[]), None);
+        let hide = [
+            Visible(true),
+            InnerSize(egui::vec2(1.0, 1.0)),
+            Visible(false),
+        ];
+        assert_eq!(
+            replacement_visibility(Some(true), Some(true), &hide),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn the_last_queued_visibility_command_controls_first_paint() {
+        use super::replacement_window_visibility as replacement_visibility;
+        use egui::ViewportCommand::Visible;
+
+        let deferred = [Visible(true), Visible(false)];
+        assert_eq!(
+            replacement_visibility(Some(true), None, &deferred),
+            Some(false)
+        );
+        let show = [Visible(false), Visible(true)];
+        assert_eq!(
+            replacement_visibility(Some(false), None, core::iter::chain(&deferred, &show)),
+            Some(true)
+        );
+        assert_eq!(
+            replacement_visibility(Some(true), None, core::iter::chain(&show, &deferred)),
+            Some(false)
+        );
+        let requested = replacement_visibility(Some(false), None, &show);
+        assert_eq!(
+            replacement_visibility(requested, Some(false), &[]),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn an_unbounded_maximum_is_no_window_limit() {
+        use super::max_inner_size_limit;
+        assert_eq!(max_inner_size_limit(None), None);
+        assert_eq!(max_inner_size_limit(Some(egui::Vec2::INFINITY)), None);
+        let wide = egui::vec2(f32::INFINITY, 400.0);
+        assert_eq!(max_inner_size_limit(Some(wide)), Some(wide));
+        let max = egui::vec2(800.0, 400.0);
+        assert_eq!(max_inner_size_limit(Some(max)), Some(max));
+    }
+
+    #[test]
+    fn a_new_resize_cancels_pending_restoration() {
+        let bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        assert!(bounds.waits_for_scale(1.0, true));
+        let mut pending = Some(bounds);
+        Bounds::cancel_pending_resize(&mut pending, &[]);
+        assert_eq!(pending, Some(bounds));
+        Bounds::cancel_pending_resize(&mut pending, &[egui::ViewportCommand::Visible(true)]);
+        assert_eq!(pending, Some(bounds));
+        let commands = [
+            egui::ViewportCommand::Visible(true),
+            egui::ViewportCommand::InnerSize(egui::vec2(400.0, 300.0)),
+        ];
+        Bounds::cancel_pending_resize(&mut pending, &commands);
+        assert_eq!(pending, None);
+        Bounds::cancel_pending_resize(&mut pending, &commands);
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn only_a_normal_window_passes_its_bounds_on() {
+        let size = PhysicalSize::new(1000, 600);
+        let position = Some(PhysicalPosition::new(2100, -50));
+        assert_eq!(
+            Bounds::from_state(Some(false), false, false, size, position, 1.5),
+            Some(Bounds {
+                inner_size: Some(size),
+                outer_position: position,
+                scale_factor: 1.5,
+                scale_changed: false,
+                destination_reached: false,
+                size_limits: PendingSizeLimits::default(),
+            })
+        );
+        assert_eq!(
+            Bounds::from_state(None, false, false, size, None, 1.0),
+            Some(Bounds {
+                inner_size: Some(size),
+                outer_position: None,
+                scale_factor: 1.0,
+                scale_changed: false,
+                destination_reached: false,
+                size_limits: PendingSizeLimits::default(),
+            })
+        );
+        let minimized = Bounds::from_state(Some(true), false, false, size, position, 1.0);
+        assert_eq!(minimized, None);
+        let maximized = Bounds::from_state(Some(false), true, false, size, position, 1.0);
+        assert_eq!(maximized, None);
+        let fullscreen = Bounds::from_state(Some(false), false, true, size, position, 1.0);
+        assert_eq!(fullscreen, None);
+        let no_scale = Bounds::from_state(Some(false), false, false, size, position, 0.0);
+        assert_eq!(no_scale, None);
+        let empty = PhysicalSize::new(0, 600);
+        let empty = Bounds::from_state(Some(false), false, false, empty, position, 1.0);
+        assert_eq!(empty, None);
+    }
+
+    #[test]
+    fn the_replacement_size_stays_within_the_builder_limits() {
+        let bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: None,
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        let same = if cfg!(target_os = "macos") {
+            PhysicalSize::new(500.0, 300.0)
+        } else {
+            PhysicalSize::new(1000.0, 600.0)
+        };
+        assert_eq!(
+            bounds.target_size(1.0, 1.0, None, None, false),
+            Some(same.into())
+        );
+        let min = Some(egui::vec2(800.0, 100.0));
+        let max = Some(egui::vec2(2000.0, 400.0));
+        let clamped = if cfg!(target_os = "macos") {
+            PhysicalSize::new(800.0, 300.0)
+        } else {
+            PhysicalSize::new(1000.0, 400.0)
+        };
+        assert_eq!(
+            bounds.target_size(1.0, 1.0, min, max, false),
+            Some(clamped.into())
+        );
+        let zoomed_height = if cfg!(target_os = "macos") {
+            300.0
+        } else {
+            600.0
+        };
+        assert_eq!(
+            bounds.target_size(1.0, 2.0, min, max, false),
+            Some(PhysicalSize::new(1600.0, zoomed_height).into())
+        );
+        assert_eq!(
+            bounds.target_size(2.0, 1.0, min, max, false),
+            Some(PhysicalSize::new(1600.0, 600.0).into())
+        );
+    }
+
+    #[test]
+    fn x11_waits_for_the_saved_positions_scale_before_restoring_size() {
+        for (initial_scale, destination_scale) in [(1.0, 2.0), (2.0, 1.0)] {
+            let bounds = Bounds {
+                inner_size: Some(PhysicalSize::new(1000, 600)),
+                outer_position: Some(PhysicalPosition::new(2100, -50)),
+                scale_factor: destination_scale,
+                scale_changed: false,
+                destination_reached: false,
+                size_limits: PendingSizeLimits::default(),
+            };
+            assert!(bounds.waits_for_scale(initial_scale, true));
+            assert!(!bounds.waits_for_scale(destination_scale, true));
+            assert_eq!(
+                bounds.target_size(
+                    destination_scale,
+                    1.0,
+                    Some(egui::vec2(600.0, 100.0)),
+                    Some(egui::vec2(2000.0, 400.0)),
+                    false,
+                ),
+                Some(
+                    PhysicalSize::new(
+                        1000.0_f64.max(600.0 * destination_scale),
+                        600.0_f64.min(400.0 * destination_scale),
+                    )
+                    .into()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn only_x11_moves_to_a_different_scale_defer_restoration() {
+        let mut bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        assert!(!bounds.waits_for_scale(1.0, false));
+        assert!(!bounds.waits_for_scale(2.0, true));
+        bounds.inner_size = None;
+        assert!(bounds.waits_for_scale(1.0, true));
+        bounds.outer_position = None;
+        assert!(!bounds.waits_for_scale(1.0, true));
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_types, reason = "the expected sizes are logical")]
+    fn wayland_keeps_logical_size_before_the_output_scale_is_known() {
+        let bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(800, 600)),
+            outer_position: None,
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        let logical_size = Some(winit::dpi::LogicalSize::new(400.0, 300.0).into());
+        assert_eq!(bounds.target_size(1.0, 1.0, None, None, true), logical_size);
+        assert_eq!(bounds.target_size(2.0, 1.0, None, None, true), logical_size);
+        let min = Some(egui::vec2(250.0, 100.0));
+        let max = Some(egui::vec2(600.0, 125.0));
+        assert_eq!(
+            bounds.target_size(1.0, 2.0, min, max, true),
+            Some(winit::dpi::LogicalSize::new(500.0, 250.0).into())
+        );
+    }
+
+    #[test]
+    fn changed_builder_geometry_is_not_restored() {
+        let position = Some(egui::pos2(20.0, 30.0));
+        let inner_size = Some(egui::vec2(400.0, 300.0));
+        let original = Bounds {
+            inner_size: Some(PhysicalSize::new(800, 600)),
+            outer_position: Some(PhysicalPosition::new(40, 60)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        for position_changed in [false, true] {
+            for size_changed in [false, true] {
+                let mut builder = egui::ViewportBuilder {
+                    position,
+                    inner_size,
+                    ..Default::default()
+                };
+                let patch = egui::ViewportBuilder {
+                    position: position_changed.then_some(egui::pos2(100.0, 150.0)),
+                    inner_size: size_changed.then_some(egui::vec2(500.0, 350.0)),
+                    active: Some(true),
+                    ..Default::default()
+                };
+                let (_, recreate) = builder.patch(patch);
+                assert!(recreate);
+                let mut bounds = original;
+                bounds.retain_unchanged_geometry(position, inner_size, &builder);
+                assert_eq!(bounds.outer_position.is_none(), position_changed);
+                assert_eq!(bounds.inner_size.is_none(), size_changed);
+                let target_size = bounds.target_size(1.0, 1.0, None, None, false);
+                assert_eq!(target_size.is_none(), size_changed);
+            }
+        }
+    }
+}
+
 /// Update the given viewport info with the current state of the window.
 ///
 /// Call before [`State::take_egui_input`].
@@ -4931,6 +6020,7 @@ pub fn create_winit_window_attributes_with_startup_notify(
         // Windows:
         drag_and_drop: _drag_and_drop,
         taskbar: _taskbar,
+        tool_window: _tool_window,
 
         // wayland:
         app_id: _app_id,
@@ -5006,7 +6096,7 @@ pub fn create_winit_window_attributes_with_startup_notify(
                 .with_min_inner_size(LogicalSize::new(zoom_factor * size.x, zoom_factor * size.y));
         }
 
-        if let Some(size) = max_inner_size {
+        if let Some(size) = max_inner_size_limit(max_inner_size) {
             window_attributes = window_attributes
                 .with_max_inner_size(LogicalSize::new(zoom_factor * size.x, zoom_factor * size.y));
         }
@@ -5107,6 +6197,9 @@ pub fn create_winit_window_attributes_with_startup_notify(
         if let Some(show) = _taskbar {
             window_attributes = window_attributes.with_skip_taskbar(!show);
         }
+        if let Some(tool_window) = _tool_window {
+            window_attributes = window_attributes.with_tool_window(tool_window);
+        }
 
         // don't request the undecorated-window drop shadow in fullscreen (#8399)
         let want_undecorated_shadow = !decorations.unwrap_or(true) && !fullscreen.unwrap_or(false);
@@ -5179,11 +6272,13 @@ pub fn apply_viewport_builder_to_window(
                 pixels_per_point * size.y,
             )));
         }
-        if let Some(size) = builder.max_inner_size {
+        if let Some(size) = max_inner_size_limit(builder.max_inner_size) {
             window.set_max_inner_size(Some(PhysicalSize::new(
                 pixels_per_point * size.x,
                 pixels_per_point * size.y,
             )));
+        } else if builder.max_inner_size.is_some() {
+            window.set_max_inner_size(None::<PhysicalSize<u32>>);
         }
         if let Some(pos) = builder.position {
             let pos = PhysicalPosition::new(pixels_per_point * pos.x, pixels_per_point * pos.y);
