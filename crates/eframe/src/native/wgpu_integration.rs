@@ -78,6 +78,7 @@ pub struct SharedState {
     egui_ctx: egui::Context,
     viewports: Viewports,
     painter: egui_wgpu::winit::Painter,
+
     /// Textures belong to the shared painter, not a viewport. Keep updates in generation order
     /// so an immediate viewport applies a hidden parent's resize before later partial updates.
     pending_deltas: TexturesDelta,
