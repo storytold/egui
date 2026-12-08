@@ -1,0 +1,26 @@
+name: egui clipboard Linux QA
+on:
+  push:
+    branches: ['qa/egui-103-linux-830591d7']
+permissions:
+  contents: read
+jobs:
+  clipboard-linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 830591d74eadd0ef0185fd93c7df849acc1203c7
+          persist-credentials: false
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = 830591d74eadd0ef0185fd93c7df849acc1203c7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
+      - name: Run clipboard regressions with Linux Wayland support
+        run: cargo test --locked -p egui-winit --all-features --lib paste
