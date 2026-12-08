@@ -240,6 +240,10 @@ pub struct Renderer {
     index_buffer: SlicedBuffer,
     vertex_buffer: SlicedBuffer,
 
+    /// Set by [`Self::update_buffers`] when the mesh data could not be uploaded
+    /// (e.g. the device is lost or out of memory), so [`Self::render`] skips the meshes.
+    mesh_upload_failed: bool,
+
     uniform_buffer: wgpu::Buffer,
     previous_uniform_buffer_content: UniformBuffer,
     uniform_bind_group: wgpu::BindGroup,
@@ -479,6 +483,7 @@ impl Renderer {
                 slices: Vec::with_capacity(64),
                 capacity: INDEX_BUFFER_START_CAPACITY,
             },
+            mesh_upload_failed: false,
             uniform_buffer,
             // Buffers on wgpu are zero initialized, so this is indeed its current state!
             previous_uniform_buffer_content: UniformBuffer::zeroed(),
@@ -526,6 +531,10 @@ impl Renderer {
             primitive,
         } in paint_jobs
         {
+            if self.mesh_upload_failed && matches!(primitive, Primitive::Mesh(_)) {
+                continue;
+            }
+
             if needs_reset {
                 render_pass.set_viewport(
                     0.0,
@@ -1027,93 +1036,103 @@ impl Renderer {
             })
         };
 
-        if index_count > 0 {
-            profiling::scope!("indices", index_count.to_string().as_str());
+        self.mesh_upload_failed = false;
+        'upload: {
+            if index_count > 0 {
+                profiling::scope!("indices", index_count.to_string().as_str());
 
-            self.index_buffer.slices.clear();
+                self.index_buffer.slices.clear();
 
-            let required_index_buffer_size = (core::mem::size_of::<u32>() * index_count) as u64;
-            if self.index_buffer.capacity < required_index_buffer_size {
-                // Resize index buffer if needed.
-                self.index_buffer.capacity =
-                    (self.index_buffer.capacity * 2).at_least(required_index_buffer_size);
-                self.index_buffer.buffer = create_index_buffer(device, self.index_buffer.capacity);
-            }
+                let required_index_buffer_size = (core::mem::size_of::<u32>() * index_count) as u64;
+                if self.index_buffer.capacity < required_index_buffer_size {
+                    // Resize index buffer if needed.
+                    self.index_buffer.capacity =
+                        (self.index_buffer.capacity * 2).at_least(required_index_buffer_size);
+                    self.index_buffer.buffer =
+                        create_index_buffer(device, self.index_buffer.capacity);
+                }
 
-            let index_buffer_staging = queue.write_buffer_with(
-                &self.index_buffer.buffer,
-                0,
-                #[expect(clippy::unwrap_used)] // Checked above
-                NonZeroU64::new(required_index_buffer_size).unwrap(),
-            );
-
-            let Some(mut index_buffer_staging) = index_buffer_staging else {
-                panic!(
-                    "Failed to create staging buffer for index data. Index count: {index_count}. Required index buffer size: {required_index_buffer_size}. Actual size {} and capacity: {} (bytes)",
-                    self.index_buffer.buffer.size(),
-                    self.index_buffer.capacity
+                let index_buffer_staging = queue.write_buffer_with(
+                    &self.index_buffer.buffer,
+                    0,
+                    #[expect(clippy::unwrap_used)] // Checked above
+                    NonZeroU64::new(required_index_buffer_size).unwrap(),
                 );
-            };
 
-            let mut index_offset = 0;
-            for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
-                match primitive {
-                    Primitive::Mesh(mesh) => {
-                        let size = mesh.indices.len() * core::mem::size_of::<u32>();
-                        let slice = index_offset..(size + index_offset);
-                        index_buffer_staging
-                            .slice(slice.clone())
-                            .copy_from_slice(bytemuck::cast_slice(&mesh.indices));
-                        self.index_buffer.slices.push(slice);
-                        index_offset += size;
+                let Some(mut index_buffer_staging) = index_buffer_staging else {
+                    // The buffer is invalid, e.g. because the device is lost or out of memory.
+                    log::error!(
+                        "Failed to create staging buffer for index data. Index count: {index_count}. Required index buffer size: {required_index_buffer_size}. Actual size {} and capacity: {} (bytes)",
+                        self.index_buffer.buffer.size(),
+                        self.index_buffer.capacity
+                    );
+                    self.mesh_upload_failed = true;
+                    break 'upload;
+                };
+
+                let mut index_offset = 0;
+                for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
+                    match primitive {
+                        Primitive::Mesh(mesh) => {
+                            let size = mesh.indices.len() * core::mem::size_of::<u32>();
+                            let slice = index_offset..(size + index_offset);
+                            index_buffer_staging
+                                .slice(slice.clone())
+                                .copy_from_slice(bytemuck::cast_slice(&mesh.indices));
+                            self.index_buffer.slices.push(slice);
+                            index_offset += size;
+                        }
+                        Primitive::Callback(_) => {}
                     }
-                    Primitive::Callback(_) => {}
                 }
             }
-        }
-        if vertex_count > 0 {
-            profiling::scope!("vertices", vertex_count.to_string().as_str());
+            if vertex_count > 0 {
+                profiling::scope!("vertices", vertex_count.to_string().as_str());
 
-            self.vertex_buffer.slices.clear();
+                self.vertex_buffer.slices.clear();
 
-            let required_vertex_buffer_size =
-                (core::mem::size_of::<Vertex>() * vertex_count) as u64;
-            if self.vertex_buffer.capacity < required_vertex_buffer_size {
-                // Resize vertex buffer if needed.
-                self.vertex_buffer.capacity =
-                    (self.vertex_buffer.capacity * 2).at_least(required_vertex_buffer_size);
-                self.vertex_buffer.buffer =
-                    create_vertex_buffer(device, self.vertex_buffer.capacity);
-            }
+                let required_vertex_buffer_size =
+                    (core::mem::size_of::<Vertex>() * vertex_count) as u64;
+                if self.vertex_buffer.capacity < required_vertex_buffer_size {
+                    // Resize vertex buffer if needed.
+                    self.vertex_buffer.capacity =
+                        (self.vertex_buffer.capacity * 2).at_least(required_vertex_buffer_size);
+                    self.vertex_buffer.buffer =
+                        create_vertex_buffer(device, self.vertex_buffer.capacity);
+                }
 
-            let vertex_buffer_staging = queue.write_buffer_with(
-                &self.vertex_buffer.buffer,
-                0,
-                #[expect(clippy::unwrap_used)] // Checked above
-                NonZeroU64::new(required_vertex_buffer_size).unwrap(),
-            );
-
-            let Some(mut vertex_buffer_staging) = vertex_buffer_staging else {
-                panic!(
-                    "Failed to create staging buffer for vertex data. Vertex count: {vertex_count}. Required vertex buffer size: {required_vertex_buffer_size}. Actual size {} and capacity: {} (bytes)",
-                    self.vertex_buffer.buffer.size(),
-                    self.vertex_buffer.capacity
+                let vertex_buffer_staging = queue.write_buffer_with(
+                    &self.vertex_buffer.buffer,
+                    0,
+                    #[expect(clippy::unwrap_used)] // Checked above
+                    NonZeroU64::new(required_vertex_buffer_size).unwrap(),
                 );
-            };
 
-            let mut vertex_offset = 0;
-            for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
-                match primitive {
-                    Primitive::Mesh(mesh) => {
-                        let size = mesh.vertices.len() * core::mem::size_of::<Vertex>();
-                        let slice = vertex_offset..(size + vertex_offset);
-                        vertex_buffer_staging
-                            .slice(slice.clone())
-                            .copy_from_slice(bytemuck::cast_slice(&mesh.vertices));
-                        self.vertex_buffer.slices.push(slice);
-                        vertex_offset += size;
+                let Some(mut vertex_buffer_staging) = vertex_buffer_staging else {
+                    // The buffer is invalid, e.g. because the device is lost or out of memory.
+                    log::error!(
+                        "Failed to create staging buffer for vertex data. Vertex count: {vertex_count}. Required vertex buffer size: {required_vertex_buffer_size}. Actual size {} and capacity: {} (bytes)",
+                        self.vertex_buffer.buffer.size(),
+                        self.vertex_buffer.capacity
+                    );
+                    self.mesh_upload_failed = true;
+                    break 'upload;
+                };
+
+                let mut vertex_offset = 0;
+                for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
+                    match primitive {
+                        Primitive::Mesh(mesh) => {
+                            let size = mesh.vertices.len() * core::mem::size_of::<Vertex>();
+                            let slice = vertex_offset..(size + vertex_offset);
+                            vertex_buffer_staging
+                                .slice(slice.clone())
+                                .copy_from_slice(bytemuck::cast_slice(&mesh.vertices));
+                            self.vertex_buffer.slices.push(slice);
+                            vertex_offset += size;
+                        }
+                        Primitive::Callback(_) => {}
                     }
-                    Primitive::Callback(_) => {}
                 }
             }
         }
@@ -1307,3 +1326,88 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Renderer>();
 };
+
+#[cfg(test)]
+mod tests {
+    use epaint::{ClippedPrimitive, Color32, Mesh, Pos2, Primitive, Rect, TextureId};
+
+    use super::{Renderer, RendererOptions, ScreenDescriptor};
+
+    fn noop_device() -> (wgpu::Device, wgpu::Queue) {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions::enabled(),
+                ..Default::default()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .expect("the noop backend has an adapter");
+        pollster::block_on(adapter.request_device(&Default::default()))
+            .expect("the noop adapter creates a device")
+    }
+
+    fn one_mesh() -> Vec<ClippedPrimitive> {
+        let mut mesh = Mesh::with_texture(TextureId::default());
+        mesh.add_colored_rect(
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(10.0, 10.0)),
+            Color32::WHITE,
+        );
+        vec![ClippedPrimitive {
+            clip_rect: Rect::EVERYTHING,
+            primitive: Primitive::Mesh(mesh),
+        }]
+    }
+
+    /// A lost device makes `write_buffer_with` return `None`, as in storytold/texturecraft#1023.
+    #[test]
+    fn a_lost_device_skips_the_meshes_instead_of_panicking() {
+        let (device, queue) = noop_device();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = Renderer::new(&device, format, RendererOptions::default());
+        let screen = ScreenDescriptor {
+            size_in_pixels: [16, 16],
+            pixels_per_point: 1.0,
+        };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+
+        device.destroy();
+        device.poll(wgpu::PollType::Poll).ok();
+
+        let paint_jobs = one_mesh();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.update_buffers(&device, &queue, &mut encoder, &paint_jobs, &screen);
+        assert!(
+            renderer.mesh_upload_failed,
+            "the failed upload was not noticed"
+        );
+        let mut pass = encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations::default(),
+                })],
+                ..Default::default()
+            })
+            .forget_lifetime();
+        renderer.render(&mut pass, &paint_jobs, &screen);
+    }
+}
