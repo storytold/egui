@@ -1574,20 +1574,9 @@ impl State {
         }
 
         // Non-Wayland platforms retain their existing synchronous clipboard behavior.
-        if let Some(contents) = self.clipboard.get() {
-            let contents = contents.replace("\r\n", "\n");
-            if !contents.is_empty() {
-                self.egui_input.events.push(egui::Event::Paste(contents));
-            }
-        } else if let Some(image) = self.clipboard.get_image() {
-            // No usable text on the clipboard (e.g. an image was copied with
-            // mspaint/Snipping Tool, which never puts a text representation
-            // alongside it) — fall back to an image paste rather than doing
-            // nothing, mirroring `Event::Copy`/`OutputCommand::CopyImage`.
-            self.egui_input
-                .events
-                .push(egui::Event::PasteImage(std::sync::Arc::new(image)));
-        }
+        let text = self.clipboard.get();
+        let event = regular_paste_event(text, || self.clipboard.get_image());
+        self.egui_input.events.push(event);
     }
 
     /// Start a non-blocking PRIMARY paste for a middle-click on Wayland.
@@ -4911,6 +4900,26 @@ fn open_url_in_browser(_url: &str) {
     }
 }
 
+/// The one event a synchronous regular paste sends: the clipboard text, else its image (e.g. one
+/// copied with mspaint/Snipping Tool, which puts no text alongside it, mirroring
+/// `Event::Copy`/`OutputCommand::CopyImage`), else an empty [`egui::Event::Paste`].
+///
+/// The paste shortcut sends no key press, so without an event the app never learns of it: a file
+/// copied in Explorer (only a file list on the clipboard) left Ctrl+V doing nothing, while the
+/// app could read the files itself. `TextEdit` ignores an empty paste.
+fn regular_paste_event(
+    text: Option<String>,
+    image: impl FnOnce() -> Option<egui::ColorImage>,
+) -> egui::Event {
+    match text {
+        Some(text) => egui::Event::Paste(text.replace("\r\n", "\n")),
+        None => image().map_or_else(
+            || egui::Event::Paste(String::new()),
+            |image| egui::Event::PasteImage(std::sync::Arc::new(image)),
+        ),
+    }
+}
+
 /// Winit sends special keys (backspace, delete, F1, …) as characters.
 /// Ignore those.
 /// We also ignore '\r', '\n', '\t'.
@@ -6436,6 +6445,23 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paste_with_neither_text_nor_an_image_still_sends_a_paste() {
+        let event = regular_paste_event(None, || None);
+        assert!(matches!(event, egui::Event::Paste(text) if text.is_empty()));
+    }
+
+    #[test]
+    fn a_paste_prefers_text_then_the_image() {
+        let image = || Some(egui::ColorImage::filled([1, 1], egui::Color32::RED));
+        let text = regular_paste_event(Some("a\r\nb".to_owned()), image);
+        assert!(matches!(text, egui::Event::Paste(text) if text == "a\nb"));
+        assert!(matches!(
+            regular_paste_event(None, image),
+            egui::Event::PasteImage(_)
+        ));
+    }
 
     mod pointer_move_gate {
         use super::*;
