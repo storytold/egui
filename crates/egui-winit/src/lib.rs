@@ -1549,6 +1549,9 @@ impl State {
                     // regular offer (including `InvalidData` from a stale self-source) is a
                     // failed paste, never a synchronous arboard read on the event path.
                     self.record_clipboard_failure("regular paste request", &err.to_io_error());
+                    self.egui_input
+                        .events
+                        .extend(regular_paste_failure_event(err.kind()));
                 }
             }
             return;
@@ -1569,7 +1572,11 @@ impl State {
             // No winit clipboard means no validated asynchronous transport. Do not substitute a
             // blocking arboard/data-control read on the Wayland event path.
             self.clipboard_failures = self.clipboard_failures.wrapping_add(1);
-            log::warn!("winit Wayland clipboard is unavailable; ignoring paste request");
+            log::warn!("winit Wayland clipboard is unavailable; sending an empty paste");
+            // The app may still paste from its own clipboard: see `regular_paste_event`.
+            self.egui_input
+                .events
+                .push(egui::Event::Paste(String::new()));
             return;
         }
 
@@ -1645,16 +1652,17 @@ impl State {
         for outcome in outcomes {
             match outcome {
                 clipboard_bridge::PasteOutcome::Regular(Ok(text)) => {
-                    // A present empty text is a successful read. Preserve egui's existing
-                    // no-op-for-empty paste behavior without treating it as absent content.
+                    // A present empty text is a successful read; it is sent like the synchronous
+                    // path's empty paste, which `TextEdit` ignores.
                     let text = text.replace("\r\n", "\n");
-                    if !text.is_empty() {
-                        self.egui_input.events.push(egui::Event::Paste(text));
-                    }
+                    self.egui_input.events.push(egui::Event::Paste(text));
                 }
                 clipboard_bridge::PasteOutcome::Regular(Err(err)) => {
                     // No image fallback here: see `begin_regular_clipboard_paste`.
                     self.record_clipboard_failure("regular paste", &err.to_io_error());
+                    self.egui_input
+                        .events
+                        .extend(regular_paste_failure_event(err.kind()));
                 }
                 clipboard_bridge::PasteOutcome::RegularImage(decoded) => {
                     let clipboard_bridge::DecodedPasteImage {
@@ -4920,6 +4928,16 @@ fn regular_paste_event(
     }
 }
 
+/// The event a failed asynchronous (Wayland) regular paste sends: an empty [`egui::Event::Paste`]
+/// when the clipboard simply holds no text (no offer, only other types such as a copied file
+/// list, or a stale offer of our own), as [`regular_paste_event`] does; nothing when the transfer
+/// itself failed (interrupted by a focus or window change, timed out, busy, …).
+fn regular_paste_failure_event(kind: clipboard_bridge::PasteErrorKind) -> Option<egui::Event> {
+    use clipboard_bridge::PasteErrorKind as K;
+    matches!(kind, K::Absent | K::NotOffered | K::StaleSelfSource)
+        .then(|| egui::Event::Paste(String::new()))
+}
+
 /// Winit sends special keys (backspace, delete, F1, …) as characters.
 /// Ignore those.
 /// We also ignore '\r', '\n', '\t'.
@@ -6450,6 +6468,21 @@ mod tests {
     fn a_paste_with_neither_text_nor_an_image_still_sends_a_paste() {
         let event = regular_paste_event(None, || None);
         assert!(matches!(event, egui::Event::Paste(text) if text.is_empty()));
+    }
+
+    #[test]
+    fn a_wayland_paste_without_text_still_sends_a_paste_but_a_failed_transfer_does_not() {
+        use clipboard_bridge::PasteErrorKind as K;
+        for kind in [K::Absent, K::NotOffered, K::StaleSelfSource] {
+            let event = regular_paste_failure_event(kind);
+            assert!(
+                matches!(&event, Some(egui::Event::Paste(text)) if text.is_empty()),
+                "{kind:?}: {event:?}"
+            );
+        }
+        for kind in [K::Interrupted, K::TimedOut, K::Busy, K::Disconnected] {
+            assert!(regular_paste_failure_event(kind).is_none(), "{kind:?}");
+        }
     }
 
     #[test]
