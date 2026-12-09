@@ -13,6 +13,7 @@ mod hdr;
 
 struct SurfaceState {
     hdr: hdr::WindowHdr,
+    capture: Option<CaptureState>,
     surface: wgpu::Surface<'static>,
     // The window `surface` holds on to, if it holds one (not with `set_window_unsafe`).
     window: Option<Arc<winit::window::Window>>,
@@ -155,7 +156,6 @@ pub struct Painter {
     /// Set once the transparency warning has been logged, so a window that opens often
     /// (a tooltip) does not log it each time.
     warned_no_transparency: bool,
-    screen_capture_state: Option<CaptureState>,
 
     instance: wgpu::Instance,
     render_state: Option<RenderState>,
@@ -197,7 +197,6 @@ impl Painter {
             options,
             support_transparent_backbuffer,
             warned_no_transparency: false,
-            screen_capture_state: None,
 
             instance,
             render_state: None,
@@ -600,6 +599,7 @@ impl Painter {
             viewport_id,
             SurfaceState {
                 hdr: Default::default(),
+                capture: None,
                 surface,
                 window,
                 width: fit_width,
@@ -998,8 +998,8 @@ impl Painter {
                     return vsync_sec;
                 }
 
-                let capture_state = self
-                    .screen_capture_state
+                let capture_state = surface_state
+                    .capture
                     .get_or_insert_with(|| CaptureState::new(&render_state.device, size, format));
                 capture_state.update(&render_state.device, size);
                 capture_state.set_output(&render_state.queue, white, pq);
@@ -1078,14 +1078,14 @@ impl Painter {
                 &screen_descriptor,
             );
 
-            if capture && let Some(capture_state) = &mut self.screen_capture_state {
+            if capture && let Some(capture_state) = &mut surface_state.capture {
                 capture_buffer = Some(capture_state.copy_textures(
                     &render_state.device,
                     output_frame.as_ref(),
                     &mut encoder,
                 ));
             } else if transform_output
-                && let Some(state) = &self.screen_capture_state
+                && let Some(state) = &surface_state.capture
                 && let Some(output) = &output_frame
             {
                 state.present(&output.texture, &mut encoder);
@@ -1123,9 +1123,9 @@ impl Painter {
         }
 
         if let Some(capture_buffer) = capture_buffer
-            && let Some(screen_capture_state) = &mut self.screen_capture_state
+            && let Some(capture_state) = &mut surface_state.capture
         {
-            screen_capture_state.read_screen_rgba(capture_buffer, capture_data);
+            capture_state.read_screen_rgba(capture_buffer, capture_data);
         }
 
         if let Some(output_frame) = output_frame {
