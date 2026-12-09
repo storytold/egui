@@ -25,6 +25,12 @@ pub use winit;
 mod macos_scroll_momentum;
 
 pub mod clipboard;
+#[cfg(target_os = "windows")]
+mod clipboard_output;
+#[cfg(target_os = "windows")]
+pub use clipboard_output::{
+    WindowsClipboardOutput, WindowsClipboardPublication, WindowsClipboardPublisher,
+};
 mod clipboard_bridge;
 #[cfg(all(
     feature = "clipboard-image",
@@ -54,6 +60,8 @@ mod ime_reset;
     not(target_os = "redox"),
 ))]
 mod ime_surrounding;
+#[cfg(all(test, target_os = "windows"))]
+mod native_key_token_tests;
 mod output_selector;
 mod safe_area;
 mod window_settings;
@@ -111,6 +119,16 @@ pub struct EventResponse {
 
 // ----------------------------------------------------------------------------
 
+/// A token captured with a native key press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeKeyToken {
+    /// The position of the key press in [`egui::RawInput::events`].
+    pub event_index: usize,
+
+    /// The value returned by the capture callback.
+    pub token: u64,
+}
+
 /// Handles the integration between egui and a winit Window.
 ///
 /// Instantiate one of these per viewport/window.
@@ -121,6 +139,7 @@ pub struct State {
     viewport_id: ViewportId,
     start_time: web_time::Instant,
     egui_input: egui::RawInput,
+    native_key_tokens: Vec<NativeKeyToken>,
 
     /// The current modifier state.
     ///
@@ -143,6 +162,9 @@ pub struct State {
     current_custom_cursor: Option<(usize, CustomCursor)>,
 
     clipboard: clipboard::Clipboard,
+
+    #[cfg(target_os = "windows")]
+    clipboard_output_publisher: Option<std::sync::Arc<dyn WindowsClipboardPublisher>>,
 
     /// Pending asynchronous clipboard reads for this window.
     clipboard_paste: clipboard_bridge::PasteBridge,
@@ -569,6 +591,7 @@ impl State {
                 .unwrap_or_else(web_time::Instant::now),
             egui_ctx,
             egui_input,
+            native_key_tokens: Vec::new(),
             modifiers: egui::Modifiers::default(),
             held_keys: held_keys::HeldKeys::default(),
             pointer_pos_in_points: None,
@@ -577,6 +600,8 @@ impl State {
             current_custom_cursor: None,
 
             clipboard,
+            #[cfg(target_os = "windows")]
+            clipboard_output_publisher: None,
             clipboard_paste: clipboard_bridge::PasteBridge::new(viewport_id),
             #[cfg(all(
                 feature = "clipboard",
@@ -1768,6 +1793,24 @@ impl State {
         }
 
         let _ = origin;
+        #[cfg(target_os = "windows")]
+        {
+            let viewport = self.viewport_id;
+            let publisher = self.clipboard_output_publisher.as_deref();
+            let result = clipboard_output::publish_or_default(
+                text,
+                publisher.map(|publisher| {
+                    move |text: &String| {
+                        publisher.publish(_window, viewport, WindowsClipboardOutput::Text(text))
+                    }
+                }),
+                |text| self.clipboard.set_text(text),
+            );
+            if let (Some(publisher), Some(result)) = (publisher, result) {
+                publisher.publication_finished(viewport, result);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
         self.clipboard.set_text(text);
     }
 
@@ -1907,8 +1950,28 @@ impl State {
         }
 
         let _ = origin;
-        self.clipboard.set_image(&image);
-        drop(image);
+        #[cfg(target_os = "windows")]
+        {
+            let viewport = self.viewport_id;
+            let publisher = self.clipboard_output_publisher.as_deref();
+            let result = clipboard_output::publish_or_default(
+                image,
+                publisher.map(|publisher| {
+                    move |image: &egui::ColorImage| {
+                        publisher.publish(_window, viewport, WindowsClipboardOutput::Image(image))
+                    }
+                }),
+                |image| self.clipboard.set_image(&image),
+            );
+            if let (Some(publisher), Some(result)) = (publisher, result) {
+                publisher.publication_finished(viewport, result);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.clipboard.set_image(&image);
+            drop(image);
+        }
     }
 
     /// Put a selected settled selection on PRIMARY.
@@ -2041,6 +2104,17 @@ impl State {
         self.clipboard_shortcuts = enabled;
     }
 
+    /// Sets the publisher for this window's regular clipboard output on Windows.
+    ///
+    /// With `None` (the default), egui uses its existing clipboard writer.
+    #[cfg(target_os = "windows")]
+    pub fn set_windows_clipboard_publisher(
+        &mut self,
+        publisher: Option<std::sync::Arc<dyn WindowsClipboardPublisher>>,
+    ) {
+        self.clipboard_output_publisher = publisher;
+    }
+
     #[inline]
     pub fn egui_ctx(&self) -> &egui::Context {
         &self.egui_ctx
@@ -2057,6 +2131,7 @@ impl State {
     /// This is changed by [`Self::on_window_event`] and cleared by [`Self::take_egui_input`].
     #[inline]
     pub fn egui_input_mut(&mut self) -> &mut egui::RawInput {
+        self.native_key_tokens.clear();
         &mut self.egui_input
     }
 
@@ -2068,6 +2143,22 @@ impl State {
     /// Use [`update_viewport_info`] to update the info for each
     /// viewport.
     pub fn take_egui_input(&mut self, window: &Window) -> egui::RawInput {
+        self.native_key_tokens.clear();
+        self.take_input(window)
+    }
+
+    /// Takes the accumulated input and the tokens for its native key presses.
+    /// The tokens are indexed into the returned input. [`Self::egui_input_mut`] clears pending
+    /// tokens before a caller can edit the buffered events.
+    pub fn take_egui_input_with_key_tokens(
+        &mut self,
+        window: &Window,
+    ) -> (egui::RawInput, Vec<NativeKeyToken>) {
+        let input = self.take_input(window);
+        (input, core::mem::take(&mut self.native_key_tokens))
+    }
+
+    fn take_input(&mut self, window: &Window) -> egui::RawInput {
         profiling::function_scope!();
 
         // Completed clipboard reads are revalidated and emitted exactly once here, before the
@@ -2106,6 +2197,30 @@ impl State {
         self.ime_reset.drain_retired(&mut self.egui_input.events);
 
         self.egui_input.take()
+    }
+
+    /// Handles a window event and captures a token for each key press it adds to the input.
+    /// The callback runs before `on_window_event_with_key_capture` returns. Return `None` to
+    /// skip a key. Retrieve the tokens with [`Self::take_egui_input_with_key_tokens`].
+    pub fn on_window_event_with_key_capture(
+        &mut self,
+        window: &Window,
+        event: &winit::event::WindowEvent,
+        mut capture: impl FnMut(ViewportId, &egui::Event) -> Option<u64>,
+    ) -> EventResponse {
+        let first = self.egui_input.events.len();
+        let response = self.on_window_event(window, event);
+        if matches!(event, winit::event::WindowEvent::KeyboardInput { .. }) {
+            for (event_index, event) in self.egui_input.events.iter().enumerate().skip(first) {
+                if matches!(event, egui::Event::Key { pressed: true, .. })
+                    && let Some(token) = capture(self.viewport_id, event)
+                {
+                    self.native_key_tokens
+                        .push(NativeKeyToken { event_index, token });
+                }
+            }
+        }
+        response
     }
 
     /// Call this when there is a new event.
@@ -2156,7 +2271,7 @@ impl State {
                 // Once winit v0.31 has been released this can be reworked to get the safe area from
                 // `Window::safe_area`, and updated from a new event which is being discussed in
                 // https://github.com/rust-windowing/winit/issues/3911.
-                self.egui_input_mut().safe_area_insets = Some(safe_area::get_safe_area_insets());
+                self.egui_input.safe_area_insets = Some(safe_area::get_safe_area_insets());
             }
             _ => {}
         }

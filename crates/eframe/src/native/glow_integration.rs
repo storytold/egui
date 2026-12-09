@@ -896,7 +896,9 @@ impl GlowWinitRunning<'_> {
         }
         self.integration.pre_update();
         if mode == PassMode::LogicOnly {
-            let mut output = self.integration.update_logic_only(self.app.as_mut(), input);
+            let mut output =
+                self.integration
+                    .update_logic_only(self.app.as_mut(), input, Vec::new());
             if self.integration.should_close() {
                 return Ok(EventResult::CloseLogicalRoot);
             }
@@ -922,7 +924,9 @@ impl GlowWinitRunning<'_> {
             mut textures_delta,
             mut viewport_output,
             ..
-        } = self.integration.update(self.app.as_mut(), None, input);
+        } = self
+            .integration
+            .update(self.app.as_mut(), None, input, Vec::new());
         if self.integration.should_close() {
             textures_delta.clear();
             return Ok(EventResult::CloseLogicalRoot);
@@ -1006,7 +1010,7 @@ impl GlowWinitRunning<'_> {
             }
         }
 
-        let (raw_input, viewport_ui_cb, is_visible, show_ui) = {
+        let (raw_input, key_tokens, viewport_ui_cb, is_visible, show_ui) = {
             let mut glutin = self.glutin.borrow_mut();
             let egui_ctx = glutin.egui_ctx.clone();
             let Some(viewport) = glutin.viewports.get_mut(&viewport_id) else {
@@ -1028,7 +1032,7 @@ impl GlowWinitRunning<'_> {
             let Some(egui_winit) = viewport.egui_winit.as_mut() else {
                 return Ok(EventResult::Wait);
             };
-            let mut raw_input = egui_winit.take_egui_input(window);
+            let (mut raw_input, key_tokens) = egui_winit.take_egui_input_with_key_tokens(window);
             let viewport_ui_cb = viewport.viewport_ui_cb.clone();
 
             let show_ui = mode == PassMode::Full
@@ -1044,7 +1048,7 @@ impl GlowWinitRunning<'_> {
                 .map(|(id, viewport)| (*id, viewport.info.clone()))
                 .collect();
 
-            (raw_input, viewport_ui_cb, is_visible, show_ui)
+            (raw_input, key_tokens, viewport_ui_cb, is_visible, show_ui)
         };
 
         if !show_ui {
@@ -1059,7 +1063,7 @@ impl GlowWinitRunning<'_> {
                     viewport_commands,
                 } = self
                     .integration
-                    .update_logic_only(self.app.as_mut(), raw_input);
+                    .update_logic_only(self.app.as_mut(), raw_input, key_tokens);
 
                 let mut glutin = self.glutin.borrow_mut();
                 if let Some(viewport) = glutin.viewports.get_mut(&viewport_id) {
@@ -1151,9 +1155,12 @@ impl GlowWinitRunning<'_> {
         // The update function, which could call immediate viewports,
         // so make sure we don't hold any locks here required by the immediate viewports rendeer.
 
-        let full_output =
-            self.integration
-                .update(self.app.as_mut(), viewport_ui_cb.as_deref(), raw_input);
+        let full_output = self.integration.update(
+            self.app.as_mut(),
+            viewport_ui_cb.as_deref(),
+            raw_input,
+            key_tokens,
+        );
 
         // ------------------------------------------------------------
 
@@ -1985,6 +1992,8 @@ impl GlutinWindowContext {
             self.max_texture_side,
         );
         state.set_clipboard_shortcuts(self.clipboard_shortcuts);
+        #[cfg(target_os = "windows")]
+        super::viewport_hooks::install_windows_clipboard_publisher(&mut state);
         #[cfg(feature = "accesskit")]
         state.init_accesskit(event_loop, &window, self.event_loop_proxy.clone());
         #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -2069,6 +2078,8 @@ impl GlutinWindowContext {
                 self.max_texture_side,
             );
             egui_winit.set_clipboard_shortcuts(self.clipboard_shortcuts);
+            #[cfg(target_os = "windows")]
+            super::viewport_hooks::install_windows_clipboard_publisher(&mut egui_winit);
             egui_winit
         });
 
@@ -2525,14 +2536,16 @@ fn render_immediate_viewport(
         };
         egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
 
-        let mut raw_input = egui_winit.take_egui_input(window);
+        let (mut raw_input, key_tokens) = egui_winit.take_egui_input_with_key_tokens(window);
         raw_input.viewports = glutin
             .viewports
             .iter()
             .map(|(id, viewport)| (*id, viewport.info.clone()))
             .collect();
         raw_input.time = Some(beginning.elapsed().as_secs_f64());
-        super::viewport_hooks::with(|hooks| hooks.raw_input(egui_ctx, &mut raw_input));
+        super::viewport_hooks::with(|hooks| {
+            hooks.raw_input_with_key_tokens(egui_ctx, &mut raw_input, &key_tokens);
+        });
         raw_input
     };
 
