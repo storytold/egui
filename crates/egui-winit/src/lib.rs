@@ -124,6 +124,7 @@ pub struct EventResponse {
 pub struct NativeKeyToken {
     /// The position of the key press in [`egui::RawInput::events`].
     pub event_index: usize,
+
     /// The value returned by the capture callback.
     pub token: u64,
 }
