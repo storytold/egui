@@ -327,6 +327,9 @@ pub struct ViewportBuilder {
     pub drag_and_drop: Option<bool>,
     pub taskbar: Option<bool>,
 
+    /// Requests a Windows tool window. Other platforms ignore this option.
+    pub tool_window: Option<bool>,
+
     pub close_button: Option<bool>,
     pub minimize_button: Option<bool>,
     pub maximize_button: Option<bool>,
@@ -524,6 +527,15 @@ impl ViewportBuilder {
     #[inline]
     pub fn with_taskbar(mut self, show: bool) -> Self {
         self.taskbar = Some(show);
+        self
+    }
+
+    /// Requests a Windows tool window without taskbar or Alt-Tab entries.
+    ///
+    /// This option defaults to `false` and is ignored on other platforms.
+    #[inline]
+    pub fn with_tool_window(mut self, tool_window: bool) -> Self {
+        self.tool_window = Some(tool_window);
         self
     }
 
@@ -747,6 +759,7 @@ impl ViewportBuilder {
             window_level: new_window_level,
             mouse_passthrough: new_mouse_passthrough,
             taskbar: new_taskbar,
+            tool_window: new_tool_window,
             window_type: new_window_type,
             override_redirect: new_override_redirect,
             monitor: new_monitor,
@@ -921,6 +934,14 @@ impl ViewportBuilder {
         if new_taskbar.is_some() && self.taskbar != new_taskbar {
             self.taskbar = new_taskbar;
             recreate_window = true;
+        }
+
+        if new_tool_window.is_some() && self.tool_window != new_tool_window {
+            let changes_style = tool_window_style_changes(self.tool_window, new_tool_window);
+            self.tool_window = new_tool_window;
+            recreate_window |= changes_style
+                && crate::os::OperatingSystem::from_target_os()
+                    == crate::os::OperatingSystem::Windows;
         }
 
         if new_fullsize_content_view.is_some()
@@ -1341,4 +1362,56 @@ pub struct ImmediateViewport<'a> {
 
     /// The user-code that shows the GUI.
     pub viewport_ui_cb: Box<dyn FnMut(&mut Ui) + 'a>,
+}
+
+/// Whether a tool-window setting change gives the window another style; an unset setting is `false`.
+fn tool_window_style_changes(old: Option<bool>, new: Option<bool>) -> bool {
+    old.unwrap_or(false) != new.unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tool_window_tests {
+    use super::{ViewportBuilder, tool_window_style_changes};
+
+    #[test]
+    fn selecting_the_default_keeps_a_regular_window() {
+        assert!(!tool_window_style_changes(None, Some(false)));
+        assert!(!tool_window_style_changes(Some(false), None));
+        assert!(tool_window_style_changes(None, Some(true)));
+        assert!(tool_window_style_changes(Some(true), Some(false)));
+        let mut builder = ViewportBuilder::default();
+        let (_, recreate) = builder.patch(ViewportBuilder::default().with_tool_window(false));
+        assert!(!recreate);
+        assert_eq!(builder.tool_window, Some(false));
+    }
+    use crate::{os::OperatingSystem, pos2, vec2};
+
+    fn on_windows() -> bool {
+        OperatingSystem::from_target_os() == OperatingSystem::Windows
+    }
+
+    #[test]
+    fn tool_window_is_opt_in_and_changes_recreate_the_viewport() {
+        assert_eq!(ViewportBuilder::default().tool_window, None);
+        let mut builder = ViewportBuilder::default()
+            .with_position(pos2(11.0, 12.0))
+            .with_inner_size(vec2(320.0, 240.0))
+            .with_resizable(true);
+        let (commands, recreate) = builder.patch(ViewportBuilder::default().with_tool_window(true));
+        assert!(commands.is_empty());
+        assert_eq!(recreate, on_windows());
+        assert_eq!(builder.tool_window, Some(true));
+        assert_eq!(builder.position, Some(pos2(11.0, 12.0)));
+        assert_eq!(builder.inner_size, Some(vec2(320.0, 240.0)));
+        assert_eq!(builder.resizable, Some(true));
+        let (commands, recreate) = builder.patch(ViewportBuilder::default());
+        assert!(commands.is_empty());
+        assert!(!recreate);
+        assert_eq!(builder.tool_window, Some(true));
+        let (_, recreate) = builder.patch(ViewportBuilder::default().with_tool_window(true));
+        assert!(!recreate);
+        let (_, recreate) = builder.patch(ViewportBuilder::default().with_tool_window(false));
+        assert_eq!(recreate, on_windows());
+        assert_eq!(builder.tool_window, Some(false));
+    }
 }
