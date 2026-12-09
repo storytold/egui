@@ -315,6 +315,7 @@ fn layout_shaped_run(
         ctx.is_first_glyph_in_section = false;
 
         let first_glyph = paragraph.glyphs.len();
+        let cluster_start_x_px = paragraph.cursor_x_px;
         let as_one_bitmap = if char_count < glyph_range.len() {
             emit_cluster_bitmap(fonts, &shaped, glyph_range.clone(), ctx, paragraph)
         } else {
@@ -333,7 +334,21 @@ fn layout_shaped_run(
             }
         }
 
-        emit_continuation_glyphs(ctx, paragraph, run_text, byte_range, emitted, face_metrics);
+        // The end of a cluster is its right edge, or its left edge in a right-to-left run:
+        let continuation_x_px = if run.bidi_level % 2 == 1 {
+            cluster_start_x_px
+        } else {
+            paragraph.cursor_x_px
+        };
+        emit_continuation_glyphs(
+            ctx,
+            paragraph,
+            run_text,
+            byte_range,
+            emitted,
+            continuation_x_px,
+            face_metrics,
+        );
     }
 }
 
@@ -657,14 +672,21 @@ fn layout_raster_run(
     ctx.is_first_glyph_in_section = false;
 
     let face_metrics = ctx.font_metrics.clone();
+    let start_x_px = paragraph.cursor_x_px;
     let glyph = raster_glyph(ctx, paragraph, chr, raster, &face_metrics);
     paragraph.glyphs.push(glyph);
+    let continuation_x_px = if ctx.bidi_level % 2 == 1 {
+        start_x_px
+    } else {
+        paragraph.cursor_x_px
+    };
     emit_continuation_glyphs(
         ctx,
         paragraph,
         run_text,
         0..run_text.len(),
         1,
+        continuation_x_px,
         &face_metrics,
     );
 }
@@ -681,6 +703,7 @@ fn emit_continuation_glyphs(
     run_text: &str,
     cluster_bytes: Range<usize>,
     cluster_glyph_count: usize,
+    x_px: f32,
     face_metrics: &StyledMetrics,
 ) {
     let Some(cluster_text) = run_text.get(cluster_bytes) else {
@@ -691,7 +714,7 @@ fn emit_continuation_glyphs(
         return;
     }
 
-    let physical_x = paragraph.cursor_x_px.round() as i32;
+    let physical_x = x_px.round() as i32;
 
     for chr in cluster_text.chars().skip(cluster_glyph_count) {
         paragraph.glyphs.push(ctx.glyph(
