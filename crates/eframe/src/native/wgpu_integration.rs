@@ -402,6 +402,8 @@ impl<'app> WgpuWinitApp<'app> {
                 painter.max_texture_side(),
             );
             state.set_clipboard_shortcuts(self.native_options.clipboard_shortcuts);
+            #[cfg(target_os = "windows")]
+            super::viewport_hooks::install_windows_clipboard_publisher(&mut state);
             #[cfg(feature = "accesskit")]
             state.init_accesskit(event_loop, window, self.repaint_proxy.lock().clone());
             state
@@ -1593,6 +1595,8 @@ impl Viewport {
             painter.max_texture_side(),
         );
         state.set_clipboard_shortcuts(clipboard_shortcuts);
+        #[cfg(target_os = "windows")]
+        super::viewport_hooks::install_windows_clipboard_publisher(&mut state);
         #[cfg(feature = "accesskit")]
         state.init_accesskit(event_loop, &window, event_loop_proxy.clone());
         #[cfg(not(feature = "accesskit"))]
@@ -1675,6 +1679,8 @@ impl Viewport {
                     painter.max_texture_side(),
                 );
                 egui_winit.set_clipboard_shortcuts(clipboard_shortcuts);
+                #[cfg(target_os = "windows")]
+                super::viewport_hooks::install_windows_clipboard_publisher(&mut egui_winit);
                 #[cfg(feature = "accesskit")]
                 egui_winit.init_accesskit(event_loop, &window, event_loop_proxy.clone());
                 #[cfg(not(feature = "accesskit"))]

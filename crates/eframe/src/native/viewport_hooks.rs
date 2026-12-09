@@ -95,6 +95,13 @@ pub trait ViewportHooks: Send + Sync {
     ) {
         self.raw_input(ctx, raw_input);
     }
+
+    /// Returns the publisher for a new Windows viewport's regular clipboard output.
+    /// eframe uses its existing clipboard writer when this returns `None`.
+    #[cfg(target_os = "windows")]
+    fn windows_clipboard_publisher(&self) -> Option<Arc<dyn crate::WindowsClipboardPublisher>> {
+        None
+    }
 }
 
 static HOOKS: RwLock<Option<Arc<dyn ViewportHooks>>> = RwLock::new(None);
@@ -108,6 +115,11 @@ pub(crate) fn with(f: impl FnOnce(&dyn ViewportHooks)) {
     if let Some(hooks) = hooks {
         f(&*hooks);
     }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn install_windows_clipboard_publisher(state: &mut egui_winit::State) {
+    with(|hooks| state.set_windows_clipboard_publisher(hooks.windows_clipboard_publisher()));
 }
 
 // ----------------------------------------------------------------------------

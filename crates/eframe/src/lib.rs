@@ -215,6 +215,12 @@ pub use native::run::EframeWinitApplication;
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
 pub use native::viewport_hooks::{NativeKeyToken, ViewportHooks, ViewportWindowKey};
 
+#[cfg(target_os = "windows")]
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+pub use egui_winit::{
+    WindowsClipboardOutput, WindowsClipboardPublication, WindowsClipboardPublisher,
+};
+
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
 pub use native::run::EframePumpStatus;

@@ -1992,6 +1992,8 @@ impl GlutinWindowContext {
             self.max_texture_side,
         );
         state.set_clipboard_shortcuts(self.clipboard_shortcuts);
+        #[cfg(target_os = "windows")]
+        super::viewport_hooks::install_windows_clipboard_publisher(&mut state);
         #[cfg(feature = "accesskit")]
         state.init_accesskit(event_loop, &window, self.event_loop_proxy.clone());
         #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -2076,6 +2078,8 @@ impl GlutinWindowContext {
                 self.max_texture_side,
             );
             egui_winit.set_clipboard_shortcuts(self.clipboard_shortcuts);
+            #[cfg(target_os = "windows")]
+            super::viewport_hooks::install_windows_clipboard_publisher(&mut egui_winit);
             egui_winit
         });
 

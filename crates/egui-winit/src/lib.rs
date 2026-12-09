@@ -25,6 +25,12 @@ pub use winit;
 mod macos_scroll_momentum;
 
 pub mod clipboard;
+#[cfg(target_os = "windows")]
+mod clipboard_output;
+#[cfg(target_os = "windows")]
+pub use clipboard_output::{
+    WindowsClipboardOutput, WindowsClipboardPublication, WindowsClipboardPublisher,
+};
 mod clipboard_bridge;
 #[cfg(all(
     feature = "clipboard-image",
@@ -155,6 +161,9 @@ pub struct State {
     current_custom_cursor: Option<(usize, CustomCursor)>,
 
     clipboard: clipboard::Clipboard,
+
+    #[cfg(target_os = "windows")]
+    clipboard_output_publisher: Option<std::sync::Arc<dyn WindowsClipboardPublisher>>,
 
     /// Pending asynchronous clipboard reads for this window.
     clipboard_paste: clipboard_bridge::PasteBridge,
@@ -590,6 +599,8 @@ impl State {
             current_custom_cursor: None,
 
             clipboard,
+            #[cfg(target_os = "windows")]
+            clipboard_output_publisher: None,
             clipboard_paste: clipboard_bridge::PasteBridge::new(viewport_id),
             #[cfg(all(
                 feature = "clipboard",
@@ -1781,6 +1792,24 @@ impl State {
         }
 
         let _ = origin;
+        #[cfg(target_os = "windows")]
+        {
+            let viewport = self.viewport_id;
+            let publisher = self.clipboard_output_publisher.as_deref();
+            let result = clipboard_output::publish_or_default(
+                text,
+                publisher.map(|publisher| {
+                    move |text: &String| {
+                        publisher.publish(_window, viewport, WindowsClipboardOutput::Text(text))
+                    }
+                }),
+                |text| self.clipboard.set_text(text),
+            );
+            if let (Some(publisher), Some(result)) = (publisher, result) {
+                publisher.publication_finished(viewport, result);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
         self.clipboard.set_text(text);
     }
 
@@ -1920,8 +1949,28 @@ impl State {
         }
 
         let _ = origin;
-        self.clipboard.set_image(&image);
-        drop(image);
+        #[cfg(target_os = "windows")]
+        {
+            let viewport = self.viewport_id;
+            let publisher = self.clipboard_output_publisher.as_deref();
+            let result = clipboard_output::publish_or_default(
+                image,
+                publisher.map(|publisher| {
+                    move |image: &egui::ColorImage| {
+                        publisher.publish(_window, viewport, WindowsClipboardOutput::Image(image))
+                    }
+                }),
+                |image| self.clipboard.set_image(&image),
+            );
+            if let (Some(publisher), Some(result)) = (publisher, result) {
+                publisher.publication_finished(viewport, result);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.clipboard.set_image(&image);
+            drop(image);
+        }
     }
 
     /// Put a selected settled selection on PRIMARY.
@@ -2052,6 +2101,17 @@ impl State {
     #[inline]
     pub fn set_clipboard_shortcuts(&mut self, enabled: bool) {
         self.clipboard_shortcuts = enabled;
+    }
+
+    /// Sets the publisher for this window's regular clipboard output on Windows.
+    ///
+    /// With `None` (the default), egui uses its existing clipboard writer.
+    #[cfg(target_os = "windows")]
+    pub fn set_windows_clipboard_publisher(
+        &mut self,
+        publisher: Option<std::sync::Arc<dyn WindowsClipboardPublisher>>,
+    ) {
+        self.clipboard_output_publisher = publisher;
     }
 
     #[inline]

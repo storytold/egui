@@ -1,4 +1,7 @@
-use egui::{Event, Key, ViewportId};
+use core::num::NonZeroU32;
+use std::{io, sync::Arc};
+
+use egui::{Event, Key, OutputCommand, ViewportId, epaint::mutex::Mutex};
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_A, VK_V},
@@ -12,7 +15,10 @@ use winit::{
     window::{Window, WindowId},
 };
 
-use crate::{NativeKeyToken, State};
+use crate::{
+    NativeKeyToken, State, WindowsClipboardOutput, WindowsClipboardPublication,
+    WindowsClipboardPublisher,
+};
 
 #[test]
 fn native_key_tokens_are_captured_before_the_viewport_takes_its_input() {
@@ -119,13 +125,16 @@ impl ApplicationHandler<()> for Probe {
         let (root, root_state) = &mut self.input[0];
         assert_keys(root, root_state, &[(Key::V, 10), (Key::V, 30)]);
         let (child, child_state) = &mut self.input[1];
-        assert_keys(child, child_state, &[(Key::A, 20)]);
+        let child_token = assert_keys(child, child_state, &[(Key::A, 20)])
+            .pop()
+            .expect("the child key has a token");
+        assert_clipboard_publication(child, child_state, self.document, child_token.token);
         self.done = true;
         event_loop.exit();
     }
 }
 
-fn assert_keys(window: &Window, state: &mut State, expected: &[(Key, u64)]) {
+fn assert_keys(window: &Window, state: &mut State, expected: &[(Key, u64)]) -> Vec<NativeKeyToken> {
     let (input, tokens) = state.take_egui_input_with_key_tokens(window);
     let keys: Vec<_> = tokens
         .iter()
@@ -150,6 +159,79 @@ fn assert_keys(window: &Window, state: &mut State, expected: &[(Key, u64)]) {
         drained.is_empty(),
         "the next drain cannot return a consumed token"
     );
+    tokens
+}
+
+fn assert_clipboard_publication(
+    window: &Window,
+    state: &mut State,
+    viewport: ViewportId,
+    key: u64,
+) {
+    let publisher = Arc::new(PublicationProbe::default());
+    let clipboard_publisher = Arc::clone(&publisher);
+    state.set_windows_clipboard_publisher(Some(clipboard_publisher));
+    state.handle_platform_output(
+        window,
+        egui::PlatformOutput {
+            commands: vec![
+                OutputCommand::CopyText("earlier selection".to_owned()),
+                OutputCommand::CopyText(format!("selection for key {key}")),
+            ],
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(
+        *publisher.attempts.lock(),
+        [(viewport, window.id(), "selection for key 20".to_owned())],
+        "only the final copy for the child's key reaches the publisher"
+    );
+    assert_eq!(
+        *publisher.receipts.lock(),
+        [(viewport, sample_publication())],
+        "the publisher reports the receipt for that viewport"
+    );
+}
+
+fn sample_publication() -> WindowsClipboardPublication {
+    WindowsClipboardPublication {
+        sequence: NonZeroU32::new(112).expect("the fixture sequence is nonzero"),
+        owner: Some(43),
+        formats: vec![13],
+    }
+}
+
+#[derive(Default)]
+struct PublicationProbe {
+    attempts: Mutex<Vec<(ViewportId, WindowId, String)>>,
+    receipts: Mutex<Vec<(ViewportId, WindowsClipboardPublication)>>,
+}
+
+impl WindowsClipboardPublisher for PublicationProbe {
+    fn publish(
+        &self,
+        window: &Window,
+        viewport: ViewportId,
+        output: WindowsClipboardOutput<'_>,
+    ) -> io::Result<WindowsClipboardPublication> {
+        let WindowsClipboardOutput::Text(text) = output else {
+            panic!("the fixture publishes text");
+        };
+        self.attempts
+            .lock()
+            .push((viewport, window.id(), text.to_owned()));
+        Ok(sample_publication())
+    }
+
+    fn publication_finished(
+        &self,
+        viewport: ViewportId,
+        result: io::Result<WindowsClipboardPublication>,
+    ) {
+        let publication = result.expect("the fixture publishes successfully");
+        self.receipts.lock().push((viewport, publication));
+    }
 }
 
 #[derive(Clone, Copy)]
