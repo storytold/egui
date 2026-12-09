@@ -1330,10 +1330,14 @@ fn events(
                 None
             }
             Event::Cut => {
-                if cursor_range.is_empty() {
+                if cursor_range.is_empty()
+                    || (!password
+                        && !ui
+                            .ctx()
+                            .publish_text_cut(cursor_range.slice_str(text.as_str())))
+                {
                     None
                 } else {
-                    copy_if_not_password(ui, cursor_range.slice_str(text.as_str()).to_owned());
                     Some(CursorMutation::Selection(CCursorRange::one(
                         text.delete_selected(&cursor_range),
                     )))
@@ -1937,6 +1941,78 @@ mod tests {
     use epaint::text::{CharIndex, grapheme};
 
     use super::mask_if_password;
+
+    #[test]
+    fn refused_cut_keeps_the_selected_text() {
+        use alloc::sync::Arc;
+
+        use super::{CCursor, CCursorRange, TextEdit};
+        use crate::{Context, Event, Id, OutputCommand, RawInput, ViewportId};
+
+        let ctx = Context::default();
+        let id = Id::unique("cut editor");
+        let selection = CCursorRange::two(CCursor::new(1), CCursor::new(2));
+        let mut text = String::from("aéb");
+        ctx.run_ui(RawInput::default(), |ui| {
+            ui.ctx().memory_mut(|memory| memory.request_focus(id));
+            let mut output = TextEdit::singleline(&mut text).id(id).show(ui);
+            output.state.cursor.set_char_range(Some(selection));
+            output.state.store(ui.ctx(), id);
+        })
+        .drop_without_applying_deltas();
+
+        ctx.set_text_cut_publisher(Some(Arc::new(|viewport, selected| {
+            assert_eq!(viewport, ViewportId::ROOT);
+            assert_eq!(selected, "é");
+            false
+        })));
+        let output = ctx.run_ui(
+            RawInput {
+                events: vec![Event::Cut],
+                ..Default::default()
+            },
+            |ui| {
+                TextEdit::singleline(&mut text).id(id).show(ui);
+            },
+        );
+        assert_eq!(text, "aéb");
+        assert_eq!(
+            TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(),
+            Some(selection)
+        );
+        assert!(
+            !output
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(command, OutputCommand::CopyText(_)))
+        );
+        output.drop_without_applying_deltas();
+
+        ctx.set_text_cut_publisher(Some(Arc::new(|viewport, selected| {
+            assert_eq!(viewport, ViewportId::ROOT);
+            assert_eq!(selected, "é");
+            true
+        })));
+        let output = ctx.run_ui(
+            RawInput {
+                events: vec![Event::Cut],
+                ..Default::default()
+            },
+            |ui| {
+                TextEdit::singleline(&mut text).id(id).show(ui);
+            },
+        );
+        assert_eq!(text, "ab");
+        assert!(
+            !output
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(command, OutputCommand::CopyText(_)))
+        );
+        output.drop_without_applying_deltas();
+    }
 
     #[test]
     fn composition_deletion_remaps_its_visual_active_range() {
