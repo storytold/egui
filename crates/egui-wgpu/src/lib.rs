@@ -151,6 +151,15 @@ pub struct RenderState {
     /// The native painter refreshes this while the HDR window is visible.
     pub display_headroom: Arc<RwLock<Option<f32>>>,
 
+    /// Current peak luminance relative to SDR white for each viewport.
+    /// The native painter refreshes this for every HDR viewport (root and floating).
+    #[cfg(feature = "capture")]
+    pub display_headrooms: Arc<RwLock<egui::ViewportIdMap<Option<f32>>>>,
+
+    /// Current display SDR reference white level in nits for the root viewport, if reported.
+    /// On Windows HDR, this tracks the OS SDR Content Brightness slider live.
+    pub sdr_white_nits: Arc<RwLock<Option<f32>>>,
+
     /// Egui renderer responsible for drawing the UI.
     pub renderer: Arc<RwLock<Renderer>>,
 
@@ -345,10 +354,20 @@ impl RenderState {
         let headroom = info
             .as_ref()
             .and_then(wgpu::DisplayHdrInfo::tone_map_headroom);
+        let sdr_white_nits = info
+            .as_ref()
+            .and_then(|i| i.luminance)
+            .and_then(|l| l.sdr_white_nits)
+            .filter(|n| n.is_finite() && *n > 0.0);
+        let windows_hdr = info.as_ref().is_some_and(|i| {
+            i.coarse
+                .and_then(|c| c.high_dynamic_range)
+                .unwrap_or_else(|| headroom.is_some_and(|h| h > 1.0))
+        });
         // DWM can change the appearance of an FP16 window on SDR-only outputs.
         let hdr_color_space = capabilities
             .as_ref()
-            .filter(|_| config.prefer_hdr && (!cfg!(windows) || headroom.is_some_and(|h| h > 1.0)))
+            .filter(|_| config.prefer_hdr && (!cfg!(windows) || windows_hdr))
             .and_then(hdr_color_space);
         let target_format = if let Some(select) = target_format_for_adapter {
             select(&adapter.get_info())
@@ -367,6 +386,15 @@ impl RenderState {
         #[cfg(not(feature = "winit"))]
         let renderer = Renderer::new(&device, target_format, options);
 
+        #[cfg(feature = "capture")]
+        let display_headrooms = {
+            let mut map = egui::ViewportIdMap::default();
+            if headroom.is_some() {
+                map.insert(egui::ViewportId::ROOT, headroom);
+            }
+            Arc::new(RwLock::new(map))
+        };
+
         // On wasm, depending on feature flags, wgpu objects may or may not implement sync.
         // It doesn't make sense to switch to Rc for that special usecase, so simply disable the lint.
         #[allow(clippy::allow_attributes, clippy::arc_with_non_send_sync)] // For wasm
@@ -380,6 +408,9 @@ impl RenderState {
             target_format,
             hdr_color_space,
             display_headroom: Arc::new(RwLock::new(headroom)),
+            #[cfg(feature = "capture")]
+            display_headrooms,
+            sdr_white_nits: Arc::new(RwLock::new(sdr_white_nits)),
             renderer: Arc::new(RwLock::new(renderer)),
             device_lost: Arc::new(AtomicBool::new(false)),
         };
@@ -389,6 +420,17 @@ impl RenderState {
             render_state.set_device_lost_callback(|_, _| {});
         }
         Ok(render_state)
+    }
+
+    /// Current peak luminance relative to SDR white for `viewport_id`, if known.
+    ///
+    /// Falls back to [`Self::display_headroom`] when `viewport_id` has no per-viewport entry yet.
+    #[cfg(feature = "capture")]
+    pub fn viewport_headroom(&self, viewport_id: egui::ViewportId) -> Option<f32> {
+        if let Some(&headroom) = self.display_headrooms.read().get(&viewport_id) {
+            return headroom;
+        }
+        *self.display_headroom.read()
     }
 
     /// Whether [`Self::device`] has been lost.
@@ -886,5 +928,68 @@ mod tests {
         lose(&render_state.device);
         let calls = calls.load(Ordering::Relaxed);
         assert_eq!(calls, 1, "the callback was replaced");
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn viewport_headroom_tracks_each_viewport_and_falls_back_to_root() {
+        let render_state = render_state(
+            WgpuSetupCreateNew {
+                instance_descriptor: noop_instance_descriptor(),
+                ..WgpuSetupCreateNew::without_display_handle()
+            }
+            .into(),
+        );
+        let floating = egui::ViewportId::from_hash_of("floating_monitor");
+
+        assert_eq!(
+            render_state.viewport_headroom(egui::ViewportId::ROOT),
+            None,
+            "initial root headroom is None on noop backend"
+        );
+        assert_eq!(
+            *render_state.sdr_white_nits.read(),
+            None,
+            "initial sdr_white_nits is None on noop backend"
+        );
+
+        // Fallback to root `display_headroom` when viewport has no explicit entry.
+        *render_state.display_headroom.write() = Some(1.5);
+        assert_eq!(
+            render_state.viewport_headroom(floating),
+            Some(1.5),
+            "unknown viewport falls back to root display_headroom"
+        );
+
+        // Per-viewport override takes precedence over root (e.g. HDR floating monitor vs SDR root).
+        render_state
+            .display_headrooms
+            .write()
+            .insert(egui::ViewportId::ROOT, Some(1.0));
+        render_state
+            .display_headrooms
+            .write()
+            .insert(floating, Some(2.5));
+        assert_eq!(
+            render_state.viewport_headroom(egui::ViewportId::ROOT),
+            Some(1.0),
+            "root entry overrides fallback"
+        );
+        assert_eq!(
+            render_state.viewport_headroom(floating),
+            Some(2.5),
+            "floating viewport reports its own headroom"
+        );
+
+        // Explicit `None` entry for a viewport is respected instead of returning root's value.
+        render_state
+            .display_headrooms
+            .write()
+            .insert(floating, None);
+        assert_eq!(
+            render_state.viewport_headroom(floating),
+            None,
+            "explicit None per-viewport entry is preserved"
+        );
     }
 }

@@ -871,14 +871,40 @@ impl Painter {
         };
 
         if let Some(space) = render_state.hdr_color_space {
+            let prev_headroom = surface_state.hdr.headroom;
+            let prev_white = surface_state.hdr.white;
+            let prev_white_nits = surface_state.hdr.white_nits;
             surface_state
                 .hdr
                 .refresh(window, &surface_state.surface, render_state, space);
+
+            let mut changed = prev_headroom != surface_state.hdr.headroom
+                || prev_white != surface_state.hdr.white
+                || prev_white_nits != surface_state.hdr.white_nits;
+
+            {
+                let mut headrooms = render_state.display_headrooms.write();
+                if headrooms.get(&viewport_id).copied() != Some(surface_state.hdr.headroom) {
+                    headrooms.insert(viewport_id, surface_state.hdr.headroom);
+                    changed = true;
+                }
+            }
             if viewport_id == ViewportId::ROOT {
                 let mut headroom = render_state.display_headroom.write();
                 if *headroom != surface_state.hdr.headroom {
                     *headroom = surface_state.hdr.headroom;
-                    self.context.request_repaint_of(viewport_id);
+                    changed = true;
+                }
+                let mut sdr_white = render_state.sdr_white_nits.write();
+                if *sdr_white != surface_state.hdr.white_nits {
+                    *sdr_white = surface_state.hdr.white_nits;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.context.request_repaint_of(viewport_id);
+                if viewport_id != ViewportId::ROOT {
+                    self.context.request_repaint_of(ViewportId::ROOT);
                 }
             }
             self.context
@@ -1149,6 +1175,12 @@ impl Painter {
             .retain(|id, _| active_viewports.contains(id));
         self.transparent
             .retain(|id, _| active_viewports.contains(id));
+        if let Some(render_state) = &self.render_state {
+            render_state
+                .display_headrooms
+                .write()
+                .retain(|id, _| active_viewports.contains(id));
+        }
     }
 
     /// Whether the device has been lost; see [`RenderState::is_device_lost`].
