@@ -4687,7 +4687,14 @@ impl Context {
                 return;
             };
             state.parent_map.extend(records.parents.iter().copied());
-            let replayed: ahash::HashSet<Id> = records.nodes.iter().map(|(id, _)| *id).collect();
+            // Only inserted parents retain their cached child lists. A parent already live keeps
+            // its current children, so replayed children must attach to that live node instead.
+            let replayed: ahash::HashSet<Id> = records
+                .nodes
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| !state.nodes.contains_key(id))
+                .collect();
             for (id, node) in &records.nodes {
                 if state.nodes.contains_key(id) {
                     continue;
@@ -4699,7 +4706,9 @@ impl Context {
                     let Some(parent) = state.nodes.get_mut(&parent) else {
                         continue;
                     };
-                    parent.push_child(id.accesskit_id());
+                    if !parent.children().contains(&id.accesskit_id()) {
+                        parent.push_child(id.accesskit_id());
+                    }
                 }
                 state
                     .nodes
