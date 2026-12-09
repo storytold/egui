@@ -10,6 +10,7 @@ use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+pub use egui_winit::NativeKeyToken;
 use parking_lot::RwLock;
 use winit::window::{Window, WindowId};
 
@@ -66,9 +67,34 @@ pub trait ViewportHooks: Send + Sync {
     /// take a lock in them that the app holds around that call.
     fn window_detached(&self, _key: ViewportWindowKey) {}
 
+    /// Invoked for a translated native key press before eframe takes the viewport's input.
+    /// Return a token for [`Self::raw_input_with_key_tokens`] or `None` to skip this key.
+    /// Keys consumed by the window integration and keys from discarded input batches have no
+    /// token delivered to the input hook.
+    fn capture_key_token(
+        &self,
+        _viewport: egui::ViewportId,
+        _window: &Window,
+        _event: &egui::Event,
+    ) -> Option<u64> {
+        None
+    }
+
     /// The raw input of one viewport (`raw_input.viewport_id`), before egui processes it. Runs for
     /// root, deferred and immediate viewports, before [`crate::App::raw_input_hook`].
     fn raw_input(&self, _ctx: &egui::Context, _raw_input: &mut egui::RawInput) {}
+
+    /// The viewport's raw input and the newly captured key tokens indexed into its events.
+    /// By default, calls [`Self::raw_input`]. An override that edits events reads their tokens
+    /// before changing their positions.
+    fn raw_input_with_key_tokens(
+        &self,
+        ctx: &egui::Context,
+        raw_input: &mut egui::RawInput,
+        _tokens: &[NativeKeyToken],
+    ) {
+        self.raw_input(ctx, raw_input);
+    }
 }
 
 static HOOKS: RwLock<Option<Arc<dyn ViewportHooks>>> = RwLock::new(None);
@@ -247,7 +273,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let mut raw_input = egui::RawInput::default();
-        with(|h| h.raw_input(&ctx, &mut raw_input));
+        with(|h| h.raw_input_with_key_tokens(&ctx, &mut raw_input, &[]));
         assert_eq!(hooks.0.load(Ordering::Relaxed), 1);
         assert!(!raw_input.focused, "the hook can change the input");
 

@@ -815,7 +815,9 @@ impl WgpuWinitRunning<'_> {
         }
         self.integration.pre_update();
         if mode == PassMode::LogicOnly {
-            let mut output = self.integration.update_logic_only(self.app.as_mut(), input);
+            let mut output =
+                self.integration
+                    .update_logic_only(self.app.as_mut(), input, Vec::new());
             if self.integration.should_close() {
                 return EventResult::CloseLogicalRoot;
             }
@@ -842,7 +844,9 @@ impl WgpuWinitRunning<'_> {
             mut textures_delta,
             mut viewport_output,
             ..
-        } = self.integration.update(self.app.as_mut(), None, input);
+        } = self
+            .integration
+            .update(self.app.as_mut(), None, input, Vec::new());
         if self.integration.should_close() {
             // No child can paint again after the application has accepted shutdown.
             textures_delta.clear();
@@ -925,7 +929,7 @@ impl WgpuWinitRunning<'_> {
         let mut frame_timer = crate::stopwatch::Stopwatch::new();
         frame_timer.start();
 
-        let (viewport_ui_cb, raw_input, is_visible, show_ui) = {
+        let (viewport_ui_cb, raw_input, key_tokens, is_visible, show_ui) = {
             profiling::scope!("Prepare");
             let mut shared_lock = shared.borrow_mut();
 
@@ -997,7 +1001,7 @@ impl WgpuWinitRunning<'_> {
             let Some(egui_winit) = egui_winit.as_mut() else {
                 return Ok(EventResult::Wait);
             };
-            let mut raw_input = egui_winit.take_egui_input(window);
+            let (mut raw_input, key_tokens) = egui_winit.take_egui_input_with_key_tokens(window);
 
             let show_ui = mode == PassMode::Full
                 && (is_visible || is_viewport_or_descendant_visible(viewports, viewport_id));
@@ -1010,7 +1014,7 @@ impl WgpuWinitRunning<'_> {
                 .map(|(id, viewport)| (*id, viewport.info.clone()))
                 .collect();
 
-            (viewport_ui_cb, raw_input, is_visible, show_ui)
+            (viewport_ui_cb, raw_input, key_tokens, is_visible, show_ui)
         };
 
         if !show_ui {
@@ -1023,7 +1027,7 @@ impl WgpuWinitRunning<'_> {
                 let egui::LogicOutput {
                     platform_output,
                     viewport_commands,
-                } = integration.update_logic_only(app.as_mut(), raw_input);
+                } = integration.update_logic_only(app.as_mut(), raw_input, key_tokens);
 
                 let mut shared_mut = shared.borrow_mut();
                 let SharedState { viewports, .. } = &mut *shared_mut;
@@ -1070,7 +1074,12 @@ impl WgpuWinitRunning<'_> {
 
         // Runs the update, which could call immediate viewports,
         // so make sure we hold no locks here!
-        let full_output = integration.update(app.as_mut(), viewport_ui_cb.as_deref(), raw_input);
+        let full_output = integration.update(
+            app.as_mut(),
+            viewport_ui_cb.as_deref(),
+            raw_input,
+            key_tokens,
+        );
 
         // ------------------------------------------------------------
 
@@ -1803,14 +1812,16 @@ fn render_immediate_viewport(
         };
         egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
 
-        let mut input = egui_winit.take_egui_input(window);
+        let (mut input, key_tokens) = egui_winit.take_egui_input_with_key_tokens(window);
         input.viewports = viewports
             .iter()
             .map(|(id, viewport)| (*id, viewport.info.clone()))
             .collect();
         input.time = Some(beginning.elapsed().as_secs_f64());
         let egui_ctx = egui_ctx.clone();
-        super::viewport_hooks::with(|hooks| hooks.raw_input(&egui_ctx, &mut input));
+        super::viewport_hooks::with(|hooks| {
+            hooks.raw_input_with_key_tokens(&egui_ctx, &mut input, &key_tokens);
+        });
         input
     };
 
