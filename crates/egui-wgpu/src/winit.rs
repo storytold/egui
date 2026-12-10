@@ -846,6 +846,19 @@ impl Painter {
             return vsync_sec;
         }
 
+        // The frame is drawn at the window's size now, even when its `Resized` event is still
+        // queued: while macOS resizes a window, it asks for frames before winit delivers that
+        // event, and a surface of the old size would be scaled to the new one.
+        let size = window.inner_size();
+        if let Some(surface_state) = self.surfaces.get(&viewport_id)
+            && (surface_state.window_width, surface_state.window_height)
+                != (size.width, size.height)
+            && let (Some(width), Some(height)) =
+                (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+        {
+            self.resize_and_generate_depth_texture_view_and_msaa_view(viewport_id, width, height);
+        }
+
         let Some(render_state) = self.render_state.as_mut() else {
             return vsync_sec;
         };
