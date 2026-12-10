@@ -244,6 +244,11 @@ impl Painter {
         }
     }
 
+    /// Whether `viewport_id` has a surface: a window without one shows nothing painted yet.
+    pub fn has_surface(&self, viewport_id: ViewportId) -> bool {
+        self.surfaces.contains_key(&viewport_id)
+    }
+
     /// Whether the surface of `viewport_id` has a transparent backbuffer.
     pub fn viewport_transparent(&self, viewport_id: ViewportId) -> bool {
         self.transparent
@@ -789,10 +794,9 @@ impl Painter {
         }
     }
 
-    /// Returns two things:
-    ///
-    /// The approximate number of seconds spent on vsync-waiting (if any),
-    /// and the captures captured screenshot if it was requested.
+    /// Returns the approximate number of seconds spent on vsync-waiting (if any), or `None` when
+    /// nothing was presented (no surface, or no frame to present to), so the window still shows
+    /// what it showed before.
     ///
     /// If `capture_data` isn't empty, a screenshot will be captured.
     #[expect(clippy::too_many_arguments)]
@@ -805,7 +809,7 @@ impl Painter {
         textures_delta: &mut epaint::textures::TexturesDelta,
         capture_data: Vec<egui::ScreenshotCallback>,
         window: &Arc<winit::window::Window>,
-    ) -> f32 {
+    ) -> Option<f32> {
         profiling::function_scope!();
 
         /// Guard to ensure that commands are always submitted to the renderer queue
@@ -843,7 +847,7 @@ impl Painter {
             && let Err(err) = self.recreate_surface(viewport_id, window)
         {
             log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
-            return vsync_sec;
+            return None;
         }
 
         // The frame is drawn at the window's size now, even when its `Resized` event is still
@@ -859,18 +863,14 @@ impl Painter {
             self.resize_and_generate_depth_texture_view_and_msaa_view(viewport_id, width, height);
         }
 
-        let Some(render_state) = self.render_state.as_mut() else {
-            return vsync_sec;
-        };
+        let render_state = self.render_state.as_mut()?;
 
         let mut render_queue_guard = RendererQueueGuard {
             queue: &render_state.queue,
             commands_submitted: false,
         };
 
-        let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
-            return vsync_sec;
-        };
+        let surface_state = self.surfaces.get_mut(&viewport_id)?;
 
         let mut encoder =
             render_state
@@ -950,7 +950,7 @@ impl Painter {
                     SurfaceErrorAction::SkipFrame => {}
                 }
                 if !capture {
-                    return vsync_sec;
+                    return None;
                 }
                 None
             }
@@ -979,7 +979,7 @@ impl Painter {
                 };
                 if size.width == 0 || size.height == 0 {
                     log::warn!("Cannot capture a screenshot of a zero-sized surface");
-                    return vsync_sec;
+                    return None;
                 }
 
                 let capture_state = self
@@ -993,7 +993,7 @@ impl Painter {
             } else {
                 // Unreachable: without a frame to present to, and with nothing to capture,
                 // we returned above.
-                return vsync_sec;
+                return None;
             };
             let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1106,17 +1106,15 @@ impl Painter {
             screen_capture_state.read_screen_rgba(capture_buffer, capture_data);
         }
 
-        if let Some(output_frame) = output_frame {
-            window.pre_present_notify();
+        let output_frame = output_frame?;
+        window.pre_present_notify();
 
-            profiling::scope!("present");
-            // wgpu doesn't document where vsync can happen. Maybe here?
-            let start = web_time::Instant::now();
-            render_state.queue.present(output_frame);
-            vsync_sec += start.elapsed().as_secs_f32();
-        }
-
-        vsync_sec
+        profiling::scope!("present");
+        // wgpu doesn't document where vsync can happen. Maybe here?
+        let start = web_time::Instant::now();
+        render_state.queue.present(output_frame);
+        vsync_sec += start.elapsed().as_secs_f32();
+        Some(vsync_sec)
     }
 
     pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
