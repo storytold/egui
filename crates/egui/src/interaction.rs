@@ -1,6 +1,6 @@
 //! How mouse and touch interzcts with widgets.
 
-use crate::{Id, InputState, Key, Pos2, WidgetRects, hit_test, id, input_state, memory};
+use crate::{Id, InputState, Key, WidgetRects, hit_test, id, input_state, memory};
 
 use self::{hit_test::WidgetHits, id::IdSet, input_state::PointerEvent, memory::InteractionState};
 
@@ -110,7 +110,8 @@ pub(crate) fn interact(
     prev_snapshot: &InteractionSnapshot,
     widgets: &WidgetRects,
     hits: &WidgetHits,
-    press_hits: &[(Pos2, WidgetHits)],
+    captured_hits: &WidgetHits,
+    press_hits: &[(usize, WidgetHits)],
     input: &InputState,
     interaction: &mut InteractionState,
 ) -> InteractionSnapshot {
@@ -156,16 +157,16 @@ pub(crate) fn interact(
     }
 
     // Note: in the current code a press-release in the same frame is NOT considered a drag.
-    for pointer_event in &input.pointer.pointer_events {
+    for (event_index, pointer_event) in input.pointer.pointer_events.iter().enumerate() {
         match pointer_event {
             PointerEvent::Moved(_) => {}
 
-            PointerEvent::Pressed { position, .. } => {
+            PointerEvent::Pressed { .. } => {
                 // The press goes to the widgets under the press, which is not where
                 // the pointer is now if it moved on later in the same frame.
                 let hits = press_hits
                     .iter()
-                    .find(|(pos, _)| pos == position)
+                    .find(|(index, _)| *index == event_index)
                     .map_or(hits, |(_, press_hits)| press_hits);
 
                 // Maybe new click?
@@ -219,9 +220,12 @@ pub(crate) fn interact(
                 //
                 // A widget on top might "steal" the click hit, but then the pointer is still inside
                 // us, and pressing that button must not start a drag. So we check both.
-                let pointer_is_inside = hits.contains_pointer.iter().any(|w| w.id == widget.id);
+                let pointer_is_inside = captured_hits
+                    .contains_pointer
+                    .iter()
+                    .any(|w| w.id == widget.id);
                 let could_still_be_clicked =
-                    pointer_is_inside || hits.click.is_some_and(|hit| hit.id == widget.id);
+                    pointer_is_inside || captured_hits.click.is_some_and(|hit| hit.id == widget.id);
                 input.pointer.is_decidedly_dragging() || !could_still_be_clicked
             } else {
                 // This widget is just sensitive to drags, so we can mark it as dragged right away:
