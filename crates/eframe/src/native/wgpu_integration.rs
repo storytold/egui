@@ -127,6 +127,37 @@ struct LastPaint {
     transparent: Option<bool>,
 }
 
+/// Whether an immediate viewport's window is painted with `painting`: on its first paint, when
+/// nothing was presented since the window last lost what it showed, when anything differs from
+/// `last`, and on every pass whose shapes draw content kept outside them
+/// ([`draws_content_outside_shapes`]): equal shapes do not show that such content is unchanged.
+fn needs_paint(
+    last: Option<&LastPaint>,
+    painting: &LastPaint,
+    show_after_first_paint: bool,
+) -> bool {
+    show_after_first_paint
+        || last != Some(painting)
+        || painting
+            .shapes
+            .iter()
+            .any(|clipped| draws_content_outside_shapes(&clipped.shape))
+}
+
+/// Whether `shape`, or a shape nested in it, draws content the shape does not hold: a paint
+/// callback, which compares equal while the GPU state it draws changes, or a mesh or rectangle
+/// filled with a user texture, whose pixels the app can replace under the same id.
+fn draws_content_outside_shapes(shape: &egui::Shape) -> bool {
+    match shape {
+        egui::Shape::Callback(_) => true,
+        egui::Shape::Vec(shapes) => shapes.iter().any(draws_content_outside_shapes),
+        egui::Shape::PaintChunk(shapes) => shapes
+            .iter()
+            .any(|clipped| draws_content_outside_shapes(&clipped.shape)),
+        _ => matches!(shape.texture_id(), egui::TextureId::User(_)),
+    }
+}
+
 pub struct Viewport {
     ids: ViewportIdPair,
     class: ViewportClass,
@@ -160,7 +191,8 @@ pub struct Viewport {
 
     /// What an immediate viewport's window shows: the shapes, scale, size and transparency of
     /// its last paint, and the window it went to. A pass that draws the same again isn't painted,
-    /// as while another window is resized, which runs every immediate viewport's pass.
+    /// as while another window is resized, which runs every immediate viewport's pass, unless its
+    /// shapes hold a paint callback or a user texture ([`needs_paint`]).
     last_paint: Option<LastPaint>,
 
     /// The inner size before the commands applied when the window was first shown, so the
@@ -1948,7 +1980,11 @@ fn render_immediate_viewport(
             .commanded_transparent
             .or(viewport.builder.transparent),
     };
-    if viewport.last_paint.as_ref() != Some(&painting) || viewport.show_after_first_paint {
+    if needs_paint(
+        viewport.last_paint.as_ref(),
+        &painting,
+        viewport.show_after_first_paint,
+    ) {
         let clipped_primitives = egui_ctx.tessellate(painting.shapes.clone(), pixels_per_point);
         // A paint that presented nothing leaves the window showing what it showed before.
         let presented = painter.paint_and_update_textures(
@@ -2335,6 +2371,140 @@ mod tests {
                 "once the interval has passed, a tree goes through"
             );
         }
+    }
+
+    fn paint_of(shapes: Vec<egui::Shape>) -> LastPaint {
+        let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        LastPaint {
+            shapes: shapes
+                .into_iter()
+                .map(|shape| egui::epaint::ClippedShape::new(clip, shape))
+                .collect(),
+            pixels_per_point: 1.0,
+            size: winit::dpi::PhysicalSize::new(100, 100),
+            window: winit::window::WindowId::dummy(),
+            transparent: None,
+        }
+    }
+
+    fn callback(callback: &Arc<dyn core::any::Any + Send + Sync>) -> egui::Shape {
+        egui::Shape::Callback(egui::epaint::PaintCallback {
+            rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0)),
+            callback: Arc::clone(callback),
+        })
+    }
+
+    fn square() -> egui::Shape {
+        egui::Shape::rect_filled(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0)),
+            0.0,
+            egui::Color32::RED,
+        )
+    }
+
+    /// A pass that draws the same shapes as the last paint, none of them a paint callback or a user
+    /// texture, isn't painted again, and one that draws different shapes or is the window's first
+    /// paint is.
+    #[test]
+    fn an_unchanged_pass_without_callbacks_is_not_painted() {
+        let last = paint_of(vec![square()]);
+        assert!(!needs_paint(Some(&last), &paint_of(vec![square()]), false));
+        let nested = || paint_of(vec![egui::Shape::Vec(vec![square(), square()])]);
+        assert!(
+            !needs_paint(Some(&nested()), &nested(), false),
+            "an unchanged shape vector is skipped"
+        );
+        assert!(needs_paint(Some(&last), &paint_of(vec![]), false));
+        assert!(needs_paint(None, &paint_of(vec![square()]), false));
+        assert!(needs_paint(Some(&last), &paint_of(vec![square()]), true));
+    }
+
+    /// A paint callback whose `Arc` is reused compares equal while the GPU state it draws changes,
+    /// so its pass is painted again.
+    #[test]
+    fn a_pass_with_a_reused_paint_callback_is_painted() {
+        let shared: Arc<dyn core::any::Any + Send + Sync> = Arc::new(());
+        let last = paint_of(vec![square(), callback(&shared)]);
+        let painting = paint_of(vec![square(), callback(&shared)]);
+        assert!(last == painting, "the reused callback compares equal");
+        assert!(needs_paint(Some(&last), &painting, false));
+    }
+
+    /// A paint callback nested in a shape vector or a paint chunk makes its pass painted again.
+    #[test]
+    fn a_pass_with_a_nested_paint_callback_is_painted() {
+        let shared: Arc<dyn core::any::Any + Send + Sync> = Arc::new(());
+        let nested_in_vec = || {
+            paint_of(vec![egui::Shape::Vec(vec![
+                square(),
+                egui::Shape::Vec(vec![callback(&shared)]),
+            ])])
+        };
+        assert!(needs_paint(Some(&nested_in_vec()), &nested_in_vec(), false));
+
+        let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let chunk: Arc<[egui::epaint::ClippedShape]> =
+            Arc::from(vec![egui::epaint::ClippedShape::new(
+                clip,
+                callback(&shared),
+            )]);
+        let nested_in_chunk = || paint_of(vec![egui::Shape::PaintChunk(Arc::clone(&chunk))]);
+        assert!(needs_paint(
+            Some(&nested_in_chunk()),
+            &nested_in_chunk(),
+            false
+        ));
+
+        let plain_chunk: Arc<[egui::epaint::ClippedShape]> =
+            Arc::from(vec![egui::epaint::ClippedShape::new(clip, square())]);
+        let unchanged_chunk = || paint_of(vec![egui::Shape::PaintChunk(Arc::clone(&plain_chunk))]);
+        assert!(
+            !needs_paint(Some(&unchanged_chunk()), &unchanged_chunk(), false),
+            "a chunk without callbacks is still skipped"
+        );
+    }
+
+    /// A mesh with a user texture, whose pixels the app can replace under the same id, makes its
+    /// pass painted again; one with a texture egui manages does not.
+    #[test]
+    fn a_pass_with_a_user_texture_is_painted() {
+        let mesh = |texture_id| {
+            let mut mesh = egui::Mesh::with_texture(texture_id);
+            mesh.add_rect_with_uv(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0)),
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            paint_of(vec![egui::Shape::mesh(mesh)])
+        };
+        let user = egui::TextureId::User(7);
+        assert!(needs_paint(Some(&mesh(user)), &mesh(user), false));
+        let managed = egui::TextureId::Managed(7);
+        assert!(!needs_paint(Some(&mesh(managed)), &mesh(managed), false));
+
+        let textured_rect = || {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0));
+            paint_of(vec![egui::Shape::Rect(
+                egui::epaint::RectShape::filled(rect, 0.0, egui::Color32::WHITE).with_texture(
+                    user,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                ),
+            )])
+        };
+        assert!(needs_paint(Some(&textured_rect()), &textured_rect(), false));
+
+        let nested_mesh = || {
+            let LastPaint { shapes, .. } = mesh(user);
+            let chunk: Arc<[egui::epaint::ClippedShape]> = Arc::from(shapes);
+            paint_of(vec![egui::Shape::Vec(vec![
+                square(),
+                egui::Shape::PaintChunk(chunk),
+            ])])
+        };
+        assert!(
+            needs_paint(Some(&nested_mesh()), &nested_mesh(), false),
+            "a user texture nested in a vector and a chunk is painted"
+        );
     }
 
     /// A painter whose instance has no backends, so no driver is loaded.
