@@ -939,6 +939,7 @@ impl WgpuWinitRunning<'_> {
                 viewports,
                 painter,
                 failed_opens,
+                resized_viewport,
                 ..
             } = &mut *shared_lock;
 
@@ -950,10 +951,19 @@ impl WgpuWinitRunning<'_> {
                 if viewport.viewport_ui_cb.is_none() {
                     // This will only happen if this is an immediate viewport.
                     // That means that the viewport cannot be rendered by itself and needs his parent to be rendered.
-                    if let Some(viewport) = viewports.get(&viewport.ids.parent)
-                        && let Some(window) = viewport.window.as_ref()
+                    if let Some(parent) = viewports.get(&viewport.ids.parent)
+                        && let Some(window) = parent.window.as_ref()
                     {
-                        return Ok(EventResult::RepaintNext(window.id()));
+                        // While macOS resizes the window, its parent paints it at once, so its
+                        // frame is presented in the resize's transaction instead of the last one
+                        // stretched to the new size.
+                        let resizing =
+                            cfg!(target_os = "macos") && *resized_viewport == Some(viewport_id);
+                        return Ok(if resizing {
+                            EventResult::RepaintNow(window.id())
+                        } else {
+                            EventResult::RepaintNext(window.id())
+                        });
                     }
                     if viewport.ids.parent == ViewportId::ROOT && failed_opens.is_some() {
                         return Ok(EventResult::RepaintLogicalRootAt(Instant::now(), mode));

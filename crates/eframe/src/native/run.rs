@@ -279,8 +279,20 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             #[cfg(not(target_os = "windows"))]
             return Ok(EventResult::Wait);
         }
-        self.winit_app
-            .run_ui_and_paint(event_loop, window_id, PassMode::Full)
+        let result = self
+            .winit_app
+            .run_ui_and_paint(event_loop, window_id, PassMode::Full);
+        // A window only its parent paints (an immediate viewport) asks for that paint at once
+        // while macOS resizes it: it runs now, inside the resize.
+        #[cfg(target_os = "macos")]
+        if let Ok(EventResult::RepaintNow(parent)) = result
+            && parent != window_id
+        {
+            return self
+                .winit_app
+                .run_ui_and_paint(event_loop, parent, PassMode::Full);
+        }
+        result
     }
 
     fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
