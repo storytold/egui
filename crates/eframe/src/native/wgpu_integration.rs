@@ -1205,6 +1205,9 @@ impl WgpuWinitRunning<'_> {
                         // instead of a blocking `clipboard_text()`/image read.
                         egui_winit.request_paste(window);
                     }
+                    ActionRequested::PasteWithId(request_id) => {
+                        egui_winit.request_paste_with_id(&window, request_id);
+                    }
                 }
             }
 

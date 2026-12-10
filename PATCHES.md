@@ -243,3 +243,13 @@ identity change was the qualified local winit source becoming its exact canonica
 Consumer egui-family pins and their canonical locks remain a separate landing step.
 | E28 | on `craft/interact-enabled` | egui | `Popup::swallow_outside_press` (and `Memory::swallow_presses_outside`, `Memory::allow_presses_in` underneath): while an opted-in popup is shown, a primary-button press outside it reaches no widget and neither does its release, so the press that closes a popup does nothing else; presses on the popup's anchor widget, in rects given to `allow_presses_in`, and with other buttons go through; default behavior unchanged | upstreamable | craft-ui `Menu` popup, `MenuBar`, `ContextMenu` |
 | E43 | `fix/numpad-key-location` | egui-winit, eframe (web), egui | `Key::Numpad*` physical variants (Enter, 0–9, operators) carried through `Event::Key::physical_key`; logical `key` still collapses to `Enter`/`Num0`…/`Plus`… so existing widgets are unaffected, except `NumpadMultiply`, which is also the logical `key` (`*` has no egui key, so no `Event::Key` was sent for it before); `Key::from_name` parses `Numpad*` names | not proposed; follows the ShiftLeft/ShiftRight/IntlBackslash physical-key precedent | apps binding numpad-specific shortcuts (SoundCraft Pro Tools parity, storytold/soundcraft#1285) |
+
+## Requested clipboard completion
+
+`ViewportCommand::RequestPasteWithId` and `Event::PasteCompleted` correlate an application
+request with text, image, empty, failed or cancelled completion. Ordinary Ctrl+V and
+`RequestPaste` keep the current fork's untagged notification semantics, including an empty
+`Paste` when other clipboard formats may be available. Tagged requests never emit that
+ordinary event in addition to completion, so a failed/empty text-only request cannot
+consume or change an independent later paste. This API still needs a merged consumer
+contract before DeckCraft's text-only command can adopt it.
