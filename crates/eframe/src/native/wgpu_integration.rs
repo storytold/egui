@@ -117,6 +117,16 @@ impl Drop for SharedState {
 
 pub type Viewports = egui::OrderedViewportIdMap<Viewport>;
 
+/// What an immediate viewport's window was last painted with ([`Viewport::last_paint`]).
+#[derive(PartialEq)]
+struct LastPaint {
+    shapes: Vec<egui::epaint::ClippedShape>,
+    pixels_per_point: f32,
+    size: winit::dpi::PhysicalSize<u32>,
+    window: winit::window::WindowId,
+    transparent: Option<bool>,
+}
+
 pub struct Viewport {
     ids: ViewportIdPair,
     class: ViewportClass,
@@ -147,6 +157,11 @@ pub struct Viewport {
 
     /// The window was created hidden and is shown once the viewport has painted.
     show_after_first_paint: bool,
+
+    /// What an immediate viewport's window shows: the shapes, scale, size and transparency of
+    /// its last paint, and the window it went to. A pass that draws the same again isn't painted,
+    /// as while another window is resized, which runs every immediate viewport's pass.
+    last_paint: Option<LastPaint>,
 
     /// The inner size before the commands applied when the window was first shown, so the
     /// surface is resized if they changed it.
@@ -462,6 +477,7 @@ impl<'app> WgpuWinitApp<'app> {
                 window,
                 egui_winit,
                 show_after_first_paint: false,
+                last_paint: None,
                 first_show_inner_size: None,
                 requested_visible: Some(true),
                 recreated_visible: None,
@@ -882,7 +898,7 @@ impl WgpuWinitRunning<'_> {
                 root.info.events.push(egui::ViewportEvent::Close);
             }
         }
-        pending_delta.append(textures_delta);
+        queue_textures(pending_delta, textures_delta, viewports);
         handle_viewport_output(
             egui_ctx,
             &viewport_output,
@@ -944,6 +960,11 @@ impl WgpuWinitRunning<'_> {
             } = &mut *shared_lock;
 
             if viewport_id != ViewportId::ROOT {
+                // The window may have lost what it showed (an OS asks for a redraw when it
+                // shows a window again): its next pass is painted.
+                if let Some(viewport) = viewports.get_mut(&viewport_id) {
+                    viewport.last_paint = None;
+                }
                 let Some(viewport) = viewports.get(&viewport_id) else {
                     return Ok(EventResult::Wait);
                 };
@@ -1117,7 +1138,7 @@ impl WgpuWinitRunning<'_> {
             mut viewport_output,
         } = full_output;
 
-        pending_delta.append(textures_delta);
+        queue_textures(pending_delta, textures_delta, viewports);
 
         if prune {
             remove_viewports_not_in(
@@ -1188,15 +1209,17 @@ impl WgpuWinitRunning<'_> {
                     true
                 }
             });
-            let vsync_secs = painter.paint_and_update_textures(
-                viewport_id,
-                pixels_per_point,
-                app.clear_color(&egui_ctx.global_style().visuals),
-                &clipped_primitives,
-                pending_delta,
-                screenshot_commands,
-                window,
-            );
+            let vsync_secs = painter
+                .paint_and_update_textures(
+                    viewport_id,
+                    pixels_per_point,
+                    app.clear_color(&egui_ctx.global_style().visuals),
+                    &clipped_primitives,
+                    pending_delta,
+                    screenshot_commands,
+                    window,
+                )
+                .unwrap_or_default();
 
             for action in viewport.actions_requested.drain(..) {
                 match action {
@@ -1759,6 +1782,17 @@ fn is_viewport_or_descendant_visible(viewports: &Viewports, viewport_id: Viewpor
     })
 }
 
+/// Adds a pass's texture changes to those waiting for the next paint. Whichever window paints next
+/// applies them for all, so every window is painted again: what it shows may use a changed texture.
+fn queue_textures(pending: &mut TexturesDelta, delta: TexturesDelta, viewports: &mut Viewports) {
+    if !delta.is_empty() {
+        for viewport in viewports.values_mut() {
+            viewport.last_paint = None;
+        }
+    }
+    pending.append(delta);
+}
+
 fn render_immediate_viewport(
     beginning: Instant,
     shared: &RefCell<SharedState>,
@@ -1872,7 +1906,7 @@ fn render_immediate_viewport(
 
     // The delta belongs to the textures all viewports share: it waits for the next paint,
     // even when this viewport is gone.
-    pending_delta.append(textures_delta);
+    queue_textures(pending_delta, textures_delta, viewports);
     let Some(viewport) = viewports.get_mut(&ids.this) else {
         warn!("Viewport disappeared unexpectedly!");
         return;
@@ -1885,6 +1919,11 @@ fn render_immediate_viewport(
 
     {
         profiling::scope!("set_window");
+        // A window gets a new surface (on its first paint, or after the surfaces were removed)
+        // that shows nothing yet.
+        if !painter.has_surface(ids.this) {
+            viewport.last_paint = None;
+        }
         painter.set_viewport_transparent(
             ids.this,
             viewport
@@ -1900,16 +1939,29 @@ fn render_immediate_viewport(
         }
     }
 
-    let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
-    painter.paint_and_update_textures(
-        ids.this,
+    let painting = LastPaint {
+        shapes,
         pixels_per_point,
-        [0.0, 0.0, 0.0, 0.0],
-        &clipped_primitives,
-        pending_delta,
-        vec![],
-        window,
-    );
+        size: window.inner_size(),
+        window: window.id(),
+        transparent: viewport
+            .commanded_transparent
+            .or(viewport.builder.transparent),
+    };
+    if viewport.last_paint.as_ref() != Some(&painting) || viewport.show_after_first_paint {
+        let clipped_primitives = egui_ctx.tessellate(painting.shapes.clone(), pixels_per_point);
+        // A paint that presented nothing leaves the window showing what it showed before.
+        let presented = painter.paint_and_update_textures(
+            ids.this,
+            pixels_per_point,
+            [0.0, 0.0, 0.0, 0.0],
+            &clipped_primitives,
+            pending_delta,
+            vec![],
+            window,
+        );
+        viewport.last_paint = presented.map(|_| painting);
+    }
     if core::mem::take(&mut viewport.show_after_first_paint) {
         let mut positioning =
             egui_winit::take_window_positioning_commands(&mut viewport.deferred_commands);
@@ -2169,6 +2221,7 @@ fn initialize_or_update_viewport<'a>(
                 window: None,
                 egui_winit: None,
                 show_after_first_paint: false,
+                last_paint: None,
                 first_show_inner_size: None,
                 recreated_visible: None,
                 restore_geometry: None,
