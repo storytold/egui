@@ -72,7 +72,7 @@
 use alloc::sync::Arc;
 
 use crate::{Context, Id, Ui};
-use epaint::{Pos2, Vec2};
+use epaint::{Color32, Pos2, Vec2};
 
 // ----------------------------------------------------------------------------
 
@@ -337,6 +337,7 @@ pub struct ViewportBuilder {
     pub window_level: Option<WindowLevel>,
 
     pub mouse_passthrough: Option<bool>,
+    pub background_color: Option<Color32>,
 
     // X11
     pub window_type: Option<X11WindowType>,
@@ -692,6 +693,19 @@ impl ViewportBuilder {
         self
     }
 
+    /// The color the window shows where nothing has been painted yet: before its first frame
+    /// appears, and at the edges it grows by while it is resized. Give it the color the
+    /// window's content is painted on, so neither shows. Taken when the window opens.
+    ///
+    /// ## Platform-specific
+    ///
+    /// **macOS:** the window's background, white otherwise. Nothing on other platforms.
+    #[inline]
+    pub fn with_background_color(mut self, color: Color32) -> Self {
+        self.background_color = Some(color);
+        self
+    }
+
     /// ### On X11
     /// This sets the window type.
     /// Maps directly to [`_NET_WM_WINDOW_TYPE`](https://specifications.freedesktop.org/wm/1.5/ar01s05.html#id-1.6.7).
@@ -758,6 +772,7 @@ impl ViewportBuilder {
             maximize_button: new_maximize_button,
             window_level: new_window_level,
             mouse_passthrough: new_mouse_passthrough,
+            background_color: new_background_color,
             taskbar: new_taskbar,
             tool_window: new_tool_window,
             window_type: new_window_type,
@@ -766,6 +781,11 @@ impl ViewportBuilder {
         } = new_vp_builder;
 
         let mut commands = Vec::new();
+
+        // Taken when the window opens.
+        if new_background_color.is_some() {
+            self.background_color = new_background_color;
+        }
 
         if let Some(new_title) = new_title
             && Some(&new_title) != self.title.as_ref()

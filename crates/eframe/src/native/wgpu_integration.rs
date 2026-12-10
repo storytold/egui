@@ -1648,6 +1648,9 @@ impl Viewport {
         };
         match event_loop.create_window(attributes) {
             Ok(window) => {
+                if let Some(color) = hidden_builder.background_color {
+                    set_window_background(&window, color);
+                }
                 egui_winit::apply_viewport_builder_to_window(egui_ctx, &window, &hidden_builder);
                 super::run::route_window(windows_id, window.id(), viewport_id, replaced_windows);
                 if let Some(geometry) = self.restore_geometry.take() {
@@ -2221,6 +2224,38 @@ fn initialize_or_update_viewport<'a>(
             entry.into_mut()
         }
     }
+}
+
+/// Gives `window` the background `color` ([`egui::ViewportBuilder::with_background_color`]).
+/// Nothing outside macOS.
+#[expect(unsafe_code)]
+fn set_window_background(window: &winit::window::Window, color: egui::Color32) {
+    #[cfg(target_os = "macos")]
+    {
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return;
+        };
+        // SAFETY: winit's AppKit handle points at the window's live content view, and this runs on
+        // the main thread inside the event loop.
+        let view = unsafe { &*handle.ns_view.as_ptr().cast::<objc2_app_kit::NSView>() };
+        if let Some(ns_window) = view.window() {
+            let [r, g, b, a] = color.to_normalized_gamma_f32();
+            let color = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
+                r.into(),
+                g.into(),
+                b.into(),
+                a.into(),
+            );
+            ns_window.setBackgroundColor(Some(&color));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, color);
 }
 
 #[cfg(test)]
