@@ -44,7 +44,10 @@ use crate::epaint::textures::TexturesDelta;
 use crate::{
     App, AppCreator, CreationContext, NativeOptions, Result, RootViewportMode, Storage,
     ViewportOpenStage,
-    native::{epi_integration::EpiIntegration, winit_integration::sleep_if_invisible_or_minimized},
+    native::{
+        epi_integration::EpiIntegration,
+        winit_integration::{paints_immediate_viewport, sleep_if_invisible_or_minimized},
+    },
 };
 
 // ----------------------------------------------------------------------------
@@ -2565,8 +2568,6 @@ fn render_immediate_viewport(
 
     // ---------------------------------------------------
 
-    let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
-
     let mut glutin = glutin.borrow_mut();
     let logical_root = glutin.failed_opens.is_some();
 
@@ -2598,55 +2599,59 @@ fn render_immediate_viewport(
         return;
     };
 
-    let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
+    if paints_immediate_viewport(&viewport.info, viewport.show_after_first_paint) {
+        let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+        let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
 
-    change_gl_context(
-        current_gl_context,
-        not_current_gl_context,
-        current_viewport,
-        viewport_id,
-        gl_surface,
-    );
-
-    let current_gl_context = current_gl_context.as_ref().unwrap();
-
-    if !gl_surface.is_current(current_gl_context) {
-        log::error!(
-            "egui::show_viewport_immediate: viewport {:?} ({:?}) was not created on main thread.",
-            viewport.ids.this,
-            viewport.builder.title
+        change_gl_context(
+            current_gl_context,
+            not_current_gl_context,
+            current_viewport,
+            viewport_id,
+            gl_surface,
         );
-    }
 
-    egui_glow::painter::clear(
-        painter.borrow().gl(),
-        screen_size_in_pixels,
-        [0.0, 0.0, 0.0, 0.0],
-    );
+        let current_gl_context = current_gl_context.as_ref().unwrap();
 
-    painter.borrow_mut().paint_and_update_textures(
-        screen_size_in_pixels,
-        pixels_per_point,
-        &clipped_primitives,
-        pending_delta,
-    );
+        if !gl_surface.is_current(current_gl_context) {
+            log::error!(
+                "egui::show_viewport_immediate: viewport {:?} ({:?}) was not created on main thread.",
+                viewport.ids.this,
+                viewport.builder.title
+            );
+        }
 
-    // For windowless documents on Wayland, winit declares non-transparent windows fully opaque. This pass
-    // cleared to transparent black and painted on top of that, so the buffer still has alpha
-    // below one wherever nothing opaque was painted. Some compositors then show stale pixels of
-    // whatever was beneath the window there, so make the buffer as opaque as its declaration.
-    // The swap below commits the opaque region last given to winit, which `transparent_hint`
-    // follows as each command is applied. `Transparent` commands from this pass are applied
-    // after the swap, so like the region they take effect with the next frame.
-    if use_opaque_immediate_framebuffer(logical_root, transparent_hint) && is_wayland_window(window)
-    {
-        make_default_framebuffer_opaque(painter.borrow().gl());
-    }
+        egui_glow::painter::clear(
+            painter.borrow().gl(),
+            screen_size_in_pixels,
+            [0.0, 0.0, 0.0, 0.0],
+        );
 
-    {
-        profiling::scope!("swap_buffers");
-        if let Err(err) = gl_surface.swap_buffers(current_gl_context) {
-            log::error!("swap_buffers failed: {err}");
+        painter.borrow_mut().paint_and_update_textures(
+            screen_size_in_pixels,
+            pixels_per_point,
+            &clipped_primitives,
+            pending_delta,
+        );
+
+        // For windowless documents on Wayland, winit declares non-transparent windows fully opaque. This pass
+        // cleared to transparent black and painted on top of that, so the buffer still has alpha
+        // below one wherever nothing opaque was painted. Some compositors then show stale pixels of
+        // whatever was beneath the window there, so make the buffer as opaque as its declaration.
+        // The swap below commits the opaque region last given to winit, which `transparent_hint`
+        // follows as each command is applied. `Transparent` commands from this pass are applied
+        // after the swap, so like the region they take effect with the next frame.
+        if use_opaque_immediate_framebuffer(logical_root, transparent_hint)
+            && is_wayland_window(window)
+        {
+            make_default_framebuffer_opaque(painter.borrow().gl());
+        }
+
+        {
+            profiling::scope!("swap_buffers");
+            if let Err(err) = gl_surface.swap_buffers(current_gl_context) {
+                log::error!("swap_buffers failed: {err}");
+            }
         }
     }
     if core::mem::take(&mut viewport.show_after_first_paint) {
