@@ -17,6 +17,16 @@ pub fn is_invisible_or_minimized(window: &Window) -> bool {
     window.is_visible() == Some(false) || window.is_minimized() == Some(true)
 }
 
+/// Whether an immediate viewport's window is painted after its pass.
+///
+/// The pass runs whenever the parent's does, also while the window is minimized or occluded.
+/// Nothing painted then would be shown, and some graphics drivers may not survive a present to
+/// a minimized window (storytold/wordcraft#10587). A window waiting for its first paint to be
+/// shown is always painted.
+pub fn paints_immediate_viewport(info: &egui::ViewportInfo, show_after_first_paint: bool) -> bool {
+    show_after_first_paint || info.visible() != Some(false)
+}
+
 /// On Mac, a minimized window uses up all CPU:
 /// <https://github.com/emilk/egui/issues/325>
 ///

@@ -32,7 +32,9 @@ use crate::{
     ViewportOpenStage,
     native::{
         epi_integration::EpiIntegration,
-        winit_integration::{EventResult, PassMode, sleep_if_invisible_or_minimized},
+        winit_integration::{
+            EventResult, PassMode, paints_immediate_viewport, sleep_if_invisible_or_minimized,
+        },
     },
 };
 
@@ -1980,7 +1982,10 @@ fn render_immediate_viewport(
             .commanded_transparent
             .or(viewport.builder.transparent),
     };
-    if needs_paint(
+    if !paints_immediate_viewport(&viewport.info, viewport.show_after_first_paint) {
+        // What the window showed may be gone when it is shown again: paint it then.
+        viewport.last_paint = None;
+    } else if needs_paint(
         viewport.last_paint.as_ref(),
         &painting,
         viewport.show_after_first_paint,
