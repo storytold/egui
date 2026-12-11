@@ -1007,11 +1007,11 @@ impl WgpuWinitRunning<'_> {
                     if let Some(parent) = viewports.get(&viewport.ids.parent)
                         && let Some(window) = parent.window.as_ref()
                     {
-                        // While macOS resizes the window, its parent paints it at once, so its
-                        // frame is presented in the resize's transaction instead of the last one
+                        // While macOS or Windows resizes the window, its parent paints it at once,
+                        // so its frame is presented during the resize instead of the last one
                         // stretched to the new size.
-                        let resizing =
-                            cfg!(target_os = "macos") && *resized_viewport == Some(viewport_id);
+                        let resizing = cfg!(any(target_os = "macos", target_os = "windows"))
+                            && *resized_viewport == Some(viewport_id);
                         return Ok(if resizing {
                             EventResult::RepaintNow(window.id())
                         } else {

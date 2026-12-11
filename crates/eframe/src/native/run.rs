@@ -128,6 +128,35 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         );
     }
 
+    /// Windows: paints `window_id` for a `RepaintNow`.
+    fn paint_now(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+    ) -> Result<EventResult> {
+        let painted_at = Instant::now();
+        let result = self
+            .winit_app
+            .run_ui_and_paint(event_loop, window_id, PassMode::Full);
+        // That paint was the window's repaint, and any repaint that was due by then: leave
+        // none of those behind, or `check_redraw_requests` paints the window a second time
+        // with no new input (twice per `WM_SIZE` while the window is resized). A repaint
+        // scheduled for later stays; one the paint asks for comes back in its result or
+        // through the repaint callback.
+        if self
+            .windows_next_repaint_times
+            .get(&window_id)
+            .is_some_and(|due| *due <= painted_at)
+        {
+            self.windows_next_repaint_times.remove(&window_id);
+        }
+        if let Some(window) = self.winit_app.window(window_id) {
+            self.windows_painted_now
+                .insert(window_id, window.inner_size());
+        }
+        result
+    }
+
     fn handle_event_result_inner(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -145,26 +174,16 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             && let Ok(EventResult::RepaintNow(window_id)) = event_result
         {
             log::trace!("RepaintNow of {window_id:?}");
-            let painted_at = Instant::now();
             // Fix flickering on Windows, see https://github.com/emilk/egui/pull/2280
-            event_result = self
-                .winit_app
-                .run_ui_and_paint(event_loop, window_id, PassMode::Full);
-            // That paint was the window's repaint, and any repaint that was due by then: leave
-            // none of those behind, or `check_redraw_requests` paints the window a second time
-            // with no new input (twice per `WM_SIZE` while the window is resized). A repaint
-            // scheduled for later stays; one the paint asks for comes back in its result or
-            // through the repaint callback.
-            if self
-                .windows_next_repaint_times
-                .get(&window_id)
-                .is_some_and(|due| *due <= painted_at)
+            event_result = self.paint_now(event_loop, window_id);
+            // A window only its parent paints (an immediate viewport) asks for that paint at once
+            // while it is resized. `AboutToWait` doesn't run in Windows' size loop, so a later
+            // repaint of the parent would come after the resize, and the window would show its
+            // last frame stretched until then.
+            if let Ok(EventResult::RepaintNow(parent)) = event_result
+                && parent != window_id
             {
-                self.windows_next_repaint_times.remove(&window_id);
-            }
-            if let Some(window) = self.winit_app.window(window_id) {
-                self.windows_painted_now
-                    .insert(window_id, window.inner_size());
+                event_result = self.paint_now(event_loop, parent);
             }
         }
 
