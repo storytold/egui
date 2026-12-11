@@ -3546,6 +3546,68 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rtl_ligature_continuations_keep_the_end_caret_at_the_cluster_left_edge() {
+        let galley = layout_without_fonts("abcd", MissingGlyphPolicy::Tofu);
+        let mut row = (*galley.rows[0].row).clone();
+
+        row.glyphs[0].pos.x = 30.0;
+        row.glyphs[0].advance_width = 10.0;
+        row.glyphs[0].bidi_level = 0;
+        row.glyphs[1].pos.x = 0.0;
+        row.glyphs[1].advance_width = 10.0;
+        row.glyphs[1].bidi_level = 1;
+        for glyph in &mut row.glyphs[2..] {
+            glyph.pos.x = 10.0;
+            glyph.advance_width = 0.0;
+            glyph.bidi_level = 1;
+        }
+
+        assert_eq!(row.x_offset(CharIndex(4)), 0.0);
+        assert_eq!(row.x_offset(CharIndex(usize::MAX)), 0.0);
+
+        // The last run is now entirely zero-width. Even another odd level ends the search.
+        row.glyphs[1].bidi_level = 3;
+        assert_eq!(row.x_offset(CharIndex(4)), 10.0);
+    }
+
+    #[test]
+    #[cfg(feature = "default_fonts")]
+    fn shaped_rtl_ligature_places_upstream_caret_at_its_left_edge() {
+        let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
+        let mut fonts = fonts.with_pixels_per_point(1.0);
+
+        // The RTL override makes Ubuntu Light's "ff" ligature use the RTL layout path.
+        for (text, column) in [("a\u{202e}ff", 4), ("a\u{202e}ff\u{202c}1", 5)] {
+            let galley =
+                fonts.layout_no_wrap(text.to_owned(), FontId::proportional(24.0), Color32::WHITE);
+            let row = &galley.rows[0];
+            let [base, continuation] = [row.glyphs[2], row.glyphs[3]];
+            assert!(base.is_rtl() && base.advance_width > 0.0);
+            assert_eq!(continuation.bidi_level, base.bidi_level);
+            assert_eq!(continuation.advance_width, 0.0);
+            assert!(continuation.uv_rect.is_nothing() && base.pos.x < continuation.pos.x);
+
+            let upstream = CCursor::new(column);
+            assert_eq!(
+                galley.pos_from_cursor(upstream).min.x,
+                row.pos.x + base.pos.x,
+                "{text:?}"
+            );
+            if let Some(after) = row.glyphs.get(column) {
+                assert!(!after.is_rtl());
+                let downstream = CCursor {
+                    prefer_next_row: true,
+                    ..upstream
+                };
+                assert_eq!(
+                    galley.pos_from_cursor(downstream).min.x,
+                    row.pos.x + after.pos.x
+                );
+            }
+        }
+    }
+
     /// Regression test for <https://github.com/emilk/egui/issues/8576>.
     ///
     /// The shaper returns a right-to-left run in visual order, with decreasing
