@@ -3,9 +3,11 @@
 use core::cell::Cell;
 
 use crate::{
-    Button, Checkbox, CollapsingHeader, ComboBox, Context, Event, Id, Modifiers, PointerButton,
-    Popup, Pos2, RadioButton, RawInput, Rect, Resize, Ui, Window,
+    Align, Button, Checkbox, CollapsingHeader, Color32, ComboBox, Context, Event, Id, Layout,
+    Modifiers, PointerButton, Popup, PopupKind, Pos2, RadioButton, RawInput, Rect, Resize,
+    Response, Ui, Window,
     collapsing_header::CollapsingState,
+    color_picker::{Alpha, color_picker_color32},
     epaint::{ClippedShape, Shape},
     vec2,
 };
@@ -388,4 +390,248 @@ fn window_grip_at_the_bottom_right() {
 fn window_grip_at_the_bottom_left_right_to_left() {
     let (left, right) = window_grip_lines(true);
     assert!(left > 0 && right == 0, "{left} {right}");
+}
+
+// ----------------------------------------------------------------------------
+
+/// Returns a menu's rect and the rect of a short item's text, under a longer item.
+fn menu_items(right_to_left: bool) -> (Rect, Rect) {
+    let ctx = context(right_to_left);
+    let menu = Cell::new(Rect::NOTHING);
+    let shapes = run_frames(&ctx, |ui| {
+        ui.add_space(100.0);
+        ui.horizontal(|ui| {
+            ui.add_space(200.0);
+            let response = ui.button("Menu");
+            if let Some(inner) = Popup::menu(&response).open(true).show(|ui| {
+                ui.button("A much longer item").clicked();
+                ui.button("Short").clicked();
+            }) {
+                menu.set(inner.response.rect);
+            }
+        });
+    });
+    (menu.get(), text_rect(&shapes, "Short"))
+}
+
+#[test]
+fn menu_items_start_at_the_left() {
+    let (menu, short) = menu_items(false);
+    assert!(short.left() - menu.left() < 20.0, "{menu:?} {short:?}");
+    assert!(menu.right() - short.right() > 40.0, "{menu:?} {short:?}");
+}
+
+#[test]
+fn menu_items_start_at_the_right_right_to_left() {
+    let (menu, short) = menu_items(true);
+    assert!(menu.right() - short.right() < 20.0, "{menu:?} {short:?}");
+    assert!(short.left() - menu.left() > 40.0, "{menu:?} {short:?}");
+}
+
+/// Hovers a submenu's button, and returns the submenu's rect and the rect of a short item's text.
+fn submenu_items(right_to_left: bool) -> (Rect, Rect) {
+    let ctx = context(right_to_left);
+    let sub = Cell::new(Rect::NOTHING);
+    let add = |ui: &mut Ui| {
+        ui.add_space(100.0);
+        ui.horizontal(|ui| {
+            ui.add_space(300.0);
+            let response = ui.button("Menu");
+            Popup::menu(&response).open(true).show(|ui| {
+                let sub_response = ui.menu_button("Submenu", |ui| {
+                    ui.button("A much longer item").clicked();
+                    ui.button("Short").clicked();
+                });
+                sub.set(sub_response.response.rect);
+            });
+        });
+    };
+    run_frames(&ctx, add);
+    let hover = sub.get().center();
+    sub.set(Rect::NOTHING);
+    run(&ctx, vec![Event::PointerMoved(hover)], add);
+    let shapes = run_frames(&ctx, add);
+    let short = text_rect(&shapes, "Short");
+    // The submenu's frame: the widest non-text shape around the short item, below the hover.
+    let frame = shapes
+        .iter()
+        .filter(|clipped| !matches!(clipped.shape, Shape::Text(_)))
+        .map(|clipped| clipped.shape.visual_bounding_rect())
+        .filter(|bounds| bounds.contains_rect(short) && !bounds.contains(hover))
+        .fold(
+            Rect::NOTHING,
+            |a, b| if b.width() > a.width() { b } else { a },
+        );
+    assert!(frame.is_positive(), "No submenu frame around {short:?}");
+    (frame, short)
+}
+
+#[test]
+fn submenu_items_start_at_the_left() {
+    // The frame's rect includes its shadow, a few points on each side.
+    let (menu, short) = submenu_items(false);
+    assert!(short.left() - menu.left() < 30.0, "{menu:?} {short:?}");
+    assert!(menu.right() - short.right() > 40.0, "{menu:?} {short:?}");
+}
+
+#[test]
+fn submenu_items_start_at_the_right_right_to_left() {
+    let (menu, short) = submenu_items(true);
+    assert!(menu.right() - short.right() < 30.0, "{menu:?} {short:?}");
+    assert!(short.left() - menu.left() > 40.0, "{menu:?} {short:?}");
+}
+
+/// Opens a wide combo box, and returns its list's frame and the rect of a short option's text.
+fn combo_box_options(right_to_left: bool) -> (Rect, Rect) {
+    let ctx = context(right_to_left);
+    let combo = Cell::new(Rect::NOTHING);
+    let add = |ui: &mut Ui| {
+        let response = ComboBox::from_id_salt("combo")
+            .width(300.0)
+            .selected_text("Selected")
+            .show_ui(ui, |ui| {
+                ui.button("Short").clicked();
+            });
+        combo.set(response.response.rect);
+    };
+    run_frames(&ctx, add);
+    let at = combo.get().center();
+    run(&ctx, vec![Event::PointerMoved(at), click(at, true)], add);
+    run(&ctx, vec![click(at, false)], add);
+    let shapes = run_frames(&ctx, add);
+    let short = text_rect(&shapes, "Short");
+    let below = Rect::from_min_max(
+        Pos2::new(0.0, combo.get().bottom()),
+        Pos2::new(800.0, 600.0),
+    );
+    (non_text_rect(&shapes, below), short)
+}
+
+#[test]
+fn combo_box_options_start_at_the_left() {
+    let (list, short) = combo_box_options(false);
+    assert!(short.left() - list.left() < 30.0, "{list:?} {short:?}");
+    assert!(list.right() - short.right() > 100.0, "{list:?} {short:?}");
+}
+
+#[test]
+fn combo_box_options_start_at_the_right_right_to_left() {
+    let (list, short) = combo_box_options(true);
+    assert!(list.right() - short.right() < 30.0, "{list:?} {short:?}");
+    assert!(short.left() - list.left() > 100.0, "{list:?} {short:?}");
+}
+
+/// Returns the width of an open menu with these contents.
+fn menu_width(right_to_left: bool, mut contents: impl FnMut(&mut Ui)) -> f32 {
+    let ctx = context(right_to_left);
+    let menu = Cell::new(Rect::NOTHING);
+    run_frames(&ctx, |ui| {
+        ui.add_space(100.0);
+        ui.horizontal(|ui| {
+            ui.add_space(300.0);
+            let response = ui.button("Menu");
+            if let Some(inner) = Popup::menu(&response).open(true).show(&mut contents) {
+                menu.set(inner.response.rect);
+            }
+        });
+    });
+    menu.get().width()
+}
+
+/// Contents that align themselves to the left don't stretch a right-to-left menu.
+#[test]
+fn menu_is_as_wide_as_its_contents_in_both_directions() {
+    let vertical = |ui: &mut Ui| {
+        ui.button("Item").clicked();
+        ui.vertical(|ui| ui.label("Short"));
+    };
+    let color_picker = |ui: &mut Ui| {
+        let mut color = Color32::RED;
+        color_picker_color32(ui, &mut color, Alpha::Opaque);
+    };
+    for (left_to_right, right_to_left) in [
+        (menu_width(false, vertical), menu_width(true, vertical)),
+        (
+            menu_width(false, color_picker),
+            menu_width(true, color_picker),
+        ),
+    ] {
+        assert!(
+            (left_to_right - right_to_left).abs() <= 1.0,
+            "{left_to_right} {right_to_left}"
+        );
+    }
+}
+
+/// Returns the rects of a menu item's label and of its shortcut, under a longer item.
+fn menu_item_shortcut(right_to_left: bool) -> (Rect, Rect) {
+    let ctx = context(right_to_left);
+    let shapes = run_frames(&ctx, |ui| {
+        ui.add_space(100.0);
+        ui.horizontal(|ui| {
+            ui.add_space(300.0);
+            let response = ui.button("Menu");
+            Popup::menu(&response).open(true).show(|ui| {
+                ui.button("A much, much longer item").clicked();
+                ui.add(Button::new("Save").shortcut_text("Ctrl+S"));
+            });
+        });
+    });
+    (text_rect(&shapes, "Save"), text_rect(&shapes, "Ctrl+S"))
+}
+
+#[test]
+fn menu_item_shortcut_at_the_right() {
+    let (label, shortcut) = menu_item_shortcut(false);
+    assert!(label.right() < shortcut.left(), "{label:?} {shortcut:?}");
+}
+
+#[test]
+fn menu_item_shortcut_at_the_left_right_to_left() {
+    let (label, shortcut) = menu_item_shortcut(true);
+    assert!(shortcut.right() < label.left(), "{label:?} {shortcut:?}");
+}
+
+/// Shows a popup whose caller aligned its contents to the right, and returns how far a label is
+/// from the right edge of the space it has, in the first sizing pass and once visible.
+fn right_aligned_popup(right_to_left: bool, popup: fn(&Response) -> Popup<'_>) -> (f32, f32) {
+    let ctx = context(right_to_left);
+    let sizing = Cell::new(None);
+    let visible = Cell::new(None);
+    run_frames(&ctx, |ui| {
+        let response = ui.button("Button");
+        popup(&response)
+            .open(true)
+            .layout(Layout::top_down(Align::Max))
+            .show(|ui| {
+                let right = ui.max_rect().right();
+                let gap = right - ui.label("Popup").rect.right();
+                let pass = if ui.is_sizing_pass() {
+                    &sizing
+                } else {
+                    &visible
+                };
+                pass.set(pass.get().or(Some(gap)));
+            });
+    });
+    (
+        sizing.get().expect("No sizing pass"),
+        visible.get().expect("Never visible"),
+    )
+}
+
+/// Only egui's own right-to-left menu layout is measured from the left, not one the caller set.
+#[test]
+fn popup_layout_set_by_the_caller_is_kept_in_the_sizing_pass() {
+    let popups: [fn(&Response) -> Popup<'_>; 3] = [
+        |response| Popup::from_response(response),
+        |response| Popup::from_response(response).kind(PopupKind::Tooltip),
+        |response| Popup::menu(response),
+    ];
+    for right_to_left in [false, true] {
+        for popup in popups {
+            let (sizing, visible) = right_aligned_popup(right_to_left, popup);
+            assert!((sizing - visible).abs() <= 1.0, "{sizing} {visible}");
+        }
+    }
 }

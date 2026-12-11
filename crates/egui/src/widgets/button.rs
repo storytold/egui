@@ -33,6 +33,7 @@ pub struct Button<'a> {
     corner_radius: Option<CornerRadius>,
     selected: Option<bool>,
     limit_image_size: bool,
+    has_shortcut_text: bool,
     classes: Classes,
 }
 
@@ -68,6 +69,7 @@ impl<'a> Button<'a> {
             corner_radius: None,
             selected: None,
             limit_image_size: false,
+            has_shortcut_text: false,
             classes: Classes::default(),
         }
     }
@@ -248,9 +250,13 @@ impl<'a> Button<'a> {
     ///
     /// The text can be created with [`crate::Context::format_shortcut`].
     ///
+    /// With [`crate::Style::right_to_left`] the button is mirrored: its contents start at the right
+    /// and the shortcut is on the left.
+    ///
     /// See also [`Self::right_text`].
     #[inline]
     pub fn shortcut_text(mut self, shortcut_text: impl IntoAtoms<'a>) -> Self {
+        self.has_shortcut_text = true;
         self.layout.push_right(Atom::grow());
 
         for mut atom in shortcut_text.into_atoms() {
@@ -337,8 +343,13 @@ impl<'a> Button<'a> {
             corner_radius,
             selected,
             limit_image_size,
+            has_shortcut_text,
             classes,
         } = self;
+
+        if has_shortcut_text && ui.style().right_to_left {
+            layout = layout.direction(crate::Direction::RightToLeft);
+        }
 
         if limit_image_size {
             layout.map_atoms(|atom| {

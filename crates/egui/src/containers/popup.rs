@@ -185,6 +185,9 @@ pub struct Popup<'a> {
     interactable: bool,
     swallow_outside_press: bool,
     layout: Layout,
+
+    /// `layout` is the right-aligned one from [`Self::menu_layout`], not one the caller set.
+    right_to_left_menu: bool,
     frame: Option<Frame>,
     style: StyleModifier,
     anchor_widget: Option<Id>,
@@ -219,6 +222,7 @@ impl<'a> Popup<'a> {
             interactable: true,
             swallow_outside_press: false,
             layout: Layout::default(),
+            right_to_left_menu: false,
             frame: None,
             style: StyleModifier::default(),
             anchor_widget: None,
@@ -250,17 +254,20 @@ impl<'a> Popup<'a> {
     }
 
     /// Show a popup when the widget was clicked.
-    /// Sets the layout to `Layout::top_down_justified(Align::Min)`.
+    /// Sets the layout to `Layout::top_down_justified(Align::Min)`,
+    /// or `Align::Max` with [`crate::Style::right_to_left`].
     pub fn menu(button_response: &Response) -> Self {
+        let right_to_left = button_response.ctx.global_style().right_to_left;
         Self::from_toggle_button_response(button_response)
             .kind(PopupKind::Menu)
-            .layout(Layout::top_down_justified(Align::Min))
+            .menu_layout(right_to_left)
             .style(menu_style)
             .gap(0.0)
     }
 
     /// Show a context menu when the widget was secondary clicked.
-    /// Sets the layout to `Layout::top_down_justified(Align::Min)`.
+    /// Sets the layout to `Layout::top_down_justified(Align::Min)`,
+    /// or `Align::Max` with [`crate::Style::right_to_left`].
     /// In contrast to [`Self::menu`], this will open at the pointer position.
     pub fn context_menu(response: &Response) -> Self {
         Self::menu(response)
@@ -449,6 +456,21 @@ impl<'a> Popup<'a> {
     #[inline]
     pub fn layout(mut self, layout: Layout) -> Self {
         self.layout = layout;
+        self.right_to_left_menu = false;
+        self
+    }
+
+    /// Lay out a menu's items one under the other, filling its width and starting at its start
+    /// edge: the right one with [`crate::Style::right_to_left`].
+    #[inline]
+    pub(crate) fn menu_layout(mut self, right_to_left: bool) -> Self {
+        let align = if right_to_left {
+            Align::Max
+        } else {
+            Align::Min
+        };
+        self.layout = Layout::top_down_justified(align);
+        self.right_to_left_menu = right_to_left;
         self
     }
 
@@ -678,6 +700,7 @@ impl<'a> Popup<'a> {
             interactable,
             swallow_outside_press,
             layout,
+            right_to_left_menu,
             frame,
             style,
             anchor_widget,
@@ -698,6 +721,16 @@ impl<'a> Popup<'a> {
 
         let (pivot, anchor) = best_align.pivot_pos(&anchor_rect, gap);
 
+        // Measure a right-to-left menu from the left: aligned to the right, its contents would start
+        // at the far side of the default-width area, and a left-aligned child (`Ui::vertical`, a
+        // grid, a scroll area) would stretch the measured size over all of it.
+        let sizing_pass = sizing_pass || !was_open_last_frame;
+        let layout = if sizing_pass && right_to_left_menu {
+            layout.with_cross_align(Align::Min)
+        } else {
+            layout
+        };
+
         let mut area = Area::new(id)
             .order(kind.order())
             .pivot(pivot)
@@ -705,7 +738,7 @@ impl<'a> Popup<'a> {
             .sense(sense)
             .interactable(interactable)
             .layout(layout)
-            .sizing_pass(sizing_pass || !was_open_last_frame)
+            .sizing_pass(sizing_pass)
             .max_height_from_constrain(max_height_from_constrain)
             .info(info.unwrap_or_else(|| {
                 UiStackInfo::new(kind.into()).with_tag_value(
