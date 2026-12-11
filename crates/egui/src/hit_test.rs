@@ -46,6 +46,24 @@ pub fn hit_test(
     pos: Pos2,
     search_radius: f32,
 ) -> WidgetHits {
+    hit_test_filtered(
+        widgets,
+        layer_order,
+        layer_to_global,
+        pos,
+        search_radius,
+        |_| true,
+    )
+}
+
+pub(crate) fn hit_test_filtered(
+    widgets: &WidgetRects,
+    layer_order: &[LayerId],
+    layer_to_global: &HashMap<LayerId, TSTransform>,
+    pos: Pos2,
+    search_radius: f32,
+    include: impl Fn(&WidgetRect) -> bool,
+) -> WidgetHits {
     profiling::function_scope!();
 
     let search_radius_sq = search_radius * search_radius;
@@ -64,6 +82,7 @@ pub fn hit_test(
         .iter()
         .filter(|layer| layer.order.allow_interaction())
         .flat_map(|&layer_id| widgets.get_layer(layer_id))
+        .filter(|w| include(w))
         .filter(|&w| {
             if w.interact_rect.is_negative() || w.rect.any_nan() || w.interact_rect.any_nan() {
                 return false;

@@ -2,6 +2,47 @@ use ahash::HashMap;
 
 use crate::{Id, IdMap, LayerId, Rect, Sense, WidgetInfo};
 
+/// Exact raw modifier combinations admitted by a primary-pointer-only widget.
+///
+/// No platform aliases or logical/sticky modifiers are inferred. Hosts can explicitly union
+/// combinations after applying their own policy. Keyboard activation is unaffected.
+/// The default and [`Self::NONE`] admit no combinations; ordinary interaction APIs remain unrestricted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct PrimaryModifiers(u32);
+
+impl PrimaryModifiers {
+    /// Admit no primary presses or hover.
+    pub const NONE: Self = Self(0);
+    /// Admit every raw modifier combination, but not a secondary/middle press.
+    pub const ALL: Self = Self(u32::MAX);
+    /// Admit exactly these five raw egui modifier flags.
+    pub const fn exact(modifiers: crate::Modifiers) -> Self {
+        Self(modifier_bit(modifiers))
+    }
+    /// Explicit union; no Ctrl/Command equivalence is introduced.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+    /// Whether this exact raw combination is admitted.
+    pub const fn accepts(self, modifiers: crate::Modifiers) -> bool {
+        self.0 & modifier_bit(modifiers) != 0
+    }
+}
+impl From<crate::Modifiers> for PrimaryModifiers {
+    fn from(modifiers: crate::Modifiers) -> Self {
+        Self::exact(modifiers)
+    }
+}
+const fn modifier_bit(m: crate::Modifiers) -> u32 {
+    let index = (m.alt as u32)
+        | ((m.ctrl as u32) << 1)
+        | ((m.shift as u32) << 2)
+        | ((m.mac_cmd as u32) << 3)
+        | ((m.command as u32) << 4);
+    1 << index
+}
+
 /// Used to store each widget's [Id], [Rect] and [Sense] each frame.
 ///
 /// Used to check which widget gets input when a user clicks somewhere.
@@ -136,6 +177,8 @@ pub struct WidgetRects {
     /// How many placements the pass has made.
     placements: u64,
 
+    pub(crate) primary_modifiers: IdMap<PrimaryModifiers>,
+
     /// Info about some widgets.
     ///
     /// Only filled in if the widget is interacted with,
@@ -145,7 +188,7 @@ pub struct WidgetRects {
 
 impl PartialEq for WidgetRects {
     fn eq(&self, other: &Self) -> bool {
-        self.by_layer == other.by_layer
+        self.by_layer == other.by_layer && self.primary_modifiers == other.primary_modifiers
     }
 }
 
@@ -200,6 +243,7 @@ impl WidgetRects {
             infos,
             placed,
             placements,
+            primary_modifiers,
         } = self;
 
         #[expect(clippy::iter_over_hash_type)]
@@ -215,16 +259,48 @@ impl WidgetRects {
         by_id.clear();
 
         infos.clear();
+        primary_modifiers.clear();
     }
 
     /// Insert the given widget rect in the given layer.
     pub fn insert(&mut self, layer_id: LayerId, widget_rect: WidgetRect, options: InteractOptions) {
+        self.insert_with_primary_modifiers(layer_id, widget_rect, options, None);
+    }
+
+    pub(crate) fn insert_with_primary_modifiers(
+        &mut self,
+        layer_id: LayerId,
+        widget_rect: WidgetRect,
+        options: InteractOptions,
+        incoming: Option<PrimaryModifiers>,
+    ) {
+        if incoming.is_some() || !self.primary_modifiers.is_empty() {
+            let previous = self.get(widget_rect.id);
+            let replace = previous.is_none_or(|old| !old.visible && widget_rect.visible);
+            let combined = if replace {
+                incoming
+            } else {
+                // Registrations union their admissions just as they union their senses.
+                // A pre-existing unrestricted registration must remain unrestricted.
+                self.primary_modifiers
+                    .get(&widget_rect.id)
+                    .copied()
+                    .zip(incoming)
+                    .map(|(a, b)| a.union(b))
+            };
+            if let Some(combined) = combined {
+                self.primary_modifiers.insert(widget_rect.id, combined);
+            } else {
+                self.primary_modifiers.remove(&widget_rect.id);
+            }
+        }
         let Self {
             by_layer,
             by_id,
             infos: _,
             placed,
             placements,
+            primary_modifiers: _,
         } = self;
 
         let InteractOptions {
