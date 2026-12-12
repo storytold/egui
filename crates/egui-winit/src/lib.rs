@@ -6161,7 +6161,7 @@ pub fn create_winit_window_attributes_with_startup_notify(
 
         // Windows:
         drag_and_drop: _drag_and_drop,
-        taskbar: _taskbar,
+        taskbar: _taskbar, // and X11
         tool_window: _tool_window,
 
         // wayland:
@@ -6303,7 +6303,16 @@ pub fn create_winit_window_attributes_with_startup_notify(
         }
     }
 
-    #[cfg(all(feature = "x11", target_os = "linux"))]
+    #[cfg(all(
+        feature = "x11",
+        any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )
+    ))]
     {
         use winit::platform::x11::WindowAttributesExtX11 as _;
         if let Some(window_type) = _window_type {
@@ -6327,6 +6336,9 @@ pub fn create_winit_window_attributes_with_startup_notify(
         }
         if let Some(override_redirect) = _override_redirect {
             window_attributes = window_attributes.with_override_redirect(override_redirect);
+        }
+        if let Some(show) = _taskbar {
+            window_attributes = window_attributes.with_skip_taskbar(!show);
         }
     }
 
@@ -6598,6 +6610,43 @@ mod tests {
         for kind in [K::Interrupted, K::TimedOut, K::Busy, K::Disconnected] {
             assert!(regular_paste_failure_event(kind).is_none(), "{kind:?}");
         }
+    }
+
+    /// winit keeps the platform attributes private; their `Debug` output names `skip_taskbar`.
+    #[cfg(any(
+        all(
+            feature = "x11",
+            any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            )
+        ),
+        target_os = "windows"
+    ))]
+    #[test]
+    fn with_taskbar_false_keeps_the_window_off_the_taskbar() {
+        let skips = |builder: ViewportBuilder| {
+            let attributes = create_winit_window_attributes_with_startup_notify(
+                &egui::Context::default(),
+                builder,
+                false,
+            );
+            let debug = format!("{attributes:?}");
+            match (
+                debug.contains("skip_taskbar: true"),
+                debug.contains("skip_taskbar: false"),
+            ) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => panic!("no single skip_taskbar field in {debug}"),
+            }
+        };
+        assert!(skips(ViewportBuilder::default().with_taskbar(false)));
+        assert!(!skips(ViewportBuilder::default().with_taskbar(true)));
+        assert!(!skips(ViewportBuilder::default()));
     }
 
     #[test]
