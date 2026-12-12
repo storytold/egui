@@ -117,6 +117,47 @@ impl Drop for SharedState {
 
 pub type Viewports = egui::OrderedViewportIdMap<Viewport>;
 
+/// What an immediate viewport's window was last painted with ([`Viewport::last_paint`]).
+#[derive(PartialEq)]
+struct LastPaint {
+    shapes: Vec<egui::epaint::ClippedShape>,
+    pixels_per_point: f32,
+    size: winit::dpi::PhysicalSize<u32>,
+    window: winit::window::WindowId,
+    transparent: Option<bool>,
+}
+
+/// Whether an immediate viewport's window is painted with `painting`: on its first paint, when
+/// nothing was presented since the window last lost what it showed, when anything differs from
+/// `last`, and on every pass whose shapes draw content kept outside them
+/// ([`draws_content_outside_shapes`]): equal shapes do not show that such content is unchanged.
+fn needs_paint(
+    last: Option<&LastPaint>,
+    painting: &LastPaint,
+    show_after_first_paint: bool,
+) -> bool {
+    show_after_first_paint
+        || last != Some(painting)
+        || painting
+            .shapes
+            .iter()
+            .any(|clipped| draws_content_outside_shapes(&clipped.shape))
+}
+
+/// Whether `shape`, or a shape nested in it, draws content the shape does not hold: a paint
+/// callback, which compares equal while the GPU state it draws changes, or a mesh or rectangle
+/// filled with a user texture, whose pixels the app can replace under the same id.
+fn draws_content_outside_shapes(shape: &egui::Shape) -> bool {
+    match shape {
+        egui::Shape::Callback(_) => true,
+        egui::Shape::Vec(shapes) => shapes.iter().any(draws_content_outside_shapes),
+        egui::Shape::PaintChunk(shapes) => shapes
+            .iter()
+            .any(|clipped| draws_content_outside_shapes(&clipped.shape)),
+        _ => matches!(shape.texture_id(), egui::TextureId::User(_)),
+    }
+}
+
 pub struct Viewport {
     ids: ViewportIdPair,
     class: ViewportClass,
@@ -147,6 +188,12 @@ pub struct Viewport {
 
     /// The window was created hidden and is shown once the viewport has painted.
     show_after_first_paint: bool,
+
+    /// What an immediate viewport's window shows: the shapes, scale, size and transparency of
+    /// its last paint, and the window it went to. A pass that draws the same again isn't painted,
+    /// as while another window is resized, which runs every immediate viewport's pass, unless its
+    /// shapes hold a paint callback or a user texture ([`needs_paint`]).
+    last_paint: Option<LastPaint>,
 
     /// The inner size before the commands applied when the window was first shown, so the
     /// surface is resized if they changed it.
@@ -402,6 +449,8 @@ impl<'app> WgpuWinitApp<'app> {
                 painter.max_texture_side(),
             );
             state.set_clipboard_shortcuts(self.native_options.clipboard_shortcuts);
+            #[cfg(target_os = "windows")]
+            super::viewport_hooks::install_windows_clipboard_publisher(&mut state);
             #[cfg(feature = "accesskit")]
             state.init_accesskit(event_loop, window, self.repaint_proxy.lock().clone());
             state
@@ -460,6 +509,7 @@ impl<'app> WgpuWinitApp<'app> {
                 window,
                 egui_winit,
                 show_after_first_paint: false,
+                last_paint: None,
                 first_show_inner_size: None,
                 requested_visible: Some(true),
                 recreated_visible: None,
@@ -815,7 +865,9 @@ impl WgpuWinitRunning<'_> {
         }
         self.integration.pre_update();
         if mode == PassMode::LogicOnly {
-            let mut output = self.integration.update_logic_only(self.app.as_mut(), input);
+            let mut output =
+                self.integration
+                    .update_logic_only(self.app.as_mut(), input, Vec::new());
             if self.integration.should_close() {
                 return EventResult::CloseLogicalRoot;
             }
@@ -842,7 +894,9 @@ impl WgpuWinitRunning<'_> {
             mut textures_delta,
             mut viewport_output,
             ..
-        } = self.integration.update(self.app.as_mut(), None, input);
+        } = self
+            .integration
+            .update(self.app.as_mut(), None, input, Vec::new());
         if self.integration.should_close() {
             // No child can paint again after the application has accepted shutdown.
             textures_delta.clear();
@@ -876,7 +930,7 @@ impl WgpuWinitRunning<'_> {
                 root.info.events.push(egui::ViewportEvent::Close);
             }
         }
-        pending_delta.append(textures_delta);
+        queue_textures(pending_delta, textures_delta, viewports);
         handle_viewport_output(
             egui_ctx,
             &viewport_output,
@@ -925,7 +979,7 @@ impl WgpuWinitRunning<'_> {
         let mut frame_timer = crate::stopwatch::Stopwatch::new();
         frame_timer.start();
 
-        let (viewport_ui_cb, raw_input, is_visible, show_ui) = {
+        let (viewport_ui_cb, raw_input, key_tokens, is_visible, show_ui) = {
             profiling::scope!("Prepare");
             let mut shared_lock = shared.borrow_mut();
 
@@ -933,10 +987,16 @@ impl WgpuWinitRunning<'_> {
                 viewports,
                 painter,
                 failed_opens,
+                resized_viewport,
                 ..
             } = &mut *shared_lock;
 
             if viewport_id != ViewportId::ROOT {
+                // The window may have lost what it showed (an OS asks for a redraw when it
+                // shows a window again): its next pass is painted.
+                if let Some(viewport) = viewports.get_mut(&viewport_id) {
+                    viewport.last_paint = None;
+                }
                 let Some(viewport) = viewports.get(&viewport_id) else {
                     return Ok(EventResult::Wait);
                 };
@@ -944,10 +1004,19 @@ impl WgpuWinitRunning<'_> {
                 if viewport.viewport_ui_cb.is_none() {
                     // This will only happen if this is an immediate viewport.
                     // That means that the viewport cannot be rendered by itself and needs his parent to be rendered.
-                    if let Some(viewport) = viewports.get(&viewport.ids.parent)
-                        && let Some(window) = viewport.window.as_ref()
+                    if let Some(parent) = viewports.get(&viewport.ids.parent)
+                        && let Some(window) = parent.window.as_ref()
                     {
-                        return Ok(EventResult::RepaintNext(window.id()));
+                        // While macOS resizes the window, its parent paints it at once, so its
+                        // frame is presented in the resize's transaction instead of the last one
+                        // stretched to the new size.
+                        let resizing =
+                            cfg!(target_os = "macos") && *resized_viewport == Some(viewport_id);
+                        return Ok(if resizing {
+                            EventResult::RepaintNow(window.id())
+                        } else {
+                            EventResult::RepaintNext(window.id())
+                        });
                     }
                     if viewport.ids.parent == ViewportId::ROOT && failed_opens.is_some() {
                         return Ok(EventResult::RepaintLogicalRootAt(Instant::now(), mode));
@@ -997,7 +1066,7 @@ impl WgpuWinitRunning<'_> {
             let Some(egui_winit) = egui_winit.as_mut() else {
                 return Ok(EventResult::Wait);
             };
-            let mut raw_input = egui_winit.take_egui_input(window);
+            let (mut raw_input, key_tokens) = egui_winit.take_egui_input_with_key_tokens(window);
 
             let show_ui = mode == PassMode::Full
                 && (is_visible || is_viewport_or_descendant_visible(viewports, viewport_id));
@@ -1010,7 +1079,7 @@ impl WgpuWinitRunning<'_> {
                 .map(|(id, viewport)| (*id, viewport.info.clone()))
                 .collect();
 
-            (viewport_ui_cb, raw_input, is_visible, show_ui)
+            (viewport_ui_cb, raw_input, key_tokens, is_visible, show_ui)
         };
 
         if !show_ui {
@@ -1023,7 +1092,7 @@ impl WgpuWinitRunning<'_> {
                 let egui::LogicOutput {
                     platform_output,
                     viewport_commands,
-                } = integration.update_logic_only(app.as_mut(), raw_input);
+                } = integration.update_logic_only(app.as_mut(), raw_input, key_tokens);
 
                 let mut shared_mut = shared.borrow_mut();
                 let SharedState { viewports, .. } = &mut *shared_mut;
@@ -1070,7 +1139,12 @@ impl WgpuWinitRunning<'_> {
 
         // Runs the update, which could call immediate viewports,
         // so make sure we hold no locks here!
-        let full_output = integration.update(app.as_mut(), viewport_ui_cb.as_deref(), raw_input);
+        let full_output = integration.update(
+            app.as_mut(),
+            viewport_ui_cb.as_deref(),
+            raw_input,
+            key_tokens,
+        );
 
         // ------------------------------------------------------------
 
@@ -1096,7 +1170,7 @@ impl WgpuWinitRunning<'_> {
             mut viewport_output,
         } = full_output;
 
-        pending_delta.append(textures_delta);
+        queue_textures(pending_delta, textures_delta, viewports);
 
         if prune {
             remove_viewports_not_in(
@@ -1167,15 +1241,17 @@ impl WgpuWinitRunning<'_> {
                     true
                 }
             });
-            let vsync_secs = painter.paint_and_update_textures(
-                viewport_id,
-                pixels_per_point,
-                app.clear_color(&egui_ctx.global_style().visuals),
-                &clipped_primitives,
-                pending_delta,
-                screenshot_commands,
-                window,
-            );
+            let vsync_secs = painter
+                .paint_and_update_textures(
+                    viewport_id,
+                    pixels_per_point,
+                    app.clear_color(&egui_ctx.global_style().visuals),
+                    &clipped_primitives,
+                    pending_delta,
+                    screenshot_commands,
+                    window,
+                )
+                .unwrap_or_default();
 
             for action in viewport.actions_requested.drain(..) {
                 match action {
@@ -1584,6 +1660,8 @@ impl Viewport {
             painter.max_texture_side(),
         );
         state.set_clipboard_shortcuts(clipboard_shortcuts);
+        #[cfg(target_os = "windows")]
+        super::viewport_hooks::install_windows_clipboard_publisher(&mut state);
         #[cfg(feature = "accesskit")]
         state.init_accesskit(event_loop, &window, event_loop_proxy.clone());
         #[cfg(not(feature = "accesskit"))]
@@ -1666,6 +1744,8 @@ impl Viewport {
                     painter.max_texture_side(),
                 );
                 egui_winit.set_clipboard_shortcuts(clipboard_shortcuts);
+                #[cfg(target_os = "windows")]
+                super::viewport_hooks::install_windows_clipboard_publisher(&mut egui_winit);
                 #[cfg(feature = "accesskit")]
                 egui_winit.init_accesskit(event_loop, &window, event_loop_proxy.clone());
                 #[cfg(not(feature = "accesskit"))]
@@ -1732,6 +1812,17 @@ fn is_viewport_or_descendant_visible(viewports: &Viewports, viewport_id: Viewpor
             && child.ids.this != viewport_id
             && is_viewport_or_descendant_visible(viewports, child.ids.this)
     })
+}
+
+/// Adds a pass's texture changes to those waiting for the next paint. Whichever window paints next
+/// applies them for all, so every window is painted again: what it shows may use a changed texture.
+fn queue_textures(pending: &mut TexturesDelta, delta: TexturesDelta, viewports: &mut Viewports) {
+    if !delta.is_empty() {
+        for viewport in viewports.values_mut() {
+            viewport.last_paint = None;
+        }
+    }
+    pending.append(delta);
 }
 
 fn render_immediate_viewport(
@@ -1803,14 +1894,16 @@ fn render_immediate_viewport(
         };
         egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
 
-        let mut input = egui_winit.take_egui_input(window);
+        let (mut input, key_tokens) = egui_winit.take_egui_input_with_key_tokens(window);
         input.viewports = viewports
             .iter()
             .map(|(id, viewport)| (*id, viewport.info.clone()))
             .collect();
         input.time = Some(beginning.elapsed().as_secs_f64());
         let egui_ctx = egui_ctx.clone();
-        super::viewport_hooks::with(|hooks| hooks.raw_input(&egui_ctx, &mut input));
+        super::viewport_hooks::with(|hooks| {
+            hooks.raw_input_with_key_tokens(&egui_ctx, &mut input, &key_tokens);
+        });
         input
     };
 
@@ -1845,7 +1938,7 @@ fn render_immediate_viewport(
 
     // The delta belongs to the textures all viewports share: it waits for the next paint,
     // even when this viewport is gone.
-    pending_delta.append(textures_delta);
+    queue_textures(pending_delta, textures_delta, viewports);
     let Some(viewport) = viewports.get_mut(&ids.this) else {
         warn!("Viewport disappeared unexpectedly!");
         return;
@@ -1858,6 +1951,11 @@ fn render_immediate_viewport(
 
     {
         profiling::scope!("set_window");
+        // A window gets a new surface (on its first paint, or after the surfaces were removed)
+        // that shows nothing yet.
+        if !painter.has_surface(ids.this) {
+            viewport.last_paint = None;
+        }
         painter.set_viewport_transparent(
             ids.this,
             viewport
@@ -1873,16 +1971,33 @@ fn render_immediate_viewport(
         }
     }
 
-    let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
-    painter.paint_and_update_textures(
-        ids.this,
+    let painting = LastPaint {
+        shapes,
         pixels_per_point,
-        [0.0, 0.0, 0.0, 0.0],
-        &clipped_primitives,
-        pending_delta,
-        vec![],
-        window,
-    );
+        size: window.inner_size(),
+        window: window.id(),
+        transparent: viewport
+            .commanded_transparent
+            .or(viewport.builder.transparent),
+    };
+    if needs_paint(
+        viewport.last_paint.as_ref(),
+        &painting,
+        viewport.show_after_first_paint,
+    ) {
+        let clipped_primitives = egui_ctx.tessellate(painting.shapes.clone(), pixels_per_point);
+        // A paint that presented nothing leaves the window showing what it showed before.
+        let presented = painter.paint_and_update_textures(
+            ids.this,
+            pixels_per_point,
+            [0.0, 0.0, 0.0, 0.0],
+            &clipped_primitives,
+            pending_delta,
+            vec![],
+            window,
+        );
+        viewport.last_paint = presented.map(|_| painting);
+    }
     if core::mem::take(&mut viewport.show_after_first_paint) {
         let mut positioning =
             egui_winit::take_window_positioning_commands(&mut viewport.deferred_commands);
@@ -2142,6 +2257,7 @@ fn initialize_or_update_viewport<'a>(
                 window: None,
                 egui_winit: None,
                 show_after_first_paint: false,
+                last_paint: None,
                 first_show_inner_size: None,
                 recreated_visible: None,
                 restore_geometry: None,
@@ -2255,6 +2371,140 @@ mod tests {
                 "once the interval has passed, a tree goes through"
             );
         }
+    }
+
+    fn paint_of(shapes: Vec<egui::Shape>) -> LastPaint {
+        let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        LastPaint {
+            shapes: shapes
+                .into_iter()
+                .map(|shape| egui::epaint::ClippedShape::new(clip, shape))
+                .collect(),
+            pixels_per_point: 1.0,
+            size: winit::dpi::PhysicalSize::new(100, 100),
+            window: winit::window::WindowId::dummy(),
+            transparent: None,
+        }
+    }
+
+    fn callback(callback: &Arc<dyn core::any::Any + Send + Sync>) -> egui::Shape {
+        egui::Shape::Callback(egui::epaint::PaintCallback {
+            rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0)),
+            callback: Arc::clone(callback),
+        })
+    }
+
+    fn square() -> egui::Shape {
+        egui::Shape::rect_filled(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0)),
+            0.0,
+            egui::Color32::RED,
+        )
+    }
+
+    /// A pass that draws the same shapes as the last paint, none of them a paint callback or a user
+    /// texture, isn't painted again, and one that draws different shapes or is the window's first
+    /// paint is.
+    #[test]
+    fn an_unchanged_pass_without_callbacks_is_not_painted() {
+        let last = paint_of(vec![square()]);
+        assert!(!needs_paint(Some(&last), &paint_of(vec![square()]), false));
+        let nested = || paint_of(vec![egui::Shape::Vec(vec![square(), square()])]);
+        assert!(
+            !needs_paint(Some(&nested()), &nested(), false),
+            "an unchanged shape vector is skipped"
+        );
+        assert!(needs_paint(Some(&last), &paint_of(vec![]), false));
+        assert!(needs_paint(None, &paint_of(vec![square()]), false));
+        assert!(needs_paint(Some(&last), &paint_of(vec![square()]), true));
+    }
+
+    /// A paint callback whose `Arc` is reused compares equal while the GPU state it draws changes,
+    /// so its pass is painted again.
+    #[test]
+    fn a_pass_with_a_reused_paint_callback_is_painted() {
+        let shared: Arc<dyn core::any::Any + Send + Sync> = Arc::new(());
+        let last = paint_of(vec![square(), callback(&shared)]);
+        let painting = paint_of(vec![square(), callback(&shared)]);
+        assert!(last == painting, "the reused callback compares equal");
+        assert!(needs_paint(Some(&last), &painting, false));
+    }
+
+    /// A paint callback nested in a shape vector or a paint chunk makes its pass painted again.
+    #[test]
+    fn a_pass_with_a_nested_paint_callback_is_painted() {
+        let shared: Arc<dyn core::any::Any + Send + Sync> = Arc::new(());
+        let nested_in_vec = || {
+            paint_of(vec![egui::Shape::Vec(vec![
+                square(),
+                egui::Shape::Vec(vec![callback(&shared)]),
+            ])])
+        };
+        assert!(needs_paint(Some(&nested_in_vec()), &nested_in_vec(), false));
+
+        let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let chunk: Arc<[egui::epaint::ClippedShape]> =
+            Arc::from(vec![egui::epaint::ClippedShape::new(
+                clip,
+                callback(&shared),
+            )]);
+        let nested_in_chunk = || paint_of(vec![egui::Shape::PaintChunk(Arc::clone(&chunk))]);
+        assert!(needs_paint(
+            Some(&nested_in_chunk()),
+            &nested_in_chunk(),
+            false
+        ));
+
+        let plain_chunk: Arc<[egui::epaint::ClippedShape]> =
+            Arc::from(vec![egui::epaint::ClippedShape::new(clip, square())]);
+        let unchanged_chunk = || paint_of(vec![egui::Shape::PaintChunk(Arc::clone(&plain_chunk))]);
+        assert!(
+            !needs_paint(Some(&unchanged_chunk()), &unchanged_chunk(), false),
+            "a chunk without callbacks is still skipped"
+        );
+    }
+
+    /// A mesh with a user texture, whose pixels the app can replace under the same id, makes its
+    /// pass painted again; one with a texture egui manages does not.
+    #[test]
+    fn a_pass_with_a_user_texture_is_painted() {
+        let mesh = |texture_id| {
+            let mut mesh = egui::Mesh::with_texture(texture_id);
+            mesh.add_rect_with_uv(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0)),
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            paint_of(vec![egui::Shape::mesh(mesh)])
+        };
+        let user = egui::TextureId::User(7);
+        assert!(needs_paint(Some(&mesh(user)), &mesh(user), false));
+        let managed = egui::TextureId::Managed(7);
+        assert!(!needs_paint(Some(&mesh(managed)), &mesh(managed), false));
+
+        let textured_rect = || {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0));
+            paint_of(vec![egui::Shape::Rect(
+                egui::epaint::RectShape::filled(rect, 0.0, egui::Color32::WHITE).with_texture(
+                    user,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                ),
+            )])
+        };
+        assert!(needs_paint(Some(&textured_rect()), &textured_rect(), false));
+
+        let nested_mesh = || {
+            let LastPaint { shapes, .. } = mesh(user);
+            let chunk: Arc<[egui::epaint::ClippedShape]> = Arc::from(shapes);
+            paint_of(vec![egui::Shape::Vec(vec![
+                square(),
+                egui::Shape::PaintChunk(chunk),
+            ])])
+        };
+        assert!(
+            needs_paint(Some(&nested_mesh()), &nested_mesh(), false),
+            "a user texture nested in a vector and a chunk is painted"
+        );
     }
 
     /// A painter whose instance has no backends, so no driver is loaded.

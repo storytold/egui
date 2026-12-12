@@ -401,6 +401,9 @@ impl ViewportRepaintInfo {
 pub type PointerMoveGate =
     Arc<dyn Fn(&Context, ViewportId, Option<Pos2>, Pos2) -> bool + Send + Sync>;
 
+/// Publishes text selected for Cut from the given viewport. Returns whether publication succeeded.
+pub type TextCutPublisher = Arc<dyn Fn(ViewportId, &str) -> bool + Send + Sync>;
+
 // ----------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -450,6 +453,7 @@ struct ContextImpl {
 
     /// Asked by an integration whether a pointer move needs a pass ([`Context::set_pointer_move_gate`]).
     pointer_move_gate: Option<PointerMoveGate>,
+    text_cut_publisher: Option<TextCutPublisher>,
 
     /// A move of a window runs no pass by itself ([`Context::set_window_move_needs_pass`]).
     window_move_skips_pass: bool,
@@ -2138,6 +2142,22 @@ impl Context {
     /// error and do nothing. See <https://developer.mozilla.org/en-US/docs/Web/Security/Secure_Contexts>.
     pub fn copy_text(&self, text: String) {
         self.send_cmd(crate::OutputCommand::CopyText(text));
+    }
+
+    /// Sets the publisher that [`crate::TextEdit`] uses to publish a nonempty selection from a regular text field on Cut.
+    /// A failed publication keeps the selection. With `None`, [`crate::TextEdit`] sends a clipboard output command.
+    pub fn set_text_cut_publisher(&self, publisher: Option<TextCutPublisher>) {
+        self.write(|ctx| ctx.text_cut_publisher = publisher);
+    }
+
+    pub(crate) fn publish_text_cut(&self, text: &str) -> bool {
+        let publisher = self.read(|ctx| ctx.text_cut_publisher.clone());
+        if let Some(publisher) = publisher {
+            publisher(self.viewport_id(), text)
+        } else {
+            self.copy_text(text.to_owned());
+            true
+        }
     }
 
     /// Copy the given image to the system clipboard.
