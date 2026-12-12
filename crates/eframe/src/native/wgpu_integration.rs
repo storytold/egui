@@ -1486,6 +1486,13 @@ impl WgpuWinitRunning<'_> {
                     && let Some(viewport) = shared.viewports.get_mut(&viewport_id)
                 {
                     viewport.info.occluded = Some(*is_occluded);
+
+                    // `update_viewport_info` doesn't read `minimized` on macOS once the window
+                    // exists, so nothing clears it when the window is restored from the Dock;
+                    // only `Occluded(false)` arrives then.
+                    if cfg!(target_os = "macos") && !*is_occluded {
+                        viewport.info.minimized = Some(false);
+                    }
                 }
             }
 
