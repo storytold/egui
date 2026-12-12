@@ -44,7 +44,10 @@ use crate::epaint::textures::TexturesDelta;
 use crate::{
     App, AppCreator, CreationContext, NativeOptions, Result, RootViewportMode, Storage,
     ViewportOpenStage,
-    native::{epi_integration::EpiIntegration, winit_integration::sleep_if_invisible_or_minimized},
+    native::{
+        epi_integration::EpiIntegration,
+        winit_integration::{paints_immediate_viewport, sleep_if_invisible_or_minimized},
+    },
 };
 
 // ----------------------------------------------------------------------------
@@ -896,7 +899,9 @@ impl GlowWinitRunning<'_> {
         }
         self.integration.pre_update();
         if mode == PassMode::LogicOnly {
-            let mut output = self.integration.update_logic_only(self.app.as_mut(), input);
+            let mut output =
+                self.integration
+                    .update_logic_only(self.app.as_mut(), input, Vec::new());
             if self.integration.should_close() {
                 return Ok(EventResult::CloseLogicalRoot);
             }
@@ -922,7 +927,9 @@ impl GlowWinitRunning<'_> {
             mut textures_delta,
             mut viewport_output,
             ..
-        } = self.integration.update(self.app.as_mut(), None, input);
+        } = self
+            .integration
+            .update(self.app.as_mut(), None, input, Vec::new());
         if self.integration.should_close() {
             textures_delta.clear();
             return Ok(EventResult::CloseLogicalRoot);
@@ -1006,7 +1013,7 @@ impl GlowWinitRunning<'_> {
             }
         }
 
-        let (raw_input, viewport_ui_cb, is_visible, show_ui) = {
+        let (raw_input, key_tokens, viewport_ui_cb, is_visible, show_ui) = {
             let mut glutin = self.glutin.borrow_mut();
             let egui_ctx = glutin.egui_ctx.clone();
             let Some(viewport) = glutin.viewports.get_mut(&viewport_id) else {
@@ -1028,7 +1035,7 @@ impl GlowWinitRunning<'_> {
             let Some(egui_winit) = viewport.egui_winit.as_mut() else {
                 return Ok(EventResult::Wait);
             };
-            let mut raw_input = egui_winit.take_egui_input(window);
+            let (mut raw_input, key_tokens) = egui_winit.take_egui_input_with_key_tokens(window);
             let viewport_ui_cb = viewport.viewport_ui_cb.clone();
 
             let show_ui = mode == PassMode::Full
@@ -1044,7 +1051,7 @@ impl GlowWinitRunning<'_> {
                 .map(|(id, viewport)| (*id, viewport.info.clone()))
                 .collect();
 
-            (raw_input, viewport_ui_cb, is_visible, show_ui)
+            (raw_input, key_tokens, viewport_ui_cb, is_visible, show_ui)
         };
 
         if !show_ui {
@@ -1059,7 +1066,7 @@ impl GlowWinitRunning<'_> {
                     viewport_commands,
                 } = self
                     .integration
-                    .update_logic_only(self.app.as_mut(), raw_input);
+                    .update_logic_only(self.app.as_mut(), raw_input, key_tokens);
 
                 let mut glutin = self.glutin.borrow_mut();
                 if let Some(viewport) = glutin.viewports.get_mut(&viewport_id) {
@@ -1151,9 +1158,12 @@ impl GlowWinitRunning<'_> {
         // The update function, which could call immediate viewports,
         // so make sure we don't hold any locks here required by the immediate viewports rendeer.
 
-        let full_output =
-            self.integration
-                .update(self.app.as_mut(), viewport_ui_cb.as_deref(), raw_input);
+        let full_output = self.integration.update(
+            self.app.as_mut(),
+            viewport_ui_cb.as_deref(),
+            raw_input,
+            key_tokens,
+        );
 
         // ------------------------------------------------------------
 
@@ -1454,6 +1464,13 @@ impl GlowWinitRunning<'_> {
                     && let Some(viewport) = glutin.viewports.get_mut(&viewport_id)
                 {
                     viewport.info.occluded = Some(*is_occluded);
+
+                    // `update_viewport_info` doesn't read `minimized` on macOS once the window
+                    // exists, so nothing clears it when the window is restored from the Dock;
+                    // only `Occluded(false)` arrives then.
+                    if cfg!(target_os = "macos") && !*is_occluded {
+                        viewport.info.minimized = Some(false);
+                    }
                 }
             }
 
@@ -1985,6 +2002,8 @@ impl GlutinWindowContext {
             self.max_texture_side,
         );
         state.set_clipboard_shortcuts(self.clipboard_shortcuts);
+        #[cfg(target_os = "windows")]
+        super::viewport_hooks::install_windows_clipboard_publisher(&mut state);
         #[cfg(feature = "accesskit")]
         state.init_accesskit(event_loop, &window, self.event_loop_proxy.clone());
         #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -2069,6 +2088,8 @@ impl GlutinWindowContext {
                 self.max_texture_side,
             );
             egui_winit.set_clipboard_shortcuts(self.clipboard_shortcuts);
+            #[cfg(target_os = "windows")]
+            super::viewport_hooks::install_windows_clipboard_publisher(&mut egui_winit);
             egui_winit
         });
 
@@ -2525,14 +2546,16 @@ fn render_immediate_viewport(
         };
         egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
 
-        let mut raw_input = egui_winit.take_egui_input(window);
+        let (mut raw_input, key_tokens) = egui_winit.take_egui_input_with_key_tokens(window);
         raw_input.viewports = glutin
             .viewports
             .iter()
             .map(|(id, viewport)| (*id, viewport.info.clone()))
             .collect();
         raw_input.time = Some(beginning.elapsed().as_secs_f64());
-        super::viewport_hooks::with(|hooks| hooks.raw_input(egui_ctx, &mut raw_input));
+        super::viewport_hooks::with(|hooks| {
+            hooks.raw_input_with_key_tokens(egui_ctx, &mut raw_input, &key_tokens);
+        });
         raw_input
     };
 
@@ -2551,8 +2574,6 @@ fn render_immediate_viewport(
     });
 
     // ---------------------------------------------------
-
-    let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
     let mut glutin = glutin.borrow_mut();
     let logical_root = glutin.failed_opens.is_some();
@@ -2585,55 +2606,59 @@ fn render_immediate_viewport(
         return;
     };
 
-    let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
+    if paints_immediate_viewport(&viewport.info, viewport.show_after_first_paint) {
+        let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+        let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
 
-    change_gl_context(
-        current_gl_context,
-        not_current_gl_context,
-        current_viewport,
-        viewport_id,
-        gl_surface,
-    );
-
-    let current_gl_context = current_gl_context.as_ref().unwrap();
-
-    if !gl_surface.is_current(current_gl_context) {
-        log::error!(
-            "egui::show_viewport_immediate: viewport {:?} ({:?}) was not created on main thread.",
-            viewport.ids.this,
-            viewport.builder.title
+        change_gl_context(
+            current_gl_context,
+            not_current_gl_context,
+            current_viewport,
+            viewport_id,
+            gl_surface,
         );
-    }
 
-    egui_glow::painter::clear(
-        painter.borrow().gl(),
-        screen_size_in_pixels,
-        [0.0, 0.0, 0.0, 0.0],
-    );
+        let current_gl_context = current_gl_context.as_ref().unwrap();
 
-    painter.borrow_mut().paint_and_update_textures(
-        screen_size_in_pixels,
-        pixels_per_point,
-        &clipped_primitives,
-        pending_delta,
-    );
+        if !gl_surface.is_current(current_gl_context) {
+            log::error!(
+                "egui::show_viewport_immediate: viewport {:?} ({:?}) was not created on main thread.",
+                viewport.ids.this,
+                viewport.builder.title
+            );
+        }
 
-    // For windowless documents on Wayland, winit declares non-transparent windows fully opaque. This pass
-    // cleared to transparent black and painted on top of that, so the buffer still has alpha
-    // below one wherever nothing opaque was painted. Some compositors then show stale pixels of
-    // whatever was beneath the window there, so make the buffer as opaque as its declaration.
-    // The swap below commits the opaque region last given to winit, which `transparent_hint`
-    // follows as each command is applied. `Transparent` commands from this pass are applied
-    // after the swap, so like the region they take effect with the next frame.
-    if use_opaque_immediate_framebuffer(logical_root, transparent_hint) && is_wayland_window(window)
-    {
-        make_default_framebuffer_opaque(painter.borrow().gl());
-    }
+        egui_glow::painter::clear(
+            painter.borrow().gl(),
+            screen_size_in_pixels,
+            [0.0, 0.0, 0.0, 0.0],
+        );
 
-    {
-        profiling::scope!("swap_buffers");
-        if let Err(err) = gl_surface.swap_buffers(current_gl_context) {
-            log::error!("swap_buffers failed: {err}");
+        painter.borrow_mut().paint_and_update_textures(
+            screen_size_in_pixels,
+            pixels_per_point,
+            &clipped_primitives,
+            pending_delta,
+        );
+
+        // For windowless documents on Wayland, winit declares non-transparent windows fully opaque. This pass
+        // cleared to transparent black and painted on top of that, so the buffer still has alpha
+        // below one wherever nothing opaque was painted. Some compositors then show stale pixels of
+        // whatever was beneath the window there, so make the buffer as opaque as its declaration.
+        // The swap below commits the opaque region last given to winit, which `transparent_hint`
+        // follows as each command is applied. `Transparent` commands from this pass are applied
+        // after the swap, so like the region they take effect with the next frame.
+        if use_opaque_immediate_framebuffer(logical_root, transparent_hint)
+            && is_wayland_window(window)
+        {
+            make_default_framebuffer_opaque(painter.borrow().gl());
+        }
+
+        {
+            profiling::scope!("swap_buffers");
+            if let Err(err) = gl_surface.swap_buffers(current_gl_context) {
+                log::error!("swap_buffers failed: {err}");
+            }
         }
     }
     if core::mem::take(&mut viewport.show_after_first_paint) {
