@@ -182,6 +182,7 @@ impl CaptureState {
         buffer
     }
 
+    #[cfg(any(feature = "winit", all(test, not(target_arch = "wasm32"))))]
     pub(crate) fn set_output(&self, queue: &wgpu::Queue, white: f32, pq: bool) {
         queue.write_buffer(
             &self.output,
