@@ -41,6 +41,9 @@ winit = ["dep:winit", "winit/rwh_06", "dep:egui", "capture"]
 ## Enables Wayland support for winit.
 wayland = ["winit?/wayland"]
 
+## Query Wayland output luminance and send Vulkan HDR metadata on Linux.
+wayland-hdr = ["wayland", "winit", "dep:wayland-client", "dep:wayland-protocols", "dep:wgpu-hal", "dep:ash"]
+
 ## Enables x11 support for winit.
 x11 = ["winit?/x11"]
 
@@ -73,6 +76,12 @@ wgpu = { workspace = true, features = ["wgsl"] }
 
 egui = { workspace = true, optional = true, default-features = false }
 winit = { workspace = true, optional = true, default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32.12", features = ["client", "staging"], optional = true }
+wgpu-hal = { version = "30", default-features = false, features = ["vulkan"], optional = true }
+ash = { version = "0.38", default-features = false, optional = true }
 
 [dev-dependencies]
 pollster.workspace = true

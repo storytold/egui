@@ -196,6 +196,9 @@ pub struct RendererOptions {
     /// two 8bit values after applying the sRGB OETF function, i.e. if it's not a whole 8bit value in "gamma space".
     /// This means that only inputs from texture interpolation and vertex colors should be affected in practice.
     ///
+    /// Not applied on [`wgpu::TextureFormat::Rgba16Float`] targets (HDR surfaces): half floats don't
+    /// band at 8-bit steps, and the noise would move SDR white off `1.0`.
+    ///
     /// Defaults to true.
     pub dithering: bool,
 
@@ -279,6 +282,11 @@ impl Renderer {
         options: RendererOptions,
     ) -> Self {
         profiling::function_scope!();
+
+        let mut options = options;
+        if output_color_format == wgpu::TextureFormat::Rgba16Float {
+            options.dithering = false;
+        }
 
         let shader = wgpu::ShaderModuleDescriptor {
             label: Some("egui"),
@@ -399,13 +407,26 @@ impl Renderer {
                 bias: wgpu::DepthBiasState::default(),
             });
 
+        // A float target (an scRGB HDR surface, see `WgpuConfiguration::prefer_hdr`) is linear too.
+        let linear_framebuffer = output_color_format == wgpu::TextureFormat::Rgba16Float
+            || output_color_format.is_srgb();
+        if output_color_format.is_srgb() {
+            log::warn!(
+                "Detected a linear (sRGBA aware) framebuffer {output_color_format:?}. egui prefers Rgba8Unorm or Bgra8Unorm"
+            );
+        }
+
         let pipeline = {
             profiling::scope!("create_render_pipeline");
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("egui_pipeline"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
-                    entry_point: Some("vs_main"),
+                    entry_point: Some(if linear_framebuffer {
+                        "vs_main_linear"
+                    } else {
+                        "vs_main"
+                    }),
                     module: &module,
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: 5 * 4,
@@ -435,8 +456,7 @@ impl Renderer {
 
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: Some(if output_color_format.is_srgb() {
-                        log::warn!("Detected a linear (sRGBA aware) framebuffer {output_color_format:?}. egui prefers Rgba8Unorm or Bgra8Unorm");
+                    entry_point: Some(if linear_framebuffer {
                         "fs_main_linear_framebuffer"
                     } else {
                         "fs_main_gamma_framebuffer" // this is what we prefer
@@ -1529,6 +1549,314 @@ mod tests {
             renderer.update_buffers(&device, &queue, &mut encoder, &paint_jobs, &SCREEN);
             assert!(!renderer.mesh_upload_failed);
             queue.submit([encoder.finish()]);
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod blending_tests {
+    use super::*;
+
+    fn render_pixel(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        clear: wgpu::Color,
+        tex_color: epaint::Color32,
+        vertex_color: epaint::Color32,
+        format: wgpu::TextureFormat,
+        options: RendererOptions,
+    ) -> Vec<u8> {
+        let mut renderer = Renderer::new(device, format, options);
+        let tex_id = epaint::TextureId::Managed(0);
+        let delta = epaint::ImageDelta::full(
+            epaint::ColorImage::new([2, 2], vec![tex_color; 4]),
+            epaint::textures::TextureOptions::NEAREST,
+        );
+        renderer.update_texture(device, queue, tex_id, &delta);
+
+        let extent = wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("linear_blend_test_target"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let bytes_per_row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("linear_blend_test_readback"),
+            size: u64::from(bytes_per_row * extent.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let screen = ScreenDescriptor {
+            size_in_pixels: [4, 4],
+            pixels_per_point: 1.0,
+        };
+        let clip_rect = epaint::Rect::from_min_max(
+            epaint::emath::pos2(0.0, 0.0),
+            epaint::emath::pos2(4.0, 4.0),
+        );
+        let mut mesh = epaint::Mesh::with_texture(tex_id);
+        mesh.add_rect_with_uv(
+            clip_rect,
+            epaint::Rect::from_min_max(
+                epaint::emath::pos2(0.5, 0.5),
+                epaint::emath::pos2(0.5, 0.5),
+            ),
+            vertex_color,
+        );
+        let jobs = [epaint::ClippedPrimitive {
+            clip_rect,
+            primitive: Primitive::Mesh(mesh),
+        }];
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let extra = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
+        {
+            let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("linear_blend_test_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            renderer.render(&mut render_pass.forget_lifetime(), &jobs, &screen);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            extent,
+        );
+        queue.submit(core::iter::chain(extra, [encoder.finish()]));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            tx.send(r).expect("channel open");
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("GPU poll succeeds");
+        rx.recv()
+            .expect("map callback runs")
+            .expect("buffer maps cleanly");
+
+        let data = readback
+            .slice(..)
+            .get_mapped_range()
+            .expect("mapped range available");
+        // Sample pixel (1, 1) inside the quad.
+        let stride = format.block_copy_size(None).expect("color format") as usize;
+        let offset = bytes_per_row as usize + stride;
+        data[offset..offset + stride].to_vec()
+    }
+
+    fn render_pixel_rgba16f(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        clear: wgpu::Color,
+        tex_color: epaint::Color32,
+        vertex_color: epaint::Color32,
+    ) -> [f32; 4] {
+        let px = render_pixel(
+            device,
+            queue,
+            clear,
+            tex_color,
+            vertex_color,
+            wgpu::TextureFormat::Rgba16Float,
+            RendererOptions::default(),
+        );
+        core::array::from_fn(|i| crate::f16_to_f32(u16::from_le_bytes([px[2 * i], px[2 * i + 1]])))
+    }
+
+    fn render_pixel_bgra8_srgb(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        clear: wgpu::Color,
+        tex_color: epaint::Color32,
+        vertex_color: epaint::Color32,
+        dithering: bool,
+    ) -> [u8; 4] {
+        let px = render_pixel(
+            device,
+            queue,
+            clear,
+            tex_color,
+            vertex_color,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            RendererOptions {
+                dithering,
+                ..Default::default()
+            },
+        );
+        [px[2], px[1], px[0], px[3]]
+    }
+
+    #[test]
+    fn linear_framebuffer_preserves_opaque_and_translucent_premultiplied_blending() {
+        let Some((device, queue)) = crate::tests::readback_device() else {
+            return;
+        };
+
+        let black = wgpu::Color::BLACK;
+        let white = wgpu::Color::WHITE;
+
+        // 1. Opaque pure white stays exact 1.0.
+        let px = render_pixel_rgba16f(
+            &device,
+            &queue,
+            black,
+            epaint::Color32::WHITE,
+            epaint::Color32::WHITE,
+        );
+        for c in px {
+            assert!(
+                (c - 1.0).abs() < 1e-4,
+                "opaque white must be exact 1.0, got {px:?}"
+            );
+        }
+
+        // 2. 50% translucent white over black is ~0.502 linear (not darkened to ~0.214).
+        let half_white = epaint::Color32::from_white_alpha(128);
+        let expected_alpha = 128.0 / 255.0;
+        let px = render_pixel_rgba16f(&device, &queue, black, epaint::Color32::WHITE, half_white);
+        for c in &px[..3] {
+            assert!(
+                (*c - expected_alpha).abs() < 0.005,
+                "50% translucent white over black must be ~{expected_alpha}, got {px:?}"
+            );
+        }
+        assert!(
+            (px[3] - 1.0).abs() < 1e-4,
+            "destination alpha stays opaque, got {px:?}"
+        );
+
+        // 3. 50% translucent white over white stays 1.0 (not darkened to ~0.714).
+        let px = render_pixel_rgba16f(&device, &queue, white, epaint::Color32::WHITE, half_white);
+        for c in px {
+            assert!(
+                (c - 1.0).abs() < 0.005,
+                "50% translucent white over white must stay 1.0, got {px:?}"
+            );
+        }
+
+        // 4. Translucent white glyph texture tinted with opaque mid-gray over matching mid-gray
+        //    background must remain invariant (no dark halo).
+        let mid_gray = epaint::Color32::from_gray(188);
+        let mid_linear = epaint::ecolor::linear_f32_from_gamma_u8(188);
+        let mid_bg = wgpu::Color {
+            r: f64::from(mid_linear),
+            g: f64::from(mid_linear),
+            b: f64::from(mid_linear),
+            a: 1.0,
+        };
+        let px = render_pixel_rgba16f(&device, &queue, mid_bg, half_white, mid_gray);
+        for c in &px[..3] {
+            assert!(
+                (*c - mid_linear).abs() < 0.005,
+                "translucent glyph over matching mid-gray must stay {mid_linear}, got {px:?}"
+            );
+        }
+
+        // 5. Additive vertex color adds cleanly in linear space without NaN or zeroing.
+        let base_bg = wgpu::Color {
+            r: 0.25,
+            g: 0.25,
+            b: 0.25,
+            a: 1.0,
+        };
+        let additive_red = epaint::Color32::from_rgb_additive(188, 0, 0);
+        let px = render_pixel_rgba16f(
+            &device,
+            &queue,
+            base_bg,
+            epaint::Color32::WHITE,
+            additive_red,
+        );
+        assert!(
+            (px[0] - (0.25 + mid_linear)).abs() < 0.005
+                && (px[1] - 0.25).abs() < 0.005
+                && (px[2] - 0.25).abs() < 0.005,
+            "additive red must add {mid_linear} to red channel only, got {px:?}"
+        );
+
+        // 6. Semi-additive vertex color with tiny alpha stays finite and bounded (no HDR flash).
+        let semi_additive = epaint::Color32::from_rgba_premultiplied(255, 0, 0, 1);
+        let px = render_pixel_rgba16f(
+            &device,
+            &queue,
+            black,
+            epaint::Color32::WHITE,
+            semi_additive,
+        );
+        assert!(
+            px.iter().all(|c| c.is_finite()) && px[0] <= 1.05,
+            "semi-additive color must stay finite and bounded, got {px:?}"
+        );
+
+        // 7. 8-bit sRGB framebuffer (both dithered and undithered) preserves opaque white and
+        //    translucent blending cleanly.
+        for dithering in [false, true] {
+            let opaque = render_pixel_bgra8_srgb(
+                &device,
+                &queue,
+                black,
+                epaint::Color32::WHITE,
+                epaint::Color32::WHITE,
+                dithering,
+            );
+            assert_eq!(
+                opaque,
+                [255, 255, 255, 255],
+                "Bgra8UnormSrgb opaque white (dithering={dithering})"
+            );
+            let over_white = render_pixel_bgra8_srgb(
+                &device,
+                &queue,
+                white,
+                epaint::Color32::WHITE,
+                half_white,
+                dithering,
+            );
+            assert!(
+                over_white[..3].iter().all(|&c| c >= 254),
+                "Bgra8UnormSrgb 50% white over white must stay white (dithering={dithering}), got {over_white:?}"
+            );
+            let over_black = render_pixel_bgra8_srgb(
+                &device,
+                &queue,
+                black,
+                epaint::Color32::WHITE,
+                half_white,
+                dithering,
+            );
+            // Linear 128/255 (~0.502) encoded to sRGB is ~188 (allow +/- 2 for dithering).
+            assert!(
+                over_black[..3].iter().all(|&c| c.abs_diff(188) <= 2),
+                "Bgra8UnormSrgb 50% white over black must be ~188 (dithering={dithering}), got {over_black:?}"
+            );
         }
     }
 }

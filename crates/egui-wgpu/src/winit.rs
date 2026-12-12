@@ -9,7 +9,11 @@ use core::num::NonZeroU32;
 use egui::{Context, ViewportId, ViewportIdMap, ViewportIdSet};
 use std::sync::Arc;
 
+mod hdr;
+
 struct SurfaceState {
+    hdr: hdr::WindowHdr,
+    capture: Option<CaptureState>,
     surface: wgpu::Surface<'static>,
     // The window `surface` holds on to, if it holds one (not with `set_window_unsafe`).
     window: Option<Arc<winit::window::Window>>,
@@ -152,7 +156,6 @@ pub struct Painter {
     /// Set once the transparency warning has been logged, so a window that opens often
     /// (a tooltip) does not log it each time.
     warned_no_transparency: bool,
-    screen_capture_state: Option<CaptureState>,
 
     instance: wgpu::Instance,
     render_state: Option<RenderState>,
@@ -194,7 +197,6 @@ impl Painter {
             options,
             support_transparent_backbuffer,
             warned_no_transparency: false,
-            screen_capture_state: None,
 
             instance,
             render_state: None,
@@ -334,6 +336,7 @@ impl Painter {
         let mut surf_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: render_state.target_format,
+            color_space: render_state.hdr_color_space.unwrap_or_default(),
             present_mode,
             alpha_mode: surface_state.alpha_mode,
             view_formats: vec![render_state.target_format],
@@ -349,6 +352,12 @@ impl Painter {
         surface_state
             .surface
             .configure(&render_state.device, &surf_config);
+        #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+        if let Some(space) = render_state.hdr_color_space {
+            surface_state
+                .hdr
+                .set_metadata(&render_state.device, &surface_state.surface, space);
+        }
     }
 
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
@@ -594,6 +603,8 @@ impl Painter {
         self.surfaces.insert(
             viewport_id,
             SurfaceState {
+                hdr: Default::default(),
+                capture: None,
                 surface,
                 window,
                 width: fit_width,
@@ -872,6 +883,50 @@ impl Painter {
 
         let surface_state = self.surfaces.get_mut(&viewport_id)?;
 
+        if let Some(space) = render_state.hdr_color_space {
+            let prev_headroom = surface_state.hdr.headroom;
+            let prev_white = surface_state.hdr.white;
+            let prev_white_nits = surface_state.hdr.white_nits;
+            surface_state
+                .hdr
+                .refresh(window, &surface_state.surface, render_state, space);
+
+            let mut changed = prev_headroom != surface_state.hdr.headroom
+                || prev_white != surface_state.hdr.white
+                || prev_white_nits != surface_state.hdr.white_nits;
+
+            {
+                let mut headrooms = render_state.display_headrooms.write();
+                if headrooms.get(&viewport_id).copied() != Some(surface_state.hdr.headroom) {
+                    headrooms.insert(viewport_id, surface_state.hdr.headroom);
+                    changed = true;
+                }
+            }
+            if viewport_id == ViewportId::ROOT {
+                let mut headroom = render_state.display_headroom.write();
+                if *headroom != surface_state.hdr.headroom {
+                    *headroom = surface_state.hdr.headroom;
+                    changed = true;
+                }
+                let mut sdr_white = render_state.sdr_white_nits.write();
+                if *sdr_white != surface_state.hdr.white_nits {
+                    *sdr_white = surface_state.hdr.white_nits;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.context.request_repaint_of(viewport_id);
+                if viewport_id != ViewportId::ROOT {
+                    self.context.request_repaint_of(ViewportId::ROOT);
+                }
+            }
+            self.context
+                .request_repaint_after_for(hdr::REFRESH_INTERVAL, viewport_id);
+        }
+        let pq = render_state.hdr_color_space == Some(wgpu::SurfaceColorSpace::Bt2100Pq);
+        let white = surface_state.hdr.white;
+        let transform_output = pq || white != 1.0;
+
         let mut encoder =
             render_state
                 .device
@@ -960,7 +1015,7 @@ impl Painter {
         {
             let renderer = render_state.renderer.read();
 
-            let target_texture = if capture {
+            let target_texture = if capture || transform_output {
                 // The frame we would have presented decides the capture, when there is one.
                 // Without it we have only the surface we configured, which is the same thing
                 // as long as no resize is in flight.
@@ -982,10 +1037,11 @@ impl Painter {
                     return None;
                 }
 
-                let capture_state = self
-                    .screen_capture_state
+                let capture_state = surface_state
+                    .capture
                     .get_or_insert_with(|| CaptureState::new(&render_state.device, size, format));
                 capture_state.update(&render_state.device, size);
+                capture_state.set_output(&render_state.queue, white, pq);
 
                 &capture_state.texture
             } else if let Some(output_frame) = &output_frame {
@@ -1061,12 +1117,17 @@ impl Painter {
                 &screen_descriptor,
             );
 
-            if capture && let Some(capture_state) = &mut self.screen_capture_state {
+            if capture && let Some(capture_state) = &mut surface_state.capture {
                 capture_buffer = Some(capture_state.copy_textures(
                     &render_state.device,
                     output_frame.as_ref(),
                     &mut encoder,
                 ));
+            } else if transform_output
+                && let Some(state) = &surface_state.capture
+                && let Some(output) = &output_frame
+            {
+                state.present(&output.texture, &mut encoder);
             }
         }
 
@@ -1101,9 +1162,9 @@ impl Painter {
         }
 
         if let Some(capture_buffer) = capture_buffer
-            && let Some(screen_capture_state) = &mut self.screen_capture_state
+            && let Some(capture_state) = &mut surface_state.capture
         {
-            screen_capture_state.read_screen_rgba(capture_buffer, capture_data);
+            capture_state.read_screen_rgba(capture_buffer, capture_data);
         }
 
         let output_frame = output_frame?;
@@ -1125,6 +1186,12 @@ impl Painter {
             .retain(|id, _| active_viewports.contains(id));
         self.transparent
             .retain(|id, _| active_viewports.contains(id));
+        if let Some(render_state) = &self.render_state {
+            render_state
+                .display_headrooms
+                .write()
+                .retain(|id, _| active_viewports.contains(id));
+        }
     }
 
     /// Whether the device has been lost; see [`RenderState::is_device_lost`].

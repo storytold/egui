@@ -37,6 +37,9 @@ pub mod capture;
 #[cfg(feature = "winit")]
 pub mod winit;
 
+#[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+mod wayland_hdr;
+
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -140,6 +143,22 @@ pub struct RenderState {
 
     /// The target texture format used for presenting to the window.
     pub target_format: wgpu::TextureFormat,
+
+    /// Color space of the HDR window, when the application requested one.
+    pub hdr_color_space: Option<wgpu::SurfaceColorSpace>,
+
+    /// Current peak luminance relative to SDR white for the root viewport.
+    /// The native painter refreshes this while the HDR window is visible.
+    pub display_headroom: Arc<RwLock<Option<f32>>>,
+
+    /// Current peak luminance relative to SDR white for each viewport.
+    /// The native painter refreshes this for every HDR viewport (root and floating).
+    #[cfg(feature = "capture")]
+    pub display_headrooms: Arc<RwLock<egui::ViewportIdMap<Option<f32>>>>,
+
+    /// Current display SDR reference white level in nits for the root viewport, if reported.
+    /// On Windows HDR, this tracks the OS SDR Content Brightness slider live.
+    pub sdr_white_nits: Arc<RwLock<Option<f32>>>,
 
     /// Egui renderer responsible for drawing the UI.
     pub renderer: Arc<RwLock<Renderer>>,
@@ -295,9 +314,18 @@ impl RenderState {
 
                 let (device, queue) = {
                     profiling::scope!("request_device");
-                    adapter
-                        .request_device(&(*device_descriptor)(&adapter))
-                        .await?
+                    let desc = (*device_descriptor)(&adapter);
+                    #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+                    let with_metadata = config
+                        .prefer_hdr
+                        .then(|| wayland_hdr::open_device(&adapter, &desc))
+                        .flatten();
+                    #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
+                    let with_metadata = None;
+                    match with_metadata {
+                        Some(pair) => pair,
+                        None => adapter.request_device(&desc).await?,
+                    }
                 };
 
                 (instance.clone(), adapter, device, queue)
@@ -312,16 +340,40 @@ impl RenderState {
 
         log_adapter_info(&adapter.get_info());
 
-        let target_format = if let Some(target_format_for_adapter) = target_format_for_adapter {
-            target_format_for_adapter(&adapter.get_info())
+        let capabilities = {
+            profiling::scope!("get_capabilities");
+            compatible_surface.map(|s| s.get_capabilities(&adapter))
+        };
+        let surface_formats = capabilities.as_ref().map_or_else(
+            || vec![wgpu::TextureFormat::Rgba8Unorm],
+            |c| c.formats.clone(),
+        );
+        let info = compatible_surface
+            .filter(|_| config.prefer_hdr)
+            .map(|s| s.display_hdr_info(&adapter));
+        let headroom = info
+            .as_ref()
+            .and_then(wgpu::DisplayHdrInfo::tone_map_headroom);
+        let sdr_white_nits = info
+            .as_ref()
+            .and_then(|i| i.luminance)
+            .and_then(|l| l.sdr_white_nits)
+            .filter(|n| n.is_finite() && *n > 0.0);
+        let windows_hdr = info.as_ref().is_some_and(|i| {
+            i.coarse
+                .and_then(|c| c.high_dynamic_range)
+                .unwrap_or_else(|| headroom.is_some_and(|h| h > 1.0))
+        });
+        // DWM can change the appearance of an FP16 window on SDR-only outputs.
+        let hdr_color_space = capabilities
+            .as_ref()
+            .filter(|_| config.prefer_hdr && (!cfg!(windows) || windows_hdr))
+            .and_then(hdr_color_space);
+        let target_format = if let Some(select) = target_format_for_adapter {
+            select(&adapter.get_info())
+        } else if hdr_color_space.is_some() {
+            wgpu::TextureFormat::Rgba16Float
         } else {
-            let surface_formats = {
-                profiling::scope!("get_capabilities");
-                compatible_surface.map_or_else(
-                    || vec![wgpu::TextureFormat::Rgba8Unorm],
-                    |s| s.get_capabilities(&adapter).formats,
-                )
-            };
             crate::preferred_framebuffer_format(&surface_formats)?
         };
 
@@ -334,6 +386,15 @@ impl RenderState {
         #[cfg(not(feature = "winit"))]
         let renderer = Renderer::new(&device, target_format, options);
 
+        #[cfg(feature = "capture")]
+        let display_headrooms = {
+            let mut map = egui::ViewportIdMap::default();
+            if headroom.is_some() {
+                map.insert(egui::ViewportId::ROOT, headroom);
+            }
+            Arc::new(RwLock::new(map))
+        };
+
         // On wasm, depending on feature flags, wgpu objects may or may not implement sync.
         // It doesn't make sense to switch to Rc for that special usecase, so simply disable the lint.
         #[allow(clippy::allow_attributes, clippy::arc_with_non_send_sync)] // For wasm
@@ -345,6 +406,11 @@ impl RenderState {
             device,
             queue,
             target_format,
+            hdr_color_space,
+            display_headroom: Arc::new(RwLock::new(headroom)),
+            #[cfg(feature = "capture")]
+            display_headrooms,
+            sdr_white_nits: Arc::new(RwLock::new(sdr_white_nits)),
             renderer: Arc::new(RwLock::new(renderer)),
             device_lost: Arc::new(AtomicBool::new(false)),
         };
@@ -354,6 +420,17 @@ impl RenderState {
             render_state.set_device_lost_callback(|_, _| {});
         }
         Ok(render_state)
+    }
+
+    /// Current peak luminance relative to SDR white for `viewport_id`, if known.
+    ///
+    /// Falls back to [`Self::display_headroom`] when `viewport_id` has no per-viewport entry yet.
+    #[cfg(feature = "capture")]
+    pub fn viewport_headroom(&self, viewport_id: egui::ViewportId) -> Option<f32> {
+        if let Some(&headroom) = self.display_headrooms.read().get(&viewport_id) {
+            return headroom;
+        }
+        *self.display_headroom.read()
     }
 
     /// Whether [`Self::device`] has been lost.
@@ -453,6 +530,13 @@ pub struct WgpuConfiguration {
     /// in that case either.
     pub on_surface_status:
         Arc<dyn Fn(&wgpu::CurrentSurfaceTexture) -> SurfaceErrorAction + Send + Sync>,
+
+    /// Prefer a floating-point HDR window when the surface supports it. The native
+    /// painter uses extended linear sRGB or, with `wayland-hdr`, BT.2100 PQ.
+    /// On Windows this requires an HDR display at startup. The renderer reads this
+    /// option once. Window screenshots use SDR sRGB and clip highlights above white.
+    /// Defaults to `false`.
+    pub prefer_hdr: bool,
 }
 
 // Compile-time check that `WgpuConfiguration` is `Send + Sync`.
@@ -477,10 +561,12 @@ impl core::fmt::Debug for WgpuConfiguration {
             surface,
             wgpu_setup,
             on_surface_status: _,
+            prefer_hdr,
         } = self;
         f.debug_struct("WgpuConfiguration")
             .field("surface", &surface)
             .field("wgpu_setup", &wgpu_setup)
+            .field("prefer_hdr", &prefer_hdr)
             .finish_non_exhaustive()
     }
 }
@@ -524,6 +610,7 @@ impl Default for WgpuConfiguration {
                     SurfaceErrorAction::SkipFrame
                 }
             }),
+            prefer_hdr: false,
         }
     }
 }
@@ -548,6 +635,36 @@ pub fn preferred_framebuffer_format(
         .first()
         .copied()
         .ok_or(WgpuError::NoSurfaceFormatsAvailable)
+}
+
+/// The HDR framebuffer format a surface with these capabilities offers, if any.
+///
+/// That is [`wgpu::TextureFormat::Rgba16Float`] in the extended linear sRGB color space (scRGB,
+/// where `1.0` is SDR white and larger values are brighter). With [`wgpu::SurfaceColorSpace::Auto`] (the default), wgpu configures an `Rgba16Float` surface
+/// in exactly that color space when it is supported. See [`WgpuConfiguration::prefer_hdr`].
+pub fn preferred_hdr_framebuffer_format(
+    capabilities: &wgpu::SurfaceCapabilities,
+) -> Option<wgpu::TextureFormat> {
+    let format = wgpu::TextureFormat::Rgba16Float;
+    (capabilities.formats.contains(&format)
+        && capabilities
+            .color_spaces(format)
+            .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR))
+    .then_some(format)
+}
+
+fn hdr_color_space(capabilities: &wgpu::SurfaceCapabilities) -> Option<wgpu::SurfaceColorSpace> {
+    if preferred_hdr_framebuffer_format(capabilities).is_some() {
+        return Some(wgpu::SurfaceColorSpace::ExtendedSrgbLinear);
+    }
+    // Some Wayland compositors advertise PQ as their only HDR presentation space.
+    let format = wgpu::TextureFormat::Rgba16Float;
+    (cfg!(all(target_os = "linux", feature = "wayland-hdr"))
+        && capabilities.formats.contains(&format)
+        && capabilities
+            .color_spaces(format)
+            .contains(wgpu::SurfaceColorSpaces::BT2100_PQ))
+    .then_some(wgpu::SurfaceColorSpace::Bt2100Pq)
 }
 
 /// Takes epi's depth/stencil bits and returns the corresponding wgpu format.
@@ -667,12 +784,85 @@ pub fn parse_vendor_id(vendor_id: u32) -> &'static str {
     }
 }
 
+#[cfg(any(feature = "capture", all(test, not(target_arch = "wasm32"))))]
+/// The value of an IEEE 754 half float.
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1f);
+    let frac = f32::from(h & 0x3ff);
+    match exp {
+        0 => sign * frac * 2f32.powi(-24),
+        31 => {
+            if frac == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use super::{RenderState, RendererOptions, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    use super::{
+        RenderState, RendererOptions, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew,
+        preferred_framebuffer_format, preferred_hdr_framebuffer_format,
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn readback_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            log::warn!("No GPU adapter available for readback");
+            return None;
+        };
+        log::info!("Readback adapter: {:?}", adapter.get_info().name);
+        Some(
+            pollster::block_on(adapter.request_device(&Default::default()))
+                .expect("request device"),
+        )
+    }
+
+    fn capabilities(
+        formats: &[(wgpu::TextureFormat, wgpu::SurfaceColorSpaces)],
+    ) -> wgpu::SurfaceCapabilities {
+        wgpu::SurfaceCapabilities {
+            formats: formats.iter().map(|(f, _)| *f).collect(),
+            format_capabilities: formats
+                .iter()
+                .map(|(format, color_spaces)| wgpu::SurfaceFormatCapabilities {
+                    format: *format,
+                    color_spaces: *color_spaces,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hdr_format_needs_rgba16float_in_extended_linear_srgb() {
+        use wgpu::{SurfaceColorSpaces as Cs, TextureFormat as F};
+        let hdr = capabilities(&[
+            (F::Bgra8Unorm, Cs::SRGB),
+            (F::Rgba16Float, Cs::SRGB | Cs::EXTENDED_SRGB_LINEAR),
+        ]);
+        assert_eq!(preferred_hdr_framebuffer_format(&hdr), Some(F::Rgba16Float));
+        // fp16 offered, but not as scRGB: no HDR
+        let srgb_only = capabilities(&[(F::Bgra8Unorm, Cs::SRGB), (F::Rgba16Float, Cs::SRGB)]);
+        assert_eq!(preferred_hdr_framebuffer_format(&srgb_only), None);
+        // an SDR surface
+        let sdr = capabilities(&[(F::Bgra8Unorm, Cs::SRGB)]);
+        assert_eq!(preferred_hdr_framebuffer_format(&sdr), None);
+        // the 8-bit choice is unchanged either way
+        assert_eq!(
+            preferred_framebuffer_format(&hdr.formats).ok(),
+            Some(F::Bgra8Unorm)
+        );
+    }
 
     fn noop_instance_descriptor() -> wgpu::InstanceDescriptor {
         wgpu::InstanceDescriptor {
@@ -771,5 +961,68 @@ mod tests {
         lose(&render_state.device);
         let calls = calls.load(Ordering::Relaxed);
         assert_eq!(calls, 1, "the callback was replaced");
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn viewport_headroom_tracks_each_viewport_and_falls_back_to_root() {
+        let render_state = render_state(
+            WgpuSetupCreateNew {
+                instance_descriptor: noop_instance_descriptor(),
+                ..WgpuSetupCreateNew::without_display_handle()
+            }
+            .into(),
+        );
+        let floating = egui::ViewportId::from_hash_of("floating_monitor");
+
+        assert_eq!(
+            render_state.viewport_headroom(egui::ViewportId::ROOT),
+            None,
+            "initial root headroom is None on noop backend"
+        );
+        assert_eq!(
+            *render_state.sdr_white_nits.read(),
+            None,
+            "initial sdr_white_nits is None on noop backend"
+        );
+
+        // Fallback to root `display_headroom` when viewport has no explicit entry.
+        *render_state.display_headroom.write() = Some(1.5);
+        assert_eq!(
+            render_state.viewport_headroom(floating),
+            Some(1.5),
+            "unknown viewport falls back to root display_headroom"
+        );
+
+        // Per-viewport override takes precedence over root (e.g. HDR floating monitor vs SDR root).
+        render_state
+            .display_headrooms
+            .write()
+            .insert(egui::ViewportId::ROOT, Some(1.0));
+        render_state
+            .display_headrooms
+            .write()
+            .insert(floating, Some(2.5));
+        assert_eq!(
+            render_state.viewport_headroom(egui::ViewportId::ROOT),
+            Some(1.0),
+            "root entry overrides fallback"
+        );
+        assert_eq!(
+            render_state.viewport_headroom(floating),
+            Some(2.5),
+            "floating viewport reports its own headroom"
+        );
+
+        // Explicit `None` entry for a viewport is respected instead of returning root's value.
+        render_state
+            .display_headrooms
+            .write()
+            .insert(floating, None);
+        assert_eq!(
+            render_state.viewport_headroom(floating),
+            None,
+            "explicit None per-viewport entry is preserved"
+        );
     }
 }

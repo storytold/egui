@@ -1,3 +1,4 @@
+use crate::f16_to_f32;
 use egui::ScreenshotCallback;
 use epaint::ColorImage;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use wgpu::{BindGroupLayout, MultisampleState, StoreOp};
 /// be captured.
 pub struct CaptureState {
     padding: BufferPadding,
+    output: wgpu::Buffer,
     pub texture: wgpu::Texture,
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
@@ -54,11 +56,19 @@ impl CaptureState {
 
         let bind_group_layout = pipeline.get_bind_group_layout(0);
 
+        use wgpu::util::DeviceExt as _;
+        let output = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("egui presentation transform"),
+            contents: bytemuck::bytes_of(&[1.0f32, 0.0, 0.0, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
         let (texture, padding, bind_group) =
-            Self::create_texture(device, size, format, &bind_group_layout);
+            Self::create_texture(device, size, format, &bind_group_layout, &output);
 
         Self {
             padding,
+            output,
             texture,
             pipeline,
             bind_group,
@@ -70,6 +80,7 @@ impl CaptureState {
         size: wgpu::Extent3d,
         format: wgpu::TextureFormat,
         layout: &BindGroupLayout,
+        output: &wgpu::Buffer,
     ) -> (wgpu::Texture, BufferPadding, wgpu::BindGroup) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("egui_screen_capture_texture"),
@@ -84,16 +95,22 @@ impl CaptureState {
             view_formats: &[],
         });
 
-        let padding = BufferPadding::new(size.width);
+        let padding = BufferPadding::new(size.width, format);
 
         let view = texture.create_view(&Default::default());
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: output.as_entire_binding(),
+                },
+            ],
             label: None,
         });
 
@@ -109,6 +126,7 @@ impl CaptureState {
                 size,
                 format,
                 &self.pipeline.get_bind_group_layout(0),
+                &self.output,
             );
             self.texture = new_texture;
             self.padding = padding;
@@ -158,32 +176,42 @@ impl CaptureState {
             tex_extent,
         );
 
-        // Blit to the surface, for the frame that is actually shown. A hidden window has no
-        // surface texture to blit to, and nothing to show: the capture above is all we want.
-        if let Some(output_frame) = output_frame {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("texture_copy"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &output_frame.texture.create_view(&Default::default()),
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-                multiview_mask: None,
-            });
-
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.draw(0..3, 0..1);
+        if let Some(output) = output_frame {
+            self.present(&output.texture, encoder);
         }
-
         buffer
+    }
+
+    #[cfg(any(feature = "winit", all(test, not(target_arch = "wasm32"))))]
+    pub(crate) fn set_output(&self, queue: &wgpu::Queue, white: f32, pq: bool) {
+        queue.write_buffer(
+            &self.output,
+            0,
+            bytemuck::bytes_of(&[white, f32::from(u8::from(pq)), 0.0, 0.0]),
+        );
+    }
+
+    pub(crate) fn present(&self, output: &wgpu::Texture, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("texture_copy"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &output.create_view(&Default::default()),
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Handles copying from the [`CaptureState`] texture to the surface texture and the cpu
@@ -199,11 +227,13 @@ impl CaptureState {
         let tex_extent = self.texture.size();
         let padding = self.padding;
         let to_rgba = match format {
-            wgpu::TextureFormat::Rgba8Unorm => [0, 1, 2, 3],
+            // (an scRGB HDR surface, `Rgba16Float`, is linear half floats: read back as sRGB below,
+            // with HDR values clipped)
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba16Float => [0, 1, 2, 3],
             wgpu::TextureFormat::Bgra8Unorm => [2, 1, 0, 3],
             _ => {
                 log::error!(
-                    "Screen can't be captured unless the surface format is Rgba8Unorm or Bgra8Unorm. Current surface format is {format:?}"
+                    "Screen can't be captured unless the surface format is Rgba8Unorm, Bgra8Unorm or Rgba16Float. Current surface format is {format:?}"
                 );
                 return;
             }
@@ -225,6 +255,10 @@ impl CaptureState {
             };
             for padded_row in mapped_range.chunks(padding.padded_bytes_per_row as usize) {
                 let row = &padded_row[..padding.unpadded_bytes_per_row as usize];
+                if format == wgpu::TextureFormat::Rgba16Float {
+                    pixels.extend(row.chunks_exact(8).map(linear_f16_to_color32));
+                    continue;
+                }
                 for color in row.chunks(4) {
                     pixels.push(epaint::Color32::from_rgba_premultiplied(
                         color[to_rgba[0]],
@@ -254,9 +288,34 @@ struct BufferPadding {
     padded_bytes_per_row: u32,
 }
 
+/// One `Rgba16Float` pixel (little-endian, linear, premultiplied) as a gamma-encoded
+/// [`epaint::Color32`]; values outside `0..=1` (HDR highlights) are clipped.
+///
+/// Gamma-encoding premultiplied channels is exact only for opaque pixels (encoding and
+/// premultiplying don't commute otherwise). That's fine here: window captures are opaque.
+fn linear_f16_to_color32(px: &[u8]) -> epaint::Color32 {
+    let channel = |i: usize| {
+        let bits = px
+            .get(i..i + 2)
+            .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+        f16_to_f32(bits).clamp(0.0, 1.0)
+    };
+    let gamma = epaint::ecolor::gamma_u8_from_linear_f32;
+    epaint::Color32::from_rgba_premultiplied(
+        gamma(channel(0)),
+        gamma(channel(2)),
+        gamma(channel(4)),
+        epaint::ecolor::linear_u8_from_linear_f32(channel(6)),
+    )
+}
+
 impl BufferPadding {
-    fn new(width: u32) -> Self {
-        let bytes_per_pixel = core::mem::size_of::<u32>() as u32;
+    fn new(width: u32, format: wgpu::TextureFormat) -> Self {
+        let bytes_per_pixel = if format == wgpu::TextureFormat::Rgba16Float {
+            8
+        } else {
+            core::mem::size_of::<u32>() as u32
+        };
         let unpadded_bytes_per_row = width * bytes_per_pixel;
         let padded_bytes_per_row =
             wgpu::util::align_to(unpadded_bytes_per_row, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -264,5 +323,116 @@ impl BufferPadding {
             unpadded_bytes_per_row,
             padded_bytes_per_row,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hdr_blit_preserves_highlights_and_encodes_pq_after_composition() {
+        let Some((device, queue)) = crate::tests::readback_device() else {
+            return;
+        };
+        let size = wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let scene = CaptureState::new(&device, size, wgpu::TextureFormat::Rgba16Float);
+        let mut output = CaptureState::new(&device, size, wgpu::TextureFormat::Rgba16Float);
+        for (white, pq, expected) in [
+            (2.0, false, [4.0, 2.0, 1.0]),
+            (100.0, true, [0.556326, 0.514262, 0.452572]),
+        ] {
+            scene.set_output(&queue, white, pq);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let view = scene.texture.create_view(&Default::default());
+            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 2.0,
+                            g: 1.0,
+                            b: 0.5,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            }));
+            scene.present(&output.texture, &mut encoder);
+            let readback = output.copy_textures(&device, None, &mut encoder);
+            queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            readback
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            rx.recv().unwrap().unwrap();
+            let data = readback.slice(..).get_mapped_range().unwrap();
+            for (bytes, expected) in data.chunks_exact(2).zip(expected) {
+                let value = f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
+                assert!(
+                    (value - expected).abs() < 0.001,
+                    "{value} vs {expected} (PQ {pq})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn half_floats_decode() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0x3800), 0.5);
+        assert_eq!(f16_to_f32(0x4c00), 16.0);
+        assert_eq!(f16_to_f32(0xbc00), -1.0);
+        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24), "smallest subnormal");
+        assert_eq!(f16_to_f32(0x7c00), f32::INFINITY);
+        assert!(f16_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn scrgb_pixels_read_back_as_srgb() {
+        let px = |r: u16, g: u16, b: u16, a: u16| {
+            [r, g, b, a]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        // SDR white, an HDR highlight (16.0, clipped) and black, all opaque
+        assert_eq!(
+            linear_f16_to_color32(&px(0x3c00, 0x4c00, 0x0000, 0x3c00)),
+            epaint::Color32::from_rgba_premultiplied(255, 255, 0, 255)
+        );
+        // linear 0.5 is about 188 in sRGB
+        assert_eq!(
+            linear_f16_to_color32(&px(0x3800, 0x3800, 0x3800, 0x3c00)).r(),
+            188
+        );
+        // a short slice reads as missing channels instead of panicking
+        assert_eq!(
+            linear_f16_to_color32(&[0x00, 0x3c]),
+            epaint::Color32::from_rgba_premultiplied(255, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn padding_counts_eight_bytes_per_half_float_pixel() {
+        let rgba8 = BufferPadding::new(10, wgpu::TextureFormat::Rgba8Unorm);
+        let rgba16f = BufferPadding::new(10, wgpu::TextureFormat::Rgba16Float);
+        assert_eq!(rgba8.unpadded_bytes_per_row, 40);
+        assert_eq!(rgba16f.unpadded_bytes_per_row, 80);
+        assert_eq!(
+            rgba16f.padded_bytes_per_row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
+            0
+        );
     }
 }

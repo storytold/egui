@@ -2,7 +2,7 @@
 
 struct VertexOutput {
     @location(0) tex_coord: vec2<f32>,
-    @location(1) color: vec4<f32>, // gamma 0-1
+    @location(1) color: vec4<f32>, // premultiplied 0-1 (gamma in vs_main, linear in vs_main_linear)
     @builtin(position) position: vec4<f32>,
 };
 
@@ -61,6 +61,22 @@ fn gamma_from_linear_rgba(linear_rgba: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(gamma_from_linear_rgb(linear_rgba.rgb), linear_rgba.a);
 }
 
+// Premultiplied sRGB gamma [0, 1] -> premultiplied linear [0, 1].
+// Matches `ecolor::Rgba::from(Color32)` for normal premultiplied (`rgb <= a`) and
+// additive (`a == 0`) colors, while keeping semi-additive colors (`rgb > a > 0`)
+// continuous and bounded so half-float targets never blow up on `rgb / a`.
+fn linear_from_srgba_premultiplied(srgba: vec4<f32>) -> vec4<f32> {
+    let rgb = max(srgba.rgb, vec3<f32>(0.0));
+    let a = clamp(srgba.a, 0.0, 1.0);
+    if a == 0.0 {
+        return vec4<f32>(linear_from_gamma_rgb(rgb), 0.0);
+    }
+    let base = min(rgb, vec3<f32>(a));
+    let excess = max(rgb - vec3<f32>(a), vec3<f32>(0.0));
+    let linear_rgb = linear_from_gamma_rgb(base / a) * a + linear_from_gamma_rgb(excess);
+    return vec4<f32>(linear_rgb, a);
+}
+
 // [u8; 4] SRGB as u32 -> [r, g, b, a] in 0.-1
 fn unpack_color(color: u32) -> vec4<f32> {
     return vec4<f32>(
@@ -89,6 +105,19 @@ fn vs_main(
     var out: VertexOutput;
     out.tex_coord = a_tex_coord;
     out.color = unpack_color(a_color);
+    out.position = position_from_screen(a_pos);
+    return out;
+}
+
+@vertex
+fn vs_main_linear(
+    @location(0) a_pos: vec2<f32>,
+    @location(1) a_tex_coord: vec2<f32>,
+    @location(2) a_color: u32,
+) -> VertexOutput {
+    var out: VertexOutput;
+    out.tex_coord = a_tex_coord;
+    out.color = linear_from_srgba_premultiplied(unpack_color(a_color));
     out.position = position_from_screen(a_pos);
     return out;
 }
@@ -172,19 +201,30 @@ fn sample_texture(in: VertexOutput) -> vec4<f32> {
 
 @fragment
 fn fs_main_linear_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
-    // We expect "normal" textures that are NOT sRGB-aware.
-    let tex_gamma = sample_texture(in);
-    var out_color_gamma = in.color * tex_gamma;
-    // Dither the float color down to eight bits to reduce banding.
-    // This step is optional for egui backends.
-    // Note that dithering is performed on the gamma encoded values,
-    // because this function is used together with a srgb converting target.
+    // We expect "normal" textures that are NOT sRGB-aware (premultiplied sRGB gamma).
+    let tex_linear = linear_from_srgba_premultiplied(sample_texture(in));
+    var out_color = in.color * tex_linear;
+    // Dither the float color down to eight bits to reduce banding on 8-bit sRGB targets.
+    // Disabled on `Rgba16Float` targets by `Renderer::new`.
     if r_locals.dithering == 1 {
-        let out_color_gamma_rgb = dither_interleaved(out_color_gamma.rgb, 256.0, in.position);
-        out_color_gamma = vec4<f32>(out_color_gamma_rgb, out_color_gamma.a);
+        let a = out_color.a;
+        if a > 0.0 {
+            let unpremul_gamma = gamma_from_linear_rgb(max(out_color.rgb / a, vec3<f32>(0.0)));
+            let dithered_gamma = max(
+                dither_interleaved(unpremul_gamma, 256.0, in.position),
+                vec3<f32>(0.0),
+            );
+            out_color = vec4<f32>(linear_from_gamma_rgb(dithered_gamma) * a, a);
+        } else {
+            let gamma_rgb = gamma_from_linear_rgb(max(out_color.rgb, vec3<f32>(0.0)));
+            let dithered_gamma = max(
+                dither_interleaved(gamma_rgb, 256.0, in.position),
+                vec3<f32>(0.0),
+            );
+            out_color = vec4<f32>(linear_from_gamma_rgb(dithered_gamma), 0.0);
+        }
     }
-    let out_color_linear = linear_from_gamma_rgb(out_color_gamma.rgb);
-    return vec4<f32>(out_color_linear, out_color_gamma.a);
+    return out_color;
 }
 
 @fragment
