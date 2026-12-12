@@ -1332,72 +1332,16 @@ const _: () = {
 mod tests {
     use super::*;
 
-    fn f16_to_f32(h: u16) -> f32 {
-        let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-        let exp = i32::from((h >> 10) & 0x1f);
-        let frac = f32::from(h & 0x3ff);
-        match exp {
-            0 => sign * frac * 2f32.powi(-24),
-            31 => {
-                if frac == 0.0 {
-                    sign * f32::INFINITY
-                } else {
-                    f32::NAN
-                }
-            }
-            _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
-        }
-    }
-
-    fn full_quad(
-        texture_id: epaint::TextureId,
-        color: epaint::Color32,
-    ) -> epaint::ClippedPrimitive {
-        let pos = |x, y| epaint::emath::pos2(x, y);
-        let mesh = epaint::Mesh {
-            indices: vec![0, 1, 2, 0, 2, 3],
-            vertices: vec![
-                Vertex {
-                    pos: pos(0.0, 0.0),
-                    uv: pos(0.5, 0.5),
-                    color,
-                },
-                Vertex {
-                    pos: pos(4.0, 0.0),
-                    uv: pos(0.5, 0.5),
-                    color,
-                },
-                Vertex {
-                    pos: pos(4.0, 4.0),
-                    uv: pos(0.5, 0.5),
-                    color,
-                },
-                Vertex {
-                    pos: pos(0.0, 4.0),
-                    uv: pos(0.5, 0.5),
-                    color,
-                },
-            ],
-            texture_id,
-        };
-        epaint::ClippedPrimitive {
-            clip_rect: epaint::Rect::from_min_max(pos(0.0, 0.0), pos(4.0, 4.0)),
-            primitive: Primitive::Mesh(mesh),
-        }
-    }
-
-    fn render_pixel_rgba16f(
+    fn render_pixel(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         clear: wgpu::Color,
         tex_color: epaint::Color32,
         vertex_color: epaint::Color32,
-    ) -> [f32; 4] {
-        let mut renderer = Renderer::new(
-            device,
-            wgpu::TextureFormat::Rgba16Float,
-            RendererOptions::default(),
-        );
+        format: wgpu::TextureFormat,
+        options: RendererOptions,
+    ) -> Vec<u8> {
+        let mut renderer = Renderer::new(device, format, options);
         let tex_id = epaint::TextureId::Managed(0);
         let delta = epaint::ImageDelta::full(
             epaint::ColorImage::new([2, 2], vec![tex_color; 4]),
@@ -1416,7 +1360,7 @@ mod tests {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -1433,7 +1377,23 @@ mod tests {
             size_in_pixels: [4, 4],
             pixels_per_point: 1.0,
         };
-        let jobs = [full_quad(tex_id, vertex_color)];
+        let clip_rect = epaint::Rect::from_min_max(
+            epaint::emath::pos2(0.0, 0.0),
+            epaint::emath::pos2(4.0, 4.0),
+        );
+        let mut mesh = epaint::Mesh::with_texture(tex_id);
+        mesh.add_rect_with_uv(
+            clip_rect,
+            epaint::Rect::from_min_max(
+                epaint::emath::pos2(0.5, 0.5),
+                epaint::emath::pos2(0.5, 0.5),
+            ),
+            vertex_color,
+        );
+        let jobs = [epaint::ClippedPrimitive {
+            clip_rect,
+            primitive: Primitive::Mesh(mesh),
+        }];
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let extra = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
         {
@@ -1482,14 +1442,28 @@ mod tests {
             .get_mapped_range()
             .expect("mapped range available");
         // Sample pixel (1, 1) inside the quad.
-        let offset = bytes_per_row as usize + 8;
-        let px = &data[offset..offset + 8];
-        [
-            f16_to_f32(u16::from_le_bytes([px[0], px[1]])),
-            f16_to_f32(u16::from_le_bytes([px[2], px[3]])),
-            f16_to_f32(u16::from_le_bytes([px[4], px[5]])),
-            f16_to_f32(u16::from_le_bytes([px[6], px[7]])),
-        ]
+        let stride = format.block_copy_size(None).expect("color format") as usize;
+        let offset = bytes_per_row as usize + stride;
+        data[offset..offset + stride].to_vec()
+    }
+
+    fn render_pixel_rgba16f(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        clear: wgpu::Color,
+        tex_color: epaint::Color32,
+        vertex_color: epaint::Color32,
+    ) -> [f32; 4] {
+        let px = render_pixel(
+            device,
+            queue,
+            clear,
+            tex_color,
+            vertex_color,
+            wgpu::TextureFormat::Rgba16Float,
+            RendererOptions::default(),
+        );
+        core::array::from_fn(|i| crate::f16_to_f32(u16::from_le_bytes([px[2 * i], px[2 * i + 1]])))
     }
 
     fn render_pixel_bgra8_srgb(
@@ -1500,115 +1474,26 @@ mod tests {
         vertex_color: epaint::Color32,
         dithering: bool,
     ) -> [u8; 4] {
-        let mut renderer = Renderer::new(
+        let px = render_pixel(
             device,
+            queue,
+            clear,
+            tex_color,
+            vertex_color,
             wgpu::TextureFormat::Bgra8UnormSrgb,
             RendererOptions {
                 dithering,
-                ..RendererOptions::default()
-            },
-        );
-        let tex_id = epaint::TextureId::Managed(0);
-        let delta = epaint::ImageDelta::full(
-            epaint::ColorImage::new([2, 2], vec![tex_color; 4]),
-            epaint::textures::TextureOptions::NEAREST,
-        );
-        renderer.update_texture(device, queue, tex_id, &delta);
-
-        let extent = wgpu::Extent3d {
-            width: 4,
-            height: 4,
-            depth_or_array_layers: 1,
-        };
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("srgb_blend_test_target"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let bytes_per_row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("srgb_blend_test_readback"),
-            size: u64::from(bytes_per_row * extent.height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        let screen = ScreenDescriptor {
-            size_in_pixels: [4, 4],
-            pixels_per_point: 1.0,
-        };
-        let jobs = [full_quad(tex_id, vertex_color)];
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let extra = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
-        {
-            let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("srgb_blend_test_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
                 ..Default::default()
-            });
-            renderer.render(&mut render_pass.forget_lifetime(), &jobs, &screen);
-        }
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: None,
-                },
             },
-            extent,
         );
-        queue.submit(core::iter::chain(extra, [encoder.finish()]));
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            tx.send(r).expect("channel open");
-        });
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("GPU poll succeeds");
-        rx.recv()
-            .expect("map callback runs")
-            .expect("buffer maps cleanly");
-
-        let data = readback
-            .slice(..)
-            .get_mapped_range()
-            .expect("mapped range available");
-        let offset = bytes_per_row as usize + 4;
-        // BGRA -> RGBA
-        [
-            data[offset + 2],
-            data[offset + 1],
-            data[offset],
-            data[offset + 3],
-        ]
+        [px[2], px[1], px[0], px[3]]
     }
 
     #[test]
     fn linear_framebuffer_preserves_opaque_and_translucent_premultiplied_blending() {
-        let instance = wgpu::Instance::default();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((device, queue)) = crate::tests::readback_device() else {
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
-            .expect("request device");
 
         let black = wgpu::Color::BLACK;
         let white = wgpu::Color::WHITE;

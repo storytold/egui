@@ -1,3 +1,4 @@
+use crate::f16_to_f32;
 use egui::ScreenshotCallback;
 use epaint::ColorImage;
 use std::sync::Arc;
@@ -307,24 +308,6 @@ fn linear_f16_to_color32(px: &[u8]) -> epaint::Color32 {
     )
 }
 
-/// The value of an IEEE 754 half float.
-fn f16_to_f32(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exp = i32::from((h >> 10) & 0x1f);
-    let frac = f32::from(h & 0x3ff);
-    match exp {
-        0 => sign * frac * 2f32.powi(-24),
-        31 => {
-            if frac == 0.0 {
-                sign * f32::INFINITY
-            } else {
-                f32::NAN
-            }
-        }
-        _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
-    }
-}
-
 impl BufferPadding {
     fn new(width: u32, format: wgpu::TextureFormat) -> Self {
         let bytes_per_pixel = if format == wgpu::TextureFormat::Rgba16Float {
@@ -349,14 +332,9 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn hdr_blit_preserves_highlights_and_encodes_pq_after_composition() {
-        let instance = wgpu::Instance::default();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            eprintln!("No GPU adapter available for the HDR readback");
+        let Some((device, queue)) = crate::tests::readback_device() else {
             return;
         };
-        eprintln!("HDR readback adapter: {:?}", adapter.get_info().name);
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let size = wgpu::Extent3d {
             width: 1,
             height: 1,

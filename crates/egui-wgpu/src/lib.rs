@@ -784,6 +784,25 @@ pub fn parse_vendor_id(vendor_id: u32) -> &'static str {
     }
 }
 
+#[cfg(any(feature = "capture", all(test, not(target_arch = "wasm32"))))]
+/// The value of an IEEE 754 half float.
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1f);
+    let frac = f32::from(h & 0x3ff);
+    match exp {
+        0 => sign * frac * 2f32.powi(-24),
+        31 => {
+            if frac == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -793,6 +812,20 @@ mod tests {
         RenderState, RendererOptions, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew,
         preferred_framebuffer_format, preferred_hdr_framebuffer_format,
     };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn readback_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            log::warn!("No GPU adapter available for readback");
+            return None;
+        };
+        log::info!("Readback adapter: {:?}", adapter.get_info().name);
+        Some(
+            pollster::block_on(adapter.request_device(&Default::default()))
+                .expect("request device"),
+        )
+    }
 
     fn capabilities(
         formats: &[(wgpu::TextureFormat, wgpu::SurfaceColorSpaces)],
