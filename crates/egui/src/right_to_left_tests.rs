@@ -635,3 +635,43 @@ fn popup_layout_set_by_the_caller_is_kept_in_the_sizing_pass() {
         }
     }
 }
+
+/// Returns the rects of a menu item's left text, label, right text and shortcut, under a longer
+/// item.
+fn menu_item_sides(right_to_left: bool) -> [Rect; 4] {
+    let ctx = context(right_to_left);
+    let shapes = run_frames(&ctx, |ui| {
+        ui.add_space(100.0);
+        ui.horizontal(|ui| {
+            ui.add_space(300.0);
+            let response = ui.button("Menu");
+            Popup::menu(&response).open(true).show(|ui| {
+                ui.button("A much, much longer item than the one below")
+                    .clicked();
+                ui.add(
+                    Button::new("Save")
+                        .left_text("Left")
+                        .right_text("Right")
+                        .shortcut_text("Ctrl+S"),
+                );
+            });
+        });
+    });
+    ["Left", "Save", "Right", "Ctrl+S"].map(|text| text_rect(&shapes, text))
+}
+
+#[test]
+fn menu_item_left_and_right_text_stay_on_their_sides() {
+    let [left, label, right, shortcut] = menu_item_sides(false);
+    assert!(left.right() < label.left(), "{left:?} {label:?}");
+    assert!(label.right() < right.left(), "{label:?} {right:?}");
+    assert!(label.right() < shortcut.left(), "{label:?} {shortcut:?}");
+}
+
+#[test]
+fn menu_item_left_and_right_text_stay_on_their_sides_right_to_left() {
+    let [left, label, right, shortcut] = menu_item_sides(true);
+    assert!(left.right() < shortcut.left(), "{left:?} {shortcut:?}");
+    assert!(shortcut.right() < label.left(), "{shortcut:?} {label:?}");
+    assert!(label.right() < right.left(), "{label:?} {right:?}");
+}
