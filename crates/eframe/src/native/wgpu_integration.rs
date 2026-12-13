@@ -32,7 +32,9 @@ use crate::{
     ViewportOpenStage,
     native::{
         epi_integration::EpiIntegration,
-        winit_integration::{EventResult, PassMode, sleep_if_invisible_or_minimized},
+        winit_integration::{
+            EventResult, PassMode, paints_immediate_viewport, sleep_if_invisible_or_minimized,
+        },
     },
 };
 
@@ -1484,6 +1486,13 @@ impl WgpuWinitRunning<'_> {
                     && let Some(viewport) = shared.viewports.get_mut(&viewport_id)
                 {
                     viewport.info.occluded = Some(*is_occluded);
+
+                    // `update_viewport_info` doesn't read `minimized` on macOS once the window
+                    // exists, so nothing clears it when the window is restored from the Dock;
+                    // only `Occluded(false)` arrives then.
+                    if cfg!(target_os = "macos") && !*is_occluded {
+                        viewport.info.minimized = Some(false);
+                    }
                 }
             }
 
@@ -1980,17 +1989,24 @@ fn render_immediate_viewport(
             .commanded_transparent
             .or(viewport.builder.transparent),
     };
+    let paints = paints_immediate_viewport(&viewport.info, viewport.show_after_first_paint);
     let mut screenshot_commands = vec![];
-    viewport.actions_requested.retain(|cmd| {
-        if let ActionRequested::Screenshot(callback) = cmd {
-            screenshot_commands.push(callback.clone());
-            false
-        } else {
-            true
-        }
-    });
-    // The callbacks were taken above, so this pass must paint, even if nothing changed.
-    if !screenshot_commands.is_empty()
+    if paints {
+        // A window that is not painted keeps its screenshot requests until it is.
+        viewport.actions_requested.retain(|cmd| {
+            if let ActionRequested::Screenshot(callback) = cmd {
+                screenshot_commands.push(callback.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if !paints {
+        // What the window showed may be gone when it is shown again: paint it then.
+        viewport.last_paint = None;
+    } else if !screenshot_commands.is_empty()
+        // The callbacks were taken above, so this pass must paint, even if nothing changed.
         || needs_paint(
             viewport.last_paint.as_ref(),
             &painting,

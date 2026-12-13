@@ -523,7 +523,9 @@ impl ViewportBuilder {
         self
     }
 
-    /// windows: Whether show or hide the window icon in the taskbar.
+    /// windows, X11: Whether show or hide the window icon in the taskbar.
+    ///
+    /// On X11, `false` sets `_NET_WM_STATE_SKIP_TASKBAR`, which taskbars that follow EWMH honor.
     #[inline]
     pub fn with_taskbar(mut self, show: bool) -> Self {
         self.taskbar = Some(show);
