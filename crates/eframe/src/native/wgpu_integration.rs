@@ -846,6 +846,10 @@ impl WgpuWinitRunning<'_> {
     fn save_and_destroy(&mut self) {
         profiling::function_scope!();
 
+        // Finish pending screenshot callbacks before document teardown notifications, the final
+        // save and App::on_exit.
+        self.shared.borrow_mut().painter.finish_screenshots();
+
         // An accepted logical-root quit skips the pruning pass, so report the documents it still
         // publishes here, without a shared borrow and before any exit callback or drop.
         let (documents, detached) = {

@@ -106,6 +106,60 @@ fn leaks_removed_surfaces(device_lost: bool, backend: wgpu::Backend) -> bool {
     device_lost && backend == wgpu::Backend::Vulkan
 }
 
+/// The longest [`Painter::wait_for_screenshots`] blocks for a new screenshot's submission, and
+/// [`Painter::finish_screenshots`] for the submissions still running when the app closes.
+const SCREENSHOT_WAIT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(1);
+
+/// How long after a timed-out wait, or a check that found a readback still running,
+/// [`Painter::wait_for_screenshots`] asks for the next pass, which checks again.
+const SCREENSHOT_RECHECK_INTERVAL: core::time::Duration = core::time::Duration::from_millis(100);
+
+/// A screenshot's submission that [`Painter::wait_for_screenshots`] has not finished waiting
+/// for.
+#[derive(Debug)]
+enum PendingScreenshot {
+    /// A new submission, waited for for at most [`SCREENSHOT_WAIT_TIMEOUT`].
+    Wait(wgpu::SubmissionIndex),
+
+    /// A submission whose wait timed out. The device is checked with [`wgpu::PollType::Poll`],
+    /// which does not block, until no screenshot readback is running. A wait with a zero
+    /// timeout would not block either, but wgpu's DX12 backend registers a fence event for each
+    /// such wait.
+    Recheck,
+}
+
+impl PendingScreenshot {
+    fn poll_type(&self) -> wgpu::PollType {
+        match self {
+            Self::Wait(submission) => wgpu::PollType::Wait {
+                submission_index: Some(submission.clone()),
+                timeout: Some(SCREENSHOT_WAIT_TIMEOUT),
+            },
+            Self::Recheck => wgpu::PollType::Poll,
+        }
+    }
+
+    /// What is still pending after a poll of this kind returned `result`, with
+    /// `readbacks_running` telling whether a screenshot readback has not finished yet: a
+    /// [`Self::Recheck`] after a timed-out wait or a successful check while a readback is
+    /// running, otherwise nothing (the wait succeeded, no readback is running, or the poll
+    /// failed).
+    fn after(
+        &self,
+        result: &Result<wgpu::PollStatus, wgpu::PollError>,
+        readbacks_running: bool,
+    ) -> Option<Self> {
+        match (self, result) {
+            (Self::Wait(_), Err(wgpu::PollError::Timeout)) | (Self::Recheck, Ok(_))
+                if readbacks_running =>
+            {
+                Some(Self::Recheck)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Runs `f` and returns an error it raises on `device`, instead of
 /// handing it to wgpu's uncaptured-error handler, which panics by default.
 ///
@@ -158,11 +212,15 @@ pub struct Painter {
     screen_capture_state: Option<CaptureState>,
 
     /// The newest submission that takes a screenshot that [`Self::wait_for_screenshots`] has
-    /// not waited for yet.
-    pending_screenshot: Option<wgpu::SubmissionIndex>,
+    /// not finished waiting for.
+    pending_screenshot: Option<PendingScreenshot>,
 
     /// Readbacks completed by wgpu, whose app callbacks run in [`Self::wait_for_screenshots`].
     completed_screenshots: Arc<Mutex<Vec<CapturedScreenshot>>>,
+
+    /// Each running screenshot readback holds a clone until wgpu runs or drops its callback,
+    /// so a strong count above 1 means a readback has not finished.
+    running_readbacks: Arc<()>,
 
     instance: wgpu::Instance,
     render_state: Option<RenderState>,
@@ -207,6 +265,7 @@ impl Painter {
             screen_capture_state: None,
             pending_screenshot: None,
             completed_screenshots: Default::default(),
+            running_readbacks: Arc::new(()),
 
             instance,
             render_state: None,
@@ -1130,8 +1189,9 @@ impl Painter {
                 core::mem::take(capture_data),
                 Arc::clone(&self.completed_screenshots),
                 self.context.clone(),
+                Arc::clone(&self.running_readbacks),
             );
-            self.pending_screenshot = Some(submission);
+            self.pending_screenshot = Some(PendingScreenshot::Wait(submission));
         }
 
         let output_frame = output_frame?;
@@ -1151,17 +1211,44 @@ impl Painter {
     /// wgpu finishes readbacks during a later poll or submission. This waits even for a window
     /// that is not painted again, and delivers queued images even without a pending submission.
     /// Call it after the app's logic or ui code returns on every pass, since it runs the callbacks.
+    ///
+    /// The wait for a new screenshot's submission gives up after one second and logs a warning.
+    /// While a readback is still running, the screenshot then stays pending: a repaint is
+    /// requested 100 ms later, and each later call checks the device without blocking until no
+    /// readback is running, and delivers each image once its readback finishes.
+    /// A lost device drops the pending screenshot without polling or requesting a recheck,
+    /// but completed readbacks are still delivered.
     pub fn wait_for_screenshots(&mut self) {
-        if let Some(submission) = self.pending_screenshot.take()
+        if let Some(pending) = self.pending_screenshot.take()
             && let Some(render_state) = &self.render_state
-            && let Err(err) = render_state.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })
+            && !render_state.is_device_lost()
         {
+            let result = render_state.device.poll(pending.poll_type());
+            self.screenshot_poll_returned(&pending, &result);
+        }
+        self.deliver_screenshots();
+    }
+
+    /// Keeps what is still pending after `pending`'s poll returned `result`, and asks for a
+    /// pass [`SCREENSHOT_RECHECK_INTERVAL`] later to check it again. Logs a failed poll.
+    fn screenshot_poll_returned(
+        &mut self,
+        pending: &PendingScreenshot,
+        result: &Result<wgpu::PollStatus, wgpu::PollError>,
+    ) {
+        if let Err(err) = result {
             log::warn!("Failed to wait for a screenshot: {err}");
         }
+        let readbacks_running = Arc::strong_count(&self.running_readbacks) > 1;
+        self.pending_screenshot = pending.after(result, readbacks_running);
+        if self.pending_screenshot.is_some() {
+            self.context
+                .request_repaint_after(SCREENSHOT_RECHECK_INTERVAL);
+        }
+    }
 
+    /// Calls the callbacks of every finished readback, outside the queue's lock.
+    fn deliver_screenshots(&self) {
         let completed = core::mem::take(&mut *self.completed_screenshots.lock());
         for CapturedScreenshot { image, callbacks } in completed {
             for callback in callbacks {
@@ -1206,6 +1293,27 @@ impl Painter {
                 }
             }
         });
+    }
+
+    /// Waits for pending screenshots and calls finished readbacks' callbacks when the app
+    /// closes. eframe calls this at the start of closing, before document teardown
+    /// notifications, the final save and `App::on_exit`. A screenshot still pending (its wait
+    /// timed out) gets one more wait of at most one second for all running submissions, and
+    /// every finished readback's callbacks are called. Callbacks of readbacks that finish later
+    /// are not called. On a lost device it does not poll, and only completed readbacks are
+    /// delivered.
+    pub fn finish_screenshots(&mut self) {
+        if self.pending_screenshot.take().is_some()
+            && let Some(render_state) = &self.render_state
+            && !render_state.is_device_lost()
+            && let Err(err) = render_state.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(SCREENSHOT_WAIT_TIMEOUT),
+            })
+        {
+            log::warn!("Failed to wait for a screenshot before closing: {err}");
+        }
+        self.deliver_screenshots();
     }
 
     #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
@@ -1374,8 +1482,9 @@ mod tests {
         painter
     }
 
-    /// Readbacks finished by the wait or by another submission request a repaint and deliver
-    /// their images only when `wait_for_screenshots` runs outside the app's UI.
+    /// Readbacks finished by the wait, by the recheck after a timed-out wait or by another
+    /// submission request a repaint and deliver their images only when `wait_for_screenshots`
+    /// runs outside the app's UI.
     #[test]
     fn waiting_for_screenshots_completes_their_readback() {
         let mut painter = painter_with_noop_device();
@@ -1390,7 +1499,7 @@ mod tests {
             wgpu::TextureFormat::Rgba8Unorm,
         );
 
-        for finish_elsewhere in [false, true] {
+        for (finish_elsewhere, recheck) in [(false, false), (false, true), (true, false)] {
             let repaint_requested = Arc::new(AtomicBool::new(false));
             let requested = Arc::clone(&repaint_requested);
             let completed = Arc::clone(&painter.completed_screenshots);
@@ -1424,6 +1533,7 @@ mod tests {
                 vec![callback],
                 Arc::clone(&painter.completed_screenshots),
                 painter.context.clone(),
+                Arc::clone(&painter.running_readbacks),
             );
 
             if finish_elsewhere {
@@ -1442,7 +1552,11 @@ mod tests {
                     "the finished readback did not request a repaint"
                 );
             } else {
-                painter.pending_screenshot = Some(submission);
+                painter.pending_screenshot = Some(if recheck {
+                    super::PendingScreenshot::Recheck
+                } else {
+                    super::PendingScreenshot::Wait(submission)
+                });
             }
 
             assert!(
@@ -1461,6 +1575,219 @@ mod tests {
             assert!(painter.pending_screenshot.is_none(), "it waits only once");
             assert!(painter.completed_screenshots.lock().is_empty());
         }
+    }
+
+    /// A new screenshot's wait is bounded. After it times out, the screenshot stays pending, a
+    /// later pass is requested, and that pass checks the device without blocking until no
+    /// readback is running. A finished wait, a failed poll, or no running readback leaves
+    /// nothing pending and requests no pass.
+    #[test]
+    fn a_timed_out_screenshot_wait_is_checked_again_on_a_later_pass() {
+        use super::PendingScreenshot::{Recheck, Wait};
+
+        let mut painter = painter_with_noop_device();
+        let render_state = painter.render_state.clone().expect("created above");
+        let delays = Arc::new(egui::mutex::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&delays);
+        painter
+            .context
+            .set_repaint_observer(move |info| observed.lock().push(info.delay));
+
+        let wait = Wait(render_state.queue.submit([]));
+        assert!(
+            matches!(
+                wait.poll_type(),
+                wgpu::PollType::Wait {
+                    submission_index: Some(_),
+                    timeout: Some(timeout),
+                } if !timeout.is_zero()
+            ),
+            "a new screenshot's wait is not bounded: {:?}",
+            wait.poll_type()
+        );
+        assert!(
+            matches!(Recheck.poll_type(), wgpu::PollType::Poll),
+            "a recheck blocks"
+        );
+
+        // A running readback holds a clone of `running_readbacks` until it finishes.
+        let readback = Arc::clone(&painter.running_readbacks);
+        for (pending, result) in [
+            (&wait, Err(wgpu::PollError::Timeout)),
+            (&Recheck, Ok(wgpu::PollStatus::Poll)),
+            (&Recheck, Ok(wgpu::PollStatus::QueueEmpty)),
+        ] {
+            delays.lock().clear();
+            painter.screenshot_poll_returned(pending, &result);
+            assert!(
+                matches!(painter.pending_screenshot, Some(Recheck)),
+                "{pending:?} with {result:?} leaves {:?} pending",
+                painter.pending_screenshot
+            );
+            assert!(
+                delays.lock().iter().any(|delay| !delay.is_zero()),
+                "{pending:?} with {result:?} requests no later pass: {:?}",
+                delays.lock()
+            );
+        }
+
+        drop(readback);
+        for (readback_running, pending, result) in [
+            (true, &wait, Ok(wgpu::PollStatus::WaitSucceeded)),
+            (
+                true,
+                &wait,
+                Err(wgpu::PollError::WrongSubmissionIndex(2, 1)),
+            ),
+            (
+                true,
+                &Recheck,
+                Err(wgpu::PollError::WrongSubmissionIndex(2, 1)),
+            ),
+            (false, &wait, Err(wgpu::PollError::Timeout)),
+            (false, &Recheck, Ok(wgpu::PollStatus::Poll)),
+        ] {
+            let running = readback_running.then(|| Arc::clone(&painter.running_readbacks));
+            delays.lock().clear();
+            painter.pending_screenshot = Some(Recheck);
+            painter.screenshot_poll_returned(pending, &result);
+            drop(running);
+            assert!(
+                painter.pending_screenshot.is_none(),
+                "{pending:?} with {result:?} leaves {:?} pending",
+                painter.pending_screenshot
+            );
+            assert!(
+                delays.lock().is_empty(),
+                "{pending:?} with {result:?} requests a pass"
+            );
+        }
+    }
+
+    /// A lost device skips polling unmapped readbacks while delivering already completed images.
+    #[test]
+    fn a_lost_device_drops_pending_screenshots_and_delivers_completed_readbacks() {
+        for closing in [false, true] {
+            let mut painter = painter_with_noop_device();
+            let render_state = painter.render_state.clone().expect("created above");
+            let delays = Arc::new(egui::mutex::Mutex::new(Vec::new()));
+            let observed = Arc::clone(&delays);
+            painter
+                .context
+                .set_repaint_observer(move |info| observed.lock().push(info.delay));
+
+            let mut capture = crate::capture::CaptureState::new(
+                &render_state.device,
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            let mut encoder = render_state
+                .device
+                .create_command_encoder(&Default::default());
+            let buffer = capture.copy_textures(&render_state.device, None, &mut encoder);
+            render_state.queue.submit([encoder.finish()]);
+            let unmapped_called = Arc::new(AtomicBool::new(false));
+            let set_unmapped = Arc::clone(&unmapped_called);
+            capture.read_screen_rgba_queued(
+                buffer,
+                vec![egui::ScreenshotCallback::new(move |_| {
+                    set_unmapped.store(true, Ordering::Relaxed);
+                })],
+                Arc::clone(&painter.completed_screenshots),
+                painter.context.clone(),
+                Arc::clone(&painter.running_readbacks),
+            );
+
+            let readback = Arc::clone(&painter.running_readbacks);
+            painter.pending_screenshot = Some(super::PendingScreenshot::Recheck);
+            render_state.device_lost.store(true, Ordering::Release);
+
+            let called = Arc::new(AtomicBool::new(false));
+            let set = Arc::clone(&called);
+            painter
+                .completed_screenshots
+                .lock()
+                .push(crate::capture::CapturedScreenshot {
+                    image: Arc::new(egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK])),
+                    callbacks: vec![egui::ScreenshotCallback::new(move |_| {
+                        set.store(true, Ordering::Relaxed);
+                    })],
+                });
+
+            if closing {
+                painter.finish_screenshots();
+            } else {
+                painter.wait_for_screenshots();
+            }
+
+            assert!(
+                !unmapped_called.load(Ordering::Relaxed),
+                "the lost device was polled and completed an unmapped readback"
+            );
+            assert!(painter.pending_screenshot.is_none());
+            assert!(
+                !delays.lock().iter().any(|delay| !delay.is_zero()),
+                "a lost device requested a recheck"
+            );
+            assert!(called.load(Ordering::Relaxed));
+            assert!(painter.completed_screenshots.lock().is_empty());
+            drop(readback);
+        }
+    }
+
+    /// Closing the painter while a screenshot whose wait timed out is pending waits for it once
+    /// more and calls its callback.
+    #[test]
+    fn closing_delivers_a_pending_screenshot() {
+        let mut painter = painter_with_noop_device();
+        let render_state = painter.render_state.clone().expect("created above");
+        let mut capture = crate::capture::CaptureState::new(
+            &render_state.device,
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let mut encoder = render_state
+            .device
+            .create_command_encoder(&Default::default());
+        let buffer = capture.copy_textures(&render_state.device, None, &mut encoder);
+        render_state.queue.submit([encoder.finish()]);
+        let called = Arc::new(AtomicBool::new(false));
+        let set = Arc::clone(&called);
+        capture.read_screen_rgba_queued(
+            buffer,
+            vec![egui::ScreenshotCallback::new(move |_| {
+                set.store(true, Ordering::Relaxed);
+            })],
+            Arc::clone(&painter.completed_screenshots),
+            painter.context.clone(),
+            Arc::clone(&painter.running_readbacks),
+        );
+        painter.pending_screenshot = Some(super::PendingScreenshot::Recheck);
+        assert_eq!(
+            Arc::strong_count(&painter.running_readbacks),
+            2,
+            "the readback is not counted as running"
+        );
+
+        painter.finish_screenshots();
+        assert!(
+            called.load(Ordering::Relaxed),
+            "the pending screenshot was dropped"
+        );
+        assert!(painter.pending_screenshot.is_none());
+        assert_eq!(
+            Arc::strong_count(&painter.running_readbacks),
+            1,
+            "the finished readback is still counted as running"
+        );
     }
 
     #[test]

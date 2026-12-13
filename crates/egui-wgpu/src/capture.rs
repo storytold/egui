@@ -208,6 +208,7 @@ impl CaptureState {
 
     /// Queues the image and its callbacks when the readback finishes, for completion outside
     /// wgpu's poll and submission calls. Requests a repaint after queuing to wake the app.
+    /// `running` is held until the readback finishes or fails, or wgpu drops it.
     #[cfg(feature = "winit")]
     pub(crate) fn read_screen_rgba_queued(
         &self,
@@ -215,12 +216,14 @@ impl CaptureState {
         callbacks: Vec<ScreenshotCallback>,
         completed: Arc<Mutex<Vec<CapturedScreenshot>>>,
         context: egui::Context,
+        running: Arc<()>,
     ) {
         self.read_screen_rgba_with_callback(buffer, move |image| {
             completed
                 .lock()
                 .push(CapturedScreenshot { image, callbacks });
             context.request_repaint();
+            drop(running);
         });
     }
 
