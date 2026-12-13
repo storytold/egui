@@ -4,9 +4,12 @@
 #![expect(unsafe_code)]
 
 use crate::{RenderState, SurfaceConfig, SurfaceErrorAction, WgpuConfiguration, renderer};
-use crate::{RendererOptions, capture::CaptureState};
+use crate::{
+    RendererOptions,
+    capture::{CaptureState, CapturedScreenshot},
+};
 use core::num::NonZeroU32;
-use egui::{Context, ViewportId, ViewportIdMap, ViewportIdSet};
+use egui::{Context, ViewportId, ViewportIdMap, ViewportIdSet, mutex::Mutex};
 use std::sync::Arc;
 
 struct SurfaceState {
@@ -154,6 +157,13 @@ pub struct Painter {
     warned_no_transparency: bool,
     screen_capture_state: Option<CaptureState>,
 
+    /// The newest submission that takes a screenshot that [`Self::wait_for_screenshots`] has
+    /// not waited for yet.
+    pending_screenshot: Option<wgpu::SubmissionIndex>,
+
+    /// Readbacks completed by wgpu, whose app callbacks run in [`Self::wait_for_screenshots`].
+    completed_screenshots: Arc<Mutex<Vec<CapturedScreenshot>>>,
+
     instance: wgpu::Instance,
     render_state: Option<RenderState>,
 
@@ -195,6 +205,8 @@ impl Painter {
             support_transparent_backbuffer,
             warned_no_transparency: false,
             screen_capture_state: None,
+            pending_screenshot: None,
+            completed_screenshots: Default::default(),
 
             instance,
             render_state: None,
@@ -798,7 +810,11 @@ impl Painter {
     /// nothing was presented (no surface, or no frame to present to), so the window still shows
     /// what it showed before.
     ///
-    /// If `capture_data` isn't empty, a screenshot will be captured.
+    /// If `capture_data` isn't empty, a screenshot will be captured, and the callbacks are taken
+    /// out of it. They are left in it when there was nothing to draw to (no surface, or one
+    /// without a size), so the caller can pass them to the next paint.
+    /// Completed readbacks request a repaint and are queued until [`Self::wait_for_screenshots`]
+    /// calls their callbacks.
     #[expect(clippy::too_many_arguments)]
     pub fn paint_and_update_textures(
         &mut self,
@@ -807,7 +823,7 @@ impl Painter {
         clear_color: [f32; 4],
         clipped_primitives: &[epaint::ClippedPrimitive],
         textures_delta: &mut epaint::textures::TexturesDelta,
-        capture_data: Vec<egui::ScreenshotCallback>,
+        capture_data: &mut Vec<egui::ScreenshotCallback>,
         window: &Arc<winit::window::Window>,
     ) -> Option<f32> {
         profiling::function_scope!();
@@ -871,6 +887,11 @@ impl Painter {
         };
 
         let surface_state = self.surfaces.get_mut(&viewport_id)?;
+        // A surface without a size was never configured, so it has no frame to present or
+        // capture. The screenshot callbacks stay in `capture_data`.
+        if surface_state.width == 0 || surface_state.height == 0 {
+            return None;
+        }
 
         let mut encoder =
             render_state
@@ -1076,14 +1097,15 @@ impl Painter {
         };
 
         // Submit the commands: both the main buffer and user-defined ones.
-        {
+        let submission = {
             profiling::scope!("Queue::submit");
             // wgpu doesn't document where vsync can happen. Maybe here?
             let start = web_time::Instant::now();
-            render_state
+            let submission = render_state
                 .queue
                 .submit(core::iter::chain(user_cmd_bufs, [encoded]));
             vsync_sec += start.elapsed().as_secs_f32();
+            submission
         };
 
         // Ensure that the queue guard does not do unnecessary work when dropped
@@ -1103,7 +1125,13 @@ impl Painter {
         if let Some(capture_buffer) = capture_buffer
             && let Some(screen_capture_state) = &mut self.screen_capture_state
         {
-            screen_capture_state.read_screen_rgba(capture_buffer, capture_data);
+            screen_capture_state.read_screen_rgba_queued(
+                capture_buffer,
+                core::mem::take(capture_data),
+                Arc::clone(&self.completed_screenshots),
+                self.context.clone(),
+            );
+            self.pending_screenshot = Some(submission);
         }
 
         let output_frame = output_frame?;
@@ -1115,6 +1143,31 @@ impl Painter {
         render_state.queue.present(output_frame);
         vsync_sec += start.elapsed().as_secs_f32();
         Some(vsync_sec)
+    }
+
+    /// Waits until the GPU has run every paint that took a screenshot since the last call, and
+    /// calls every queued screenshot callback, including readbacks finished by other submissions.
+    ///
+    /// wgpu finishes readbacks during a later poll or submission. This waits even for a window
+    /// that is not painted again, and delivers queued images even without a pending submission.
+    /// Call it after the app's logic or ui code returns on every pass, since it runs the callbacks.
+    pub fn wait_for_screenshots(&mut self) {
+        if let Some(submission) = self.pending_screenshot.take()
+            && let Some(render_state) = &self.render_state
+            && let Err(err) = render_state.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+        {
+            log::warn!("Failed to wait for a screenshot: {err}");
+        }
+
+        let completed = core::mem::take(&mut *self.completed_screenshots.lock());
+        for CapturedScreenshot { image, callbacks } in completed {
+            for callback in callbacks {
+                callback.complete(Arc::clone(&image));
+            }
+        }
     }
 
     pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
@@ -1190,6 +1243,8 @@ fn composite_alpha_mode(
 #[cfg(test)]
 mod tests {
     use core::cell::Cell;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     use egui::{ViewportId, ViewportIdMap};
     use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
@@ -1290,6 +1345,121 @@ mod tests {
         match future.as_mut().poll(&mut cx) {
             core::task::Poll::Ready(painter) => painter,
             core::task::Poll::Pending => panic!("Painter::new did not finish at once"),
+        }
+    }
+
+    /// A painter with the noop backend's device, and no surface.
+    fn painter_with_noop_device() -> super::Painter {
+        let mut config = crate::WgpuConfiguration::default();
+        if let crate::WgpuSetup::CreateNew(create_new) = &mut config.wgpu_setup {
+            create_new.instance_descriptor = wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::NOOP,
+                backend_options: wgpu::BackendOptions {
+                    noop: wgpu::NoopBackendOptions::enabled(),
+                    ..Default::default()
+                },
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            };
+        }
+        let mut painter = pollster::block_on(super::Painter::new(
+            egui::Context::default(),
+            config,
+            false,
+            crate::RendererOptions::default(),
+        ));
+        pollster::block_on(
+            painter.init_render_state_without_surface(|_| wgpu::TextureFormat::Rgba8Unorm),
+        )
+        .expect("the noop backend creates a render state");
+        painter
+    }
+
+    /// Readbacks finished by the wait or by another submission request a repaint and deliver
+    /// their images only when `wait_for_screenshots` runs outside the app's UI.
+    #[test]
+    fn waiting_for_screenshots_completes_their_readback() {
+        let mut painter = painter_with_noop_device();
+        let render_state = painter.render_state.clone().expect("created above");
+        let mut capture = crate::capture::CaptureState::new(
+            &render_state.device,
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+
+        for finish_elsewhere in [false, true] {
+            let repaint_requested = Arc::new(AtomicBool::new(false));
+            let requested = Arc::clone(&repaint_requested);
+            let completed = Arc::clone(&painter.completed_screenshots);
+            painter.context.set_repaint_observer(move |_| {
+                assert_eq!(
+                    completed.lock().len(),
+                    1,
+                    "the image is queued before repaint"
+                );
+                requested.store(true, Ordering::Relaxed);
+            });
+            let mut encoder = render_state
+                .device
+                .create_command_encoder(&Default::default());
+            let buffer = capture.copy_textures(&render_state.device, None, &mut encoder);
+            let submission = render_state.queue.submit([encoder.finish()]);
+            let called = Arc::new(AtomicBool::new(false));
+            let set = Arc::clone(&called);
+            let completed = Arc::clone(&painter.completed_screenshots);
+            let callback = egui::ScreenshotCallback::new(move |image| {
+                assert_eq!(image.size, [1, 1]);
+                assert_eq!(image.pixels.len(), 1);
+                assert!(
+                    completed.lock().is_empty(),
+                    "callbacks run without the queue lock"
+                );
+                set.store(true, Ordering::Relaxed);
+            });
+            capture.read_screen_rgba_queued(
+                buffer,
+                vec![callback],
+                Arc::clone(&painter.completed_screenshots),
+                painter.context.clone(),
+            );
+
+            if finish_elsewhere {
+                let later_submission = render_state.queue.submit([]);
+                render_state
+                    .device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: Some(later_submission),
+                        timeout: None,
+                    })
+                    .expect("the later submission finishes the readback");
+                assert_eq!(painter.completed_screenshots.lock().len(), 1);
+                assert!(painter.pending_screenshot.is_none());
+                assert!(
+                    repaint_requested.load(Ordering::Relaxed),
+                    "the finished readback did not request a repaint"
+                );
+            } else {
+                painter.pending_screenshot = Some(submission);
+            }
+
+            assert!(
+                !called.load(Ordering::Relaxed),
+                "the callback ran before the wait"
+            );
+            painter.wait_for_screenshots();
+            assert!(
+                repaint_requested.load(Ordering::Relaxed),
+                "the finished readback did not request a repaint"
+            );
+            assert!(
+                called.load(Ordering::Relaxed),
+                "the callback was not completed"
+            );
+            assert!(painter.pending_screenshot.is_none(), "it waits only once");
+            assert!(painter.completed_screenshots.lock().is_empty());
         }
     }
 

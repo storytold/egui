@@ -146,6 +146,47 @@ fn needs_paint(
             .any(|clipped| draws_content_outside_shapes(&clipped.shape))
 }
 
+/// Whether a viewport was asked for a painted frame, also while its window is hidden: a screenshot
+/// or [`ActionRequested::PaintWhileHidden`].
+fn paint_requested(actions: &[ActionRequested]) -> bool {
+    actions.iter().any(ActionRequested::wants_paint)
+}
+
+/// Whether an immediate viewport's pass, which drew `painting`, is painted to its window: always
+/// when a painted frame was requested, otherwise when the window isn't `hidden` and
+/// [`needs_paint`].
+fn paints_pass(
+    hidden: bool,
+    actions: &[ActionRequested],
+    last: Option<&LastPaint>,
+    painting: &LastPaint,
+    show_after_first_paint: bool,
+) -> bool {
+    paint_requested(actions) || (!hidden && needs_paint(last, painting, show_after_first_paint))
+}
+
+/// Takes out of `actions` the requests that painting this frame answers, and returns the
+/// callbacks of the screenshots among them. The clipboard requests stay.
+fn take_paint_requests(actions: &mut Vec<ActionRequested>) -> Vec<egui::ScreenshotCallback> {
+    let mut callbacks = Vec::new();
+    actions.retain(|action| {
+        if let ActionRequested::Screenshot(callback) = action {
+            callbacks.push(callback.clone());
+        }
+        !action.wants_paint()
+    });
+    callbacks
+}
+
+/// Puts the screenshot callbacks a paint left unanswered (it had no surface to draw for) back
+/// into `actions`, so the viewport's next paint answers them.
+fn keep_unanswered(
+    actions: &mut Vec<ActionRequested>,
+    callbacks: impl IntoIterator<Item = egui::ScreenshotCallback>,
+) {
+    actions.extend(callbacks.into_iter().map(ActionRequested::Screenshot));
+}
+
 /// Whether `shape`, or a shape nested in it, draws content the shape does not hold: a paint
 /// callback, which compares equal while the GPU state it draws changes, or a mesh or rectangle
 /// filled with a user texture, whose pixels the app can replace under the same id.
@@ -870,18 +911,30 @@ impl WgpuWinitRunning<'_> {
             let mut output =
                 self.integration
                     .update_logic_only(self.app.as_mut(), input, Vec::new());
+            self.shared.borrow_mut().painter.wait_for_screenshots();
             if self.integration.should_close() {
                 return EventResult::CloseLogicalRoot;
             }
             let mut state = self.shared.borrow_mut();
+            let mut newly_requested = false;
             let close = super::windowless_root::apply_logic_commands(
                 &mut output.viewport_commands,
                 |id, commands| {
                     if let Some(viewport) = state.viewports.get_mut(&id) {
-                        viewport.process_commands(&self.integration.egui_ctx, commands);
+                        newly_requested |= viewport.process_commands_requesting_paint(
+                            &self.integration.egui_ctx,
+                            commands,
+                        );
                     }
                 },
             );
+            if newly_requested {
+                // Only a full pass runs the ui that paints an immediate viewport and answers
+                // the request.
+                self.integration
+                    .egui_ctx
+                    .request_repaint_of(ViewportId::ROOT);
+            }
             if let Some(root) = state.viewports.get_mut(&ViewportId::ROOT) {
                 super::windowless_root::queue_close(
                     &self.integration.egui_ctx,
@@ -899,6 +952,9 @@ impl WgpuWinitRunning<'_> {
         } = self
             .integration
             .update(self.app.as_mut(), None, input, Vec::new());
+        // The screenshots the immediate viewports took are answered now that the app's ui has
+        // returned: the viewports may not be painted again.
+        self.shared.borrow_mut().painter.wait_for_screenshots();
         if self.integration.should_close() {
             // No child can paint again after the application has accepted shutdown.
             textures_delta.clear();
@@ -1049,10 +1105,7 @@ impl WgpuWinitRunning<'_> {
             // A hidden window is not painted, since nothing would be shown — unless someone
             // wants the pixels anyway, e.g. to screenshot an app that is in the background:
             let is_visible = viewport.info.visible().unwrap_or(true)
-                || viewport
-                    .actions_requested
-                    .iter()
-                    .any(egui_winit::ActionRequested::wants_paint);
+                || paint_requested(&viewport.actions_requested);
 
             {
                 profiling::scope!("set_window");
@@ -1115,12 +1168,21 @@ impl WgpuWinitRunning<'_> {
                     }
                 }
 
+                let mut newly_requested = false;
                 for (id, commands) in viewport_commands {
                     if let Some(viewport) = viewports.get_mut(&id) {
-                        viewport.process_commands(&integration.egui_ctx, commands);
+                        newly_requested |= viewport
+                            .process_commands_requesting_paint(&integration.egui_ctx, commands);
                     }
                 }
+                if newly_requested {
+                    // This pass served the repaint the command asked for without painting, so
+                    // ask for the one that runs the ui and answers the request.
+                    integration.egui_ctx.request_repaint_of(viewport_id);
+                }
             }
+
+            shared.borrow_mut().painter.wait_for_screenshots();
 
             sleep_if_invisible_or_minimized(
                 shared
@@ -1234,15 +1296,7 @@ impl WgpuWinitRunning<'_> {
         let vsync_secs = if is_visible {
             let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
-            let mut screenshot_commands = vec![];
-            viewport.actions_requested.retain(|cmd| {
-                if let ActionRequested::Screenshot(callback) = cmd {
-                    screenshot_commands.push(callback.clone());
-                    false
-                } else {
-                    true
-                }
-            });
+            let mut screenshot_callbacks = take_paint_requests(&mut viewport.actions_requested);
             let vsync_secs = painter
                 .paint_and_update_textures(
                     viewport_id,
@@ -1250,7 +1304,7 @@ impl WgpuWinitRunning<'_> {
                     app.clear_color(&egui_ctx.global_style().visuals),
                     &clipped_primitives,
                     pending_delta,
-                    screenshot_commands,
+                    &mut screenshot_callbacks,
                     window,
                 )
                 .unwrap_or_default();
@@ -1258,8 +1312,7 @@ impl WgpuWinitRunning<'_> {
             for action in viewport.actions_requested.drain(..) {
                 match action {
                     ActionRequested::Screenshot { .. } | ActionRequested::PaintWhileHidden => {
-                        // Screenshots were handled above, and painting this frame is all that
-                        // `PaintWhileHidden` asked for.
+                        // Taken by `take_paint_requests` above.
                     }
                     ActionRequested::Cut => {
                         egui_winit.request_cut(window);
@@ -1274,6 +1327,7 @@ impl WgpuWinitRunning<'_> {
                     }
                 }
             }
+            keep_unanswered(&mut viewport.actions_requested, screenshot_callbacks);
 
             if prune {
                 integration.post_rendering(window);
@@ -1320,6 +1374,10 @@ impl WgpuWinitRunning<'_> {
         } else {
             0.0
         };
+
+        // The screenshots this pass took, its immediate viewports' included, are answered now
+        // that the app's ui has returned: the viewports may not be painted again.
+        painter.wait_for_screenshots();
 
         let active_viewports_ids: ViewportIdSet = viewport_output.keys().copied().collect();
 
@@ -1620,6 +1678,18 @@ impl Viewport {
         );
     }
 
+    /// Runs [`Self::process_commands`], and returns whether the commands asked for a painted
+    /// frame (a screenshot or [`ActionRequested::PaintWhileHidden`]) that wasn't asked for yet.
+    fn process_commands_requesting_paint(
+        &mut self,
+        egui_ctx: &egui::Context,
+        commands: Vec<egui::ViewportCommand>,
+    ) -> bool {
+        let before = paint_requested(&self.actions_requested);
+        self.process_commands(egui_ctx, commands);
+        !before && paint_requested(&self.actions_requested)
+    }
+
     /// Create winit window, if needed.
     #[allow(clippy::allow_attributes, clippy::too_many_arguments)]
     fn initialize_document(
@@ -1804,16 +1874,17 @@ fn create_window(
     Ok((window, viewport_builder))
 }
 
-/// Is this viewport, or any of its (transitive) descendant viewports, visible?
+/// Is this viewport, or any of its (transitive) descendant viewports, visible, or asked for a
+/// painted frame while it is hidden?
 ///
 /// Immediate viewports are rendered inline while their parent's UI runs, so even
 /// if this viewport's window is occluded or minimized we must still run its UI to
-/// give any visible descendant a chance to be painted.
+/// give any such descendant a chance to be painted.
 fn is_viewport_or_descendant_visible(viewports: &Viewports, viewport_id: ViewportId) -> bool {
     let Some(viewport) = viewports.get(&viewport_id) else {
         return false;
     };
-    if viewport.info.visible().unwrap_or(true) {
+    if viewport.info.visible().unwrap_or(true) || paint_requested(&viewport.actions_requested) {
         return true;
     }
     viewports.values().any(|child| {
@@ -1994,24 +2065,14 @@ fn render_immediate_viewport(
         // What the window showed may be gone when it is shown again: paint it then.
         viewport.last_paint = None;
     }
-    let mut screenshot_commands = vec![];
-    viewport.actions_requested.retain(|cmd| {
-        if let ActionRequested::Screenshot(callback) = cmd {
-            screenshot_commands.push(callback.clone());
-            false
-        } else {
-            true
-        }
-    });
-    // The callbacks were taken above, so this pass must paint, even if nothing changed.
-    if !screenshot_commands.is_empty()
-        || (!hidden
-            && needs_paint(
-                viewport.last_paint.as_ref(),
-                &painting,
-                viewport.show_after_first_paint,
-            ))
-    {
+    if paints_pass(
+        hidden,
+        &viewport.actions_requested,
+        viewport.last_paint.as_ref(),
+        &painting,
+        viewport.show_after_first_paint,
+    ) {
+        let mut screenshot_callbacks = take_paint_requests(&mut viewport.actions_requested);
         let clipped_primitives = egui_ctx.tessellate(painting.shapes.clone(), pixels_per_point);
         // A paint that presented nothing leaves the window showing what it showed before.
         let presented = painter.paint_and_update_textures(
@@ -2020,9 +2081,10 @@ fn render_immediate_viewport(
             [0.0, 0.0, 0.0, 0.0],
             &clipped_primitives,
             pending_delta,
-            screenshot_commands,
+            &mut screenshot_callbacks,
             window,
         );
+        keep_unanswered(&mut viewport.actions_requested, screenshot_callbacks);
         viewport.last_paint = presented.filter(|_| !hidden).map(|_| painting);
     }
     if core::mem::take(&mut viewport.show_after_first_paint) {
@@ -2164,7 +2226,12 @@ fn handle_viewport_output(
             .take()
             .or_else(|| viewport.window.as_ref().map(|window| window.inner_size()));
 
-        viewport.process_commands(egui_ctx, commands);
+        if viewport.process_commands_requesting_paint(egui_ctx, commands)
+            && viewport.class == ViewportClass::Immediate
+        {
+            // The parent's UI renders this viewport even if its window receives no redraw.
+            egui_ctx.request_repaint_of(viewport.ids.parent);
+        }
 
         // For Wayland : https://github.com/emilk/egui/issues/4196
         if cfg!(target_os = "linux")
@@ -2532,6 +2599,99 @@ mod tests {
             needs_paint(Some(&nested_mesh()), &nested_mesh(), false),
             "a user texture nested in a vector and a chunk is painted"
         );
+    }
+
+    fn screenshot() -> ActionRequested {
+        ActionRequested::Screenshot(egui::ScreenshotCallback::new(|_| {}))
+    }
+
+    /// A requested frame is painted although the pass drew the same as the last paint or the
+    /// window is hidden. Without a request, or with only a clipboard request, neither is.
+    #[test]
+    fn a_requested_frame_is_painted_unchanged_or_hidden() {
+        let painting = paint_of(vec![square()]);
+        let unchanged =
+            |actions: &[_]| paints_pass(false, actions, Some(&painting), &painting, false);
+        let hidden = |actions: &[_]| paints_pass(true, actions, None, &painting, false);
+
+        for request in [screenshot(), ActionRequested::PaintWhileHidden] {
+            let actions = [ActionRequested::Copy, request];
+            assert!(unchanged(&actions), "{actions:?} paints an unchanged pass");
+            assert!(hidden(&actions), "{actions:?} paints a hidden window");
+        }
+        for actions in [vec![], vec![ActionRequested::Copy]] {
+            assert!(!unchanged(&actions), "{actions:?} paints no unchanged pass");
+            assert!(!hidden(&actions), "{actions:?} paints no hidden window");
+        }
+        assert!(
+            paints_pass(false, &[], None, &painting, false),
+            "a visible window that shows nothing is painted"
+        );
+    }
+
+    /// A paint answers every screenshot request once, in order, and leaves the clipboard
+    /// requests; a screenshot it could not answer is requested again.
+    #[test]
+    fn an_unanswered_screenshot_stays_requested() {
+        let asked = [1, 2].map(|_| egui::ScreenshotCallback::new(|_| {}));
+        let [first, second] = asked.clone().map(ActionRequested::Screenshot);
+        let mut actions = vec![
+            first,
+            ActionRequested::Copy,
+            ActionRequested::PaintWhileHidden,
+            second,
+        ];
+
+        let taken = take_paint_requests(&mut actions);
+        assert_eq!(taken, asked);
+        assert!(
+            matches!(actions[..], [ActionRequested::Copy]),
+            "only the clipboard request is left: {actions:?}"
+        );
+        assert!(!paint_requested(&actions));
+
+        keep_unanswered(&mut actions, taken);
+        assert!(paint_requested(&actions));
+        assert_eq!(take_paint_requests(&mut actions), asked);
+    }
+
+    /// The ui of a hidden window runs while an immediate viewport below it, hidden too, waits for
+    /// a requested frame: only that ui's pass can paint it.
+    #[test]
+    fn a_hidden_parent_runs_for_a_descendants_requested_frame() {
+        let mut painter = painter_without_backends();
+        let mut viewports = Viewports::default();
+        let parent = ViewportId::from_hash_of("parent");
+        let child = ViewportId::from_hash_of("child");
+        for (id, parent) in [
+            (ViewportId::ROOT, ViewportId::ROOT),
+            (parent, ViewportId::ROOT),
+            (child, parent),
+        ] {
+            let viewport = initialize_or_update_viewport(
+                &mut viewports,
+                ViewportIdPair::from_self_and_parent(id, parent),
+                ViewportClass::Immediate,
+                ViewportBuilder::default(),
+                None,
+                &mut painter,
+            );
+            viewport.info.minimized = Some(true);
+        }
+        assert!(!is_viewport_or_descendant_visible(
+            &viewports,
+            ViewportId::ROOT
+        ));
+
+        let actions = |viewports: &mut Viewports, requested| {
+            viewports
+                .get_mut(&child)
+                .expect("the child was added above")
+                .actions_requested = requested;
+            is_viewport_or_descendant_visible(viewports, ViewportId::ROOT)
+        };
+        assert!(actions(&mut viewports, vec![screenshot()]));
+        assert!(!actions(&mut viewports, vec![ActionRequested::Copy]));
     }
 
     /// A painter whose instance has no backends, so no driver is loaded.
