@@ -217,7 +217,33 @@ pub(crate) mod id_source {
     use epaint::mutex::RwLock;
     use std::sync::LazyLock;
 
-    static SOURCE_MAP: LazyLock<RwLock<IdMap<String>>> = LazyLock::new(RwLock::default);
+    /// Debug names are advisory. Keep recent IDs useful without retaining every closed window's IDs forever.
+    const MAX_SOURCES: usize = 4096;
+
+    #[derive(Default)]
+    struct Sources {
+        entries: IdMap<Box<str>>,
+        order: alloc::collections::VecDeque<Id>,
+    }
+
+    impl Sources {
+        fn insert(&mut self, id: Id, source: String) {
+            // Formatting runs outside the write lock, so another thread may have inserted this ID meanwhile.
+            // Keep the first spelling and do not evict another source for a duplicate.
+            if self.entries.contains_key(&id) {
+                return;
+            }
+            if self.entries.len() >= MAX_SOURCES
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(id);
+            self.entries.insert(id, source.into_boxed_str());
+        }
+    }
+
+    static SOURCE_MAP: LazyLock<RwLock<Sources>> = LazyLock::new(RwLock::default);
 
     /// Stored sources are truncated to at most this many bytes.
     ///
@@ -229,14 +255,14 @@ pub(crate) mod id_source {
     /// Keep the end, since that is the most specific part.
     pub(crate) fn truncate(mut source: String) -> String {
         if MAX_SOURCE_LEN < source.len() {
-            let start = source.ceil_char_boundary(source.len() - MAX_SOURCE_LEN);
+            let start = source.ceil_char_boundary(source.len() - (MAX_SOURCE_LEN - "…".len()));
             source.replace_range(..start, "…");
         }
         source
     }
 
     pub(super) fn insert_root(id: Id, source: &impl core::fmt::Debug) {
-        if SOURCE_MAP.read().contains_key(&id) {
+        if SOURCE_MAP.read().entries.contains_key(&id) {
             return;
         }
         // Format outside the lock since `{source:?}` may itself recurse into [`Id`]'s `Debug` impl.
@@ -245,19 +271,100 @@ pub(crate) mod id_source {
     }
 
     pub(super) fn insert_child(id: Id, parent: Id, salt: &impl AsIdSalt) {
-        if SOURCE_MAP.read().contains_key(&id) {
+        if SOURCE_MAP.read().entries.contains_key(&id) {
             return;
         }
         // Look up parent's repr and drop the read guard before formatting,
         // since `{parent:?}` and `{salt:?}` may themselves recurse into [`Id`]'s `Debug` impl.
-        let cached_parent_repr = SOURCE_MAP.read().get(&parent).cloned();
-        let parent_repr = cached_parent_repr.unwrap_or_else(|| format!("{parent:?}"));
+        let cached_parent_repr = SOURCE_MAP.read().entries.get(&parent).cloned();
+        let parent_repr = cached_parent_repr.map_or_else(|| format!("{parent:?}"), String::from);
         let formatted = truncate(format!("{parent_repr}.with({salt:?})"));
         SOURCE_MAP.write().insert(id, formatted);
     }
 
     pub(super) fn get(id: Id) -> Option<String> {
-        SOURCE_MAP.read().get(&id).cloned()
+        SOURCE_MAP
+            .read()
+            .entries
+            .get(&id)
+            .map(|source| source.to_string())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        // Construct fixture IDs directly: exercising a local store must not fill the global debug store
+        // and evict the names another concurrently running formatting test is inspecting.
+        fn id(value: usize) -> Id {
+            Id(std::num::NonZeroU64::new(value as u64).expect("nonzero fixture ID"))
+        }
+
+        #[test]
+        fn distinct_roots_and_children_keep_only_recent_sources() {
+            let mut sources = Sources::default();
+            for value in 1..=MAX_SOURCES * 3 {
+                let source = if value % 2 == 0 {
+                    "root.with(child)"
+                } else {
+                    "root"
+                };
+                sources.insert(id(value), truncate(source.to_owned()));
+                assert!(sources.entries.len() <= MAX_SOURCES);
+                assert!(sources.order.len() <= MAX_SOURCES);
+            }
+            assert_eq!(sources.entries.len(), MAX_SOURCES);
+            assert!(!sources.entries.contains_key(&id(1)));
+            assert!(!sources.entries.contains_key(&id(MAX_SOURCES * 2)));
+            assert_eq!(
+                sources.entries.get(&id(MAX_SOURCES * 3)).map(AsRef::as_ref),
+                Some("root.with(child)")
+            );
+        }
+
+        #[test]
+        fn unrecorded_id_debug_uses_the_value_fallback() {
+            // A raw fixture ID has never entered the global name table.
+            let id = id(0x5e6f_7051);
+            assert_eq!(format!("{id:?}"), "id_7051");
+        }
+
+        #[test]
+        fn duplicate_keeps_first_spelling_and_fifo_place() {
+            let mut sources = Sources::default();
+            for value in 1..=MAX_SOURCES {
+                sources.insert(id(value), truncate("first".to_owned()));
+            }
+            sources.insert(id(1), truncate("second".to_owned()));
+            assert_eq!(
+                sources.entries.get(&id(1)).map(AsRef::as_ref),
+                Some("first")
+            );
+            assert_eq!(sources.entries.len(), MAX_SOURCES);
+            sources.insert(id(MAX_SOURCES + 1), truncate("newest".to_owned()));
+            assert!(!sources.entries.contains_key(&id(1)));
+            assert!(sources.entries.contains_key(&id(2)));
+        }
+
+        #[test]
+        fn truncated_source_bounds_owned_bytes_and_keeps_utf8_tail() {
+            let mut source = String::with_capacity(MAX_SOURCE_LEN * 16);
+            source.push_str(&"界".repeat(MAX_SOURCE_LEN));
+            source.push_str(".with(last)");
+            let source = truncate(source);
+            assert!(source.starts_with('…'));
+            assert!(source.ends_with(".with(last)"));
+            assert!(source.len() <= MAX_SOURCE_LEN);
+            let mut sources = Sources::default();
+            sources.insert(id(1), source);
+            // The bounded store owns only the truncated bytes, not the original String capacity.
+            let source = sources
+                .entries
+                .remove(&id(1))
+                .expect("inserted source")
+                .into_string();
+            assert_eq!(source.capacity(), source.len());
+        }
     }
 }
 
