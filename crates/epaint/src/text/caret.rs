@@ -154,19 +154,59 @@ impl Row {
     /// and the cursor goes on the edge of the one it sticks to.
     pub fn x_offset_with_affinity(&self, column: CharIndex, downstream: bool) -> f32 {
         let c = column.0;
+        if c < self.glyphs.len()
+            && is_bidi_control(self.glyphs[c].chr)
+            && let Some(x) = self.previous_cluster_end_x(c)
+        {
+            return x;
+        }
+        if 0 < c
+            && c <= self.glyphs.len()
+            && is_bidi_control(self.glyphs[c - 1].chr)
+            && !downstream
+            && let Some(x) = self.previous_cluster_end_x(c - 1)
+        {
+            return x;
+        }
+
         if !downstream
             && 0 < c
             && c < self.glyphs.len()
             && self.glyphs[c - 1].bidi_level != self.glyphs[c].bidi_level
         {
-            let last = &self.glyphs[c - 1];
-            return if last.is_rtl() {
-                last.rtl_end_x(&self.glyphs[..c - 1])
+            let before = &self.glyphs[c - 1];
+            return if before.is_rtl() {
+                self.rtl_end_x(c - 1)
             } else {
                 self.glyphs[grapheme::previous_boundary(&self.text(), column).0].max_x()
             };
         }
         self.x_offset(column)
+    }
+
+    /// The visual end of the closest preceding character that is not a bidi control.
+    fn previous_cluster_end_x(&self, before: usize) -> Option<f32> {
+        let index = (0..before)
+            .rev()
+            .find(|&index| !is_bidi_control(self.glyphs[index].chr))?;
+        if self.glyphs[index].is_rtl() {
+            return Some(self.rtl_end_x(index));
+        }
+
+        let cluster_start = self
+            .cluster_starts
+            .as_deref()
+            .filter(|starts| starts.len() == self.glyphs.len())
+            .and_then(|starts| starts[..=index].iter().rposition(|&start| start))
+            .unwrap_or(index);
+        Some(
+            self.glyphs[cluster_start..=index]
+                .iter()
+                .rev()
+                .find(|glyph| glyph.advance_width > 0.0)
+                .unwrap_or(&self.glyphs[index])
+                .max_x(),
+        )
     }
 
     /// The column at `desired_x` (row-relative), as [`Self::char_at`],
@@ -189,6 +229,17 @@ impl Row {
         let before = &self.glyphs[grapheme::previous_boundary(&self.text(), column).0];
         (column, distance(&self.glyphs[c]) <= distance(before))
     }
+}
+
+/// Unicode's `Bidi_Control` property, including marks and isolate controls.
+fn is_bidi_control(chr: char) -> bool {
+    matches!(
+        chr,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// Word segments (UAX #29) of the text of a galley, for word motion.
@@ -761,6 +812,146 @@ mod tests {
         // After the gimel at its left end, or before the second space:
         assert_eq!(x(&galley, upstream(7)), gimel.pos.x);
         assert_eq!(x(&galley, downstream(7)), space2.pos.x);
+    }
+
+    #[test]
+    fn separate_zero_width_same_level_keeps_its_shaping_cluster_anchor() {
+        for text in ["ب\u{200b}", "ב\u{200b}"] {
+            let galley = auto(text);
+            let row = &galley.rows[0];
+            let [base, zero_width] = [row.glyphs[0], row.glyphs[1]];
+
+            assert_eq!(base.bidi_level, zero_width.bidi_level, "{text:?}");
+            assert!(base.advance_width > 0.0 && zero_width.advance_width == 0.0);
+            assert_eq!(
+                row.cluster_starts.as_deref(),
+                Some([true, true].as_slice()),
+                "the shaper emitted two clusters for {text:?}"
+            );
+            assert_eq!(
+                x(&galley, CCursor::new(2)),
+                row.pos.x + zero_width.pos.x,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_width_separate_grapheme_stops_search() {
+        let galley = auto("ب\u{200b}");
+        let mut row = (*galley.rows[0].row).clone();
+        assert_eq!(row.glyphs.len(), 2);
+
+        row.glyphs[0].bidi_level = 1;
+        row.glyphs[0].pos.x = 20.0;
+        row.glyphs[0].advance_width = 10.0;
+        row.glyphs[1].bidi_level = 1;
+        row.glyphs[1].pos.x = 7.0;
+        row.glyphs[1].advance_width = 0.0;
+        row.cluster_starts = Some(vec![true, true]);
+
+        assert_eq!(row.x_offset(CharIndex(2)), 7.0);
+    }
+
+    #[test]
+    fn bidi_controls_attach_carets_to_adjacent_text() {
+        let cases = [
+            ("a\u{202e}ב", 1, 2, true),
+            ("a\u{202d}ב", 1, 2, false),
+            ("a\u{061c}ב", 1, 2, true),
+            ("a\u{2067}ב\u{2069}1", 1, 2, true),
+            ("a\u{2066}ב\u{2069}1", 1, 2, true),
+            ("a\u{2068}ב\u{2069}1", 1, 2, true),
+        ];
+
+        for (text, before_control, after_control, rtl_next) in cases {
+            let galley = auto(text);
+            let row = &galley.rows[0];
+            let previous = row.glyphs[before_control - 1];
+            let next = row.glyphs[after_control];
+            let next_edge = if rtl_next { next.max_x() } else { next.pos.x };
+            let x = |index, downstream| {
+                self::x(
+                    &galley,
+                    CCursor {
+                        index: CharIndex(index),
+                        prefer_next_row: downstream,
+                    },
+                )
+            };
+
+            assert_eq!(x(before_control, false), previous.max_x(), "{text:?}");
+            assert_eq!(x(before_control, true), previous.max_x(), "{text:?}");
+            assert_eq!(x(after_control, false), previous.max_x(), "{text:?}");
+            assert_eq!(x(after_control, true), next_edge, "{text:?}");
+        }
+
+        let galley = auto("a\u{2067}ב\u{2069}1");
+        let row = &galley.rows[0];
+        let hebrew = row.glyphs[2];
+        let digit = row.glyphs[4];
+        assert_eq!(
+            x(&galley, CCursor::new(3)),
+            hebrew.pos.x,
+            "glyphs={:?} clusters={:?}",
+            row.glyphs
+                .iter()
+                .map(|glyph| (
+                    glyph.chr,
+                    glyph.bidi_level,
+                    glyph.pos.x,
+                    glyph.advance_width
+                ))
+                .collect::<Vec<_>>(),
+            row.cluster_starts
+        );
+        assert_eq!(x(&galley, CCursor::new(4)), hebrew.pos.x);
+        assert_eq!(
+            x(
+                &galley,
+                CCursor {
+                    index: CharIndex(4),
+                    prefer_next_row: true,
+                }
+            ),
+            digit.pos.x
+        );
+    }
+
+    #[test]
+    fn multiple_rtl_continuations_keep_width_selection_hits_and_navigation() {
+        let text = "ب\u{64e}\u{650}";
+        let galley = auto(text);
+        let row = &galley.rows[0];
+        let base = row.glyphs[0];
+        assert_eq!(row.glyphs.len(), 3);
+        assert!(
+            row.glyphs[1..]
+                .iter()
+                .all(|glyph| glyph.advance_width == 0.0)
+        );
+        assert!(row.size.x >= base.advance_width);
+
+        let left = row.pos.x + base.pos.x;
+        let right = left + base.advance_width;
+        assert_eq!(x(&galley, CCursor::new(0)), right);
+        assert_eq!(x(&galley, CCursor::new(3)), left);
+        let ranges = row.x_ranges(CharIndex(0)..CharIndex(3));
+        assert_eq!(ranges.len(), 1);
+        assert!((ranges[0].max - ranges[0].min - base.advance_width).abs() < 0.1);
+
+        let y = row.rect().center().y;
+        for (fraction, expected_index) in [(0.25, 3), (0.75, 0)] {
+            let cursor = galley.cursor_from_pos(vec2(left + base.advance_width * fraction, y));
+            assert_eq!(cursor.index.0, expected_index);
+        }
+        let leftward = galley.cursor_left_visually(&CCursor::new(0));
+        assert_eq!(leftward.index.0, 3);
+        assert_eq!(x(&galley, leftward), left);
+
+        let wrapped = layout("ب\u{64e}\u{650} ب", TextDirection::Auto, 16.0);
+        assert!(wrapped.rows.len() > 1);
+        assert!(wrapped.rows[0].size.x > 0.0);
     }
 
     /// A click sticks the cursor to the char that was clicked.
