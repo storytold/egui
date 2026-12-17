@@ -27,6 +27,13 @@ pub fn paints_immediate_viewport(info: &egui::ViewportInfo, show_after_first_pai
     show_after_first_paint || info.visible() != Some(false)
 }
 
+/// Whether any viewport names an owner (`owners` gives each viewport's), on Windows, the only
+/// platform with owned windows. Otherwise no window is orphaned and the order in which windows
+/// are created doesn't matter.
+pub(crate) fn has_owned_windows(mut owners: impl Iterator<Item = Option<ViewportId>>) -> bool {
+    cfg!(target_os = "windows") && owners.any(|owner| owner.is_some())
+}
+
 /// Orders `ids` so each viewport comes after the viewport that owns it
 /// ([`egui::ViewportBuilder::with_owner`]): windows created in this order find their owner's
 /// window already created, also when both open in the same pass.
@@ -80,6 +87,9 @@ impl<W: Copy> CreatedOwner<W> {
 /// The owner to create the window of viewport `id` with; `owner_of` gives a viewport's owner
 /// and `window_of` its window. The root window has no owner. An owner in `orphans` counts as
 /// having no window: Windows destroyed its window, which is still to be dropped.
+///
+/// A viewport that has a window gets [`CreatedOwner::None`]: no window is created for it, and
+/// backends ask on every window event, so a cycle of owners is reported only when it matters.
 pub(crate) fn resolve_owner(
     id: ViewportId,
     orphans: &[ViewportId],
@@ -92,7 +102,7 @@ pub(crate) fn resolve_owner(
     let Some(owner) = owner_of(id) else {
         return CreatedOwner::None;
     };
-    if !cfg!(target_os = "windows") {
+    if !cfg!(target_os = "windows") || window_of(id).is_some() {
         return CreatedOwner::None;
     }
     if owns_itself(id, &owner_of) {

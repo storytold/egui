@@ -1910,11 +1910,17 @@ impl GlutinWindowContext {
         profiling::function_scope!();
 
         // The orphans are dropped, and their owners come first.
-        self.drop_orphaned_windows(None);
         let mut viewports: Vec<ViewportId> = self.viewports.keys().copied().collect();
-        super::winit_integration::sort_owners_first(&mut viewports, |id| {
-            self.viewports.get(&id)?.builder.owner
-        });
+        if super::winit_integration::has_owned_windows(
+            self.viewports
+                .values()
+                .map(|viewport| viewport.builder.owner),
+        ) {
+            self.drop_orphaned_windows(None);
+            super::winit_integration::sort_owners_first(&mut viewports, |id| {
+                self.viewports.get(&id)?.builder.owner
+            });
+        }
 
         for viewport_id in viewports {
             if self.failed_opens.is_some() {
@@ -2434,12 +2440,14 @@ impl GlutinWindowContext {
             }
         }
 
-        // Create windows for any new viewports:
-        self.initialize_all_windows(event_loop);
-
+        // Pruned first: Windows destroys the windows a removed viewport's window owns, and they
+        // are created again here.
         if prune {
             self.remove_viewports_not_in(viewport_output);
         }
+
+        // Create windows for any new viewports:
+        self.initialize_all_windows(event_loop);
     }
 }
 
