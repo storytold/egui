@@ -3,11 +3,17 @@
 # A repository can only hold 10 GB of caches, and the oldest ones are evicted when it is full.
 # Without this the caches of merged pull requests would push out the `main` cache
 # that every new pull request starts from.
+#
+# The trigger is `pull_request_target`, because a `pull_request` run for a pull request
+# from a fork gets a read-only token, and `gh cache delete` then fails with HTTP 403.
+# A `pull_request_target` run has the base repository's token with the `actions: write`
+# permission below. This job must never check out or run code from the pull request:
+# it only calls the cache API with the pull request number and branch name.
 
 name: Cache Cleanup
 
 on:
-  pull_request:
+  pull_request_target:
     types: [closed]
 
 permissions:
@@ -29,8 +35,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PR_REF: refs/pull/${{ github.event.pull_request.number }}/merge
           BRANCH_REF: refs/heads/${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
-          for ref in "$PR_REF" "$BRANCH_REF"; do
+          refs=("$PR_REF")
+          # A fork's branch is not a branch of this repository. The same name here
+          # (for example `next`) belongs to another branch, so its caches are kept.
+          if [[ "$HEAD_REPO" == "$GH_REPO" ]]; then
+            refs+=("$BRANCH_REF")
+          fi
+          for ref in "${refs[@]}"; do
             echo "Deleting the caches of $ref"
             gh cache list --ref "$ref" --limit 100 --json id --jq '.[].id' \
               | xargs -r -I {} gh cache delete {}
