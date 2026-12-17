@@ -1257,6 +1257,11 @@ impl Painter {
         }
     }
 
+    /// Removes the surface of one viewport, whose window is gone, and keeps the others'.
+    pub fn remove_surface(&mut self, viewport_id: ViewportId) {
+        self.remove_surfaces(|id| id == viewport_id);
+    }
+
     pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
         self.remove_surfaces(|id| !active_viewports.contains(&id));
         self.depth_texture_view

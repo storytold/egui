@@ -3924,6 +3924,28 @@ impl RecreatedWindowBounds {
         )
     }
 
+    /// The geometry `info` last recorded for a window that is already gone, such as an owned
+    /// window Windows destroyed with its owner. `zoom_factor` is egui's zoom.
+    ///
+    /// Returns `None` in the same cases as [`Self::capture`], and when `info` has no geometry.
+    pub fn from_info(info: &ViewportInfo, zoom_factor: f32) -> Option<Self> {
+        let scale_factor = info.native_pixels_per_point?;
+        let pixels_per_point = zoom_factor * scale_factor;
+        let inner_size = (info.inner_rect?.size() * pixels_per_point).round();
+        let outer_position = info
+            .outer_rect
+            .map(|rect| (rect.min.to_vec2() * pixels_per_point).round());
+        Self::from_state(
+            info.minimized,
+            info.maximized.unwrap_or(false),
+            info.fullscreen.unwrap_or(false),
+            PhysicalSize::new(inner_size.x as u32, inner_size.y as u32),
+            outer_position
+                .map(|position| PhysicalPosition::new(position.x as i32, position.y as i32)),
+            f64::from(scale_factor),
+        )
+    }
+
     fn from_state(
         minimized: Option<bool>,
         maximized: bool,
@@ -6063,6 +6085,8 @@ fn to_winit_ime_purpose(purpose: egui::IMEPurpose) -> winit::window::ImePurpose 
 /// Build and intitlaize a window.
 ///
 /// Wrapper around `create_winit_window_builder` and `apply_viewport_builder_to_window`.
+/// The window gets no owner: [`ViewportBuilder::with_owner`] and [`ViewportBuilder::with_modal`]
+/// need the owner's window (see [`apply_owner_to_window_attributes`]).
 ///
 /// # Errors
 /// Possible causes of error include denied permission, incompatible system, and lack of memory.
@@ -6114,6 +6138,147 @@ pub fn apply_monitor_to_window_attributes(
     window_attributes
 }
 
+/// The window that owns a new window ([`ViewportBuilder::with_owner`]), on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerHandle {
+    window_id: winit::window::WindowId,
+    #[cfg(target_os = "windows")]
+    hwnd: isize,
+}
+
+impl OwnerHandle {
+    /// The handle of `owner`; `None` on platforms other than Windows, where windows have no
+    /// owner, and when `owner` has no Win32 handle (logged).
+    pub fn new(owner: &Window) -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+            match owner.window_handle().map(|handle| handle.as_raw()) {
+                Ok(RawWindowHandle::Win32(handle)) => Some(Self {
+                    window_id: owner.id(),
+                    hwnd: handle.hwnd.get(),
+                }),
+                Ok(handle) => {
+                    log::warn!(
+                        "The owner window has no Win32 handle ({handle:?}); creating the window without an owner"
+                    );
+                    None
+                }
+                Err(err) => {
+                    log::warn!(
+                        "No handle for the owner window ({err}); creating the window without an owner"
+                    );
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = owner;
+            None
+        }
+    }
+
+    /// The id of the owner window.
+    pub fn window_id(&self) -> winit::window::WindowId {
+        self.window_id
+    }
+}
+
+/// Apply [`ViewportBuilder::with_owner`] to freshly-built [`winit::window::WindowAttributes`].
+///
+/// `owner` is the window of the viewport the builder names as its owner; it owns the new window.
+/// A backend that can find the owner's window calls this beside
+/// [`apply_monitor_to_window_attributes`]; [`create_window`] has no owner's window, so it
+/// creates the window without one.
+pub fn apply_owner_to_window_attributes(
+    window_attributes: winit::window::WindowAttributes,
+    owner: Option<OwnerHandle>,
+) -> winit::window::WindowAttributes {
+    #[cfg(target_os = "windows")]
+    if let Some(owner) = owner {
+        use winit::platform::windows::WindowAttributesExtWindows as _;
+
+        return window_attributes.with_owner_window(owner.hwnd);
+    }
+    let _ = owner;
+    window_attributes
+}
+
+/// Keeps an owner window disabled while a modal window it owns is open
+/// ([`ViewportBuilder::with_modal`]), so the OS refuses input to the owner.
+///
+/// Dropping the last one for an owner enables it again. Drop it before the modal window is
+/// destroyed: Windows activates the owner only if it is enabled when its owned window goes away.
+pub struct DisabledOwner {
+    #[cfg(target_os = "windows")]
+    hwnd: isize,
+}
+
+impl DisabledOwner {
+    /// Disables `owner` for a modal window created for `builder`; `None` when the builder isn't
+    /// modal.
+    pub fn new(builder: &ViewportBuilder, owner: OwnerHandle) -> Option<Self> {
+        if builder.modal != Some(true) {
+            return None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd = owner.hwnd;
+            if disabled_owner_count(hwnd, 1) == 1 {
+                enable_window(hwnd, false);
+            }
+            Some(Self { hwnd })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = owner;
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DisabledOwner {
+    fn drop(&mut self) {
+        if disabled_owner_count(self.hwnd, -1) == 0 {
+            enable_window(self.hwnd, true);
+        }
+    }
+}
+
+/// Adds `change` to the number of open modal windows that keep `hwnd` disabled, and returns it.
+#[cfg(target_os = "windows")]
+fn disabled_owner_count(hwnd: isize, change: isize) -> isize {
+    use core::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static COUNTS: RefCell<HashMap<isize, isize>> = RefCell::new(HashMap::new());
+    }
+    COUNTS.with_borrow_mut(|counts| {
+        let count = counts.entry(hwnd).or_default();
+        *count += change;
+        let count = *count;
+        if count <= 0 {
+            counts.remove(&hwnd);
+        }
+        count
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn enable_window(hwnd: isize, enable: bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+
+    // SAFETY: EnableWindow takes any window handle; one that is no longer valid makes it fail.
+    #[expect(unsafe_code)]
+    unsafe {
+        EnableWindow(hwnd as _, i32::from(enable));
+    }
+}
+
 pub fn create_winit_window_attributes(
     egui_ctx: &egui::Context,
     viewport_builder: ViewportBuilder,
@@ -6163,6 +6328,8 @@ pub fn create_winit_window_attributes_with_startup_notify(
         drag_and_drop: _drag_and_drop,
         taskbar: _taskbar, // and X11
         tool_window: _tool_window,
+        owner: _, // handled in `apply_owner_to_window_attributes` (needs the owner's window)
+        modal: _, // handled with `DisabledOwner` (needs the owner's window)
 
         // wayland:
         app_id: _app_id,
