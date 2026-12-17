@@ -536,7 +536,7 @@ pub use self::{
         CursorGrab, DeferredViewportUiCallback, IMEPurpose, IconData, ImmediateViewport,
         ImmediateViewportRendererCallback, OrderedViewportIdMap, ResizeDirection, SystemTheme,
         ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, ViewportIdMap, ViewportIdPair,
-        ViewportIdSet, ViewportOutput, WindowLevel, X11WindowType,
+        ViewportIdSet, ViewportOutput, WindowFrame, WindowLevel, X11WindowType,
     },
     widget_rect::{InteractOptions, WidgetRect, WidgetRects},
     widget_text::{RichText, WidgetText},

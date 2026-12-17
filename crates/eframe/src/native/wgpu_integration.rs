@@ -210,6 +210,9 @@ pub struct Viewport {
     /// `builder` does not record. See [`Self::transparent`].
     commanded_transparent: Option<bool>,
 
+    /// The frame set by the last [`egui::ViewportCommand::WindowFrame`], which the painter finishes.
+    frame: Option<egui::WindowFrame>,
+
     deferred_commands: Vec<egui::viewport::ViewportCommand>,
     info: ViewportInfo,
     actions_requested: Vec<ActionRequested>,
@@ -544,6 +547,7 @@ impl<'app> WgpuWinitApp<'app> {
                 class: ViewportClass::Root,
                 builder,
                 commanded_transparent: None,
+                frame: None,
                 deferred_commands: vec![],
                 info: viewport_info,
                 actions_requested: Default::default(),
@@ -1301,6 +1305,7 @@ impl WgpuWinitRunning<'_> {
             let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
             let mut screenshot_callbacks = take_paint_requests(&mut viewport.actions_requested);
+            painter.set_viewport_frame(viewport_id, viewport.frame);
             let vsync_secs = painter
                 .paint_and_update_textures(
                     viewport_id,
@@ -1655,6 +1660,12 @@ impl Viewport {
                 })
         {
             self.commanded_transparent = Some(transparent);
+        }
+        // The last `WindowFrame` is the one in effect.
+        for command in &self.deferred_commands {
+            if let egui::ViewportCommand::WindowFrame(frame) = command {
+                self.frame = *frame;
+            }
         }
 
         // Commands that touch IME now need the owning `State`, not just the window. Keep the
@@ -2078,6 +2089,7 @@ fn render_immediate_viewport(
     ) {
         let mut screenshot_callbacks = take_paint_requests(&mut viewport.actions_requested);
         let clipped_primitives = egui_ctx.tessellate(painting.shapes.clone(), pixels_per_point);
+        painter.set_viewport_frame(ids.this, viewport.frame);
         // A paint that presented nothing leaves the window showing what it showed before.
         let presented = painter.paint_and_update_textures(
             ids.this,
@@ -2347,6 +2359,7 @@ fn initialize_or_update_viewport<'a>(
                 requested_visible: Some(builder.visible.unwrap_or(true)),
                 builder,
                 commanded_transparent: None,
+                frame: None,
                 deferred_commands: vec![],
                 info: Default::default(),
                 actions_requested: Vec::new(),
