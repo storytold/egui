@@ -33,8 +33,10 @@ pub struct Button<'a> {
     corner_radius: Option<CornerRadius>,
     selected: Option<bool>,
     limit_image_size: bool,
+
     /// How many atoms [`Self::left_text`] put at the start.
     left_len: usize,
+
     /// Where [`Self::shortcut_text`] put its atoms, after the `left_len` ones: their offset and
     /// count. In right-to-left they move to the start, after the left text.
     shortcut: Option<(usize, usize)>,
