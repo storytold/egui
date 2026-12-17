@@ -6214,6 +6214,9 @@ pub fn apply_owner_to_window_attributes(
 pub struct DisabledOwner {
     #[cfg(target_os = "windows")]
     hwnd: isize,
+
+    /// Not `Send`: the count of modal windows keeping an owner disabled is per thread.
+    _not_send: core::marker::PhantomData<*const ()>,
 }
 
 impl DisabledOwner {
@@ -6229,7 +6232,10 @@ impl DisabledOwner {
             if disabled_owner_count(hwnd, 1) == 1 {
                 enable_window(hwnd, false);
             }
-            Some(Self { hwnd })
+            Some(Self {
+                hwnd,
+                _not_send: core::marker::PhantomData,
+            })
         }
         #[cfg(not(target_os = "windows"))]
         {

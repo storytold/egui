@@ -301,11 +301,16 @@ impl<'app> WgpuWinitApp<'app> {
             ..
         } = &mut *shared;
 
-        drop_orphaned_windows(viewports, painter, &running.integration.egui_ctx, None);
         let mut ids: Vec<ViewportId> = viewports.keys().copied().collect();
-        super::winit_integration::sort_owners_first(&mut ids, |id| {
-            viewports.get(&id)?.builder.owner
-        });
+        // This runs on every window event.
+        if super::winit_integration::has_owned_windows(
+            viewports.values().map(|viewport| viewport.builder.owner),
+        ) {
+            drop_orphaned_windows(viewports, painter, &running.integration.egui_ctx, None);
+            super::winit_integration::sort_owners_first(&mut ids, |id| {
+                viewports.get(&id)?.builder.owner
+            });
+        }
         for id in ids {
             // The orphans are dropped, and their owners come first.
             let owner = resolve_owner(viewports, id, &[]);
