@@ -330,6 +330,12 @@ pub struct ViewportBuilder {
     /// Requests a Windows tool window. Other platforms ignore this option.
     pub tool_window: Option<bool>,
 
+    /// The viewport whose window owns this one on Windows. See [`Self::with_owner`].
+    pub owner: Option<ViewportId>,
+
+    /// Whether the owner is disabled while this window exists, on Windows. See [`Self::with_modal`].
+    pub modal: Option<bool>,
+
     pub close_button: Option<bool>,
     pub minimize_button: Option<bool>,
     pub maximize_button: Option<bool>,
@@ -538,6 +544,31 @@ impl ViewportBuilder {
     #[inline]
     pub fn with_tool_window(mut self, tool_window: bool) -> Self {
         self.tool_window = Some(tool_window);
+        self
+    }
+
+    /// Windows: the window of viewport `owner` owns this viewport's window.
+    ///
+    /// An owned window stays above its owner, is minimized and restored with it, is closed with it,
+    /// and has no taskbar or Alt-Tab entry of its own, as a dialog of that window should.
+    /// The owner is given when the window is created, so the owner's window must exist by then;
+    /// a window whose owner has no window yet opens without one. Changing the owner recreates
+    /// the window. Other platforms ignore this option.
+    #[inline]
+    pub fn with_owner(mut self, owner: ViewportId) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    /// Windows: while this window exists, its owner ([`Self::with_owner`]) is disabled, so the OS
+    /// refuses input to the owner as it does under a modal dialog. A click on the owner brings this
+    /// window forward instead.
+    ///
+    /// The owner is enabled again before this window closes, once no other modal window it owns
+    /// is open. Changing this recreates the window. Other platforms ignore this option.
+    #[inline]
+    pub fn with_modal(mut self, modal: bool) -> Self {
+        self.modal = Some(modal);
         self
     }
 
@@ -762,6 +793,8 @@ impl ViewportBuilder {
             mouse_passthrough: new_mouse_passthrough,
             taskbar: new_taskbar,
             tool_window: new_tool_window,
+            owner: new_owner,
+            modal: new_modal,
             window_type: new_window_type,
             override_redirect: new_override_redirect,
             monitor: new_monitor,
@@ -944,6 +977,18 @@ impl ViewportBuilder {
             recreate_window |= changes_style
                 && crate::os::OperatingSystem::from_target_os()
                     == crate::os::OperatingSystem::Windows;
+        }
+
+        if new_owner.is_some() && self.owner != new_owner {
+            self.owner = new_owner;
+            recreate_window |=
+                crate::os::OperatingSystem::from_target_os() == crate::os::OperatingSystem::Windows;
+        }
+
+        if new_modal.is_some() && self.modal != new_modal {
+            self.modal = new_modal;
+            recreate_window |=
+                crate::os::OperatingSystem::from_target_os() == crate::os::OperatingSystem::Windows;
         }
 
         if new_fullsize_content_view.is_some()

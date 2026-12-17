@@ -27,6 +27,38 @@ pub fn paints_immediate_viewport(info: &egui::ViewportInfo, show_after_first_pai
     show_after_first_paint || info.visible() != Some(false)
 }
 
+/// Orders `ids` so each viewport comes after the viewport that owns it
+/// ([`egui::ViewportBuilder::with_owner`]): windows created in this order find their owner's
+/// window already created, also when both open in the same pass.
+pub(crate) fn sort_owners_first(
+    ids: &mut [ViewportId],
+    owner_of: impl Fn(ViewportId) -> Option<ViewportId>,
+) {
+    let limit = ids.len();
+    let depth = |id: ViewportId| {
+        // Bounded, so an ownership cycle ends.
+        core::iter::successors(owner_of(id), |owner| owner_of(*owner))
+            .take(limit)
+            .count()
+    };
+    ids.sort_by_cached_key(|id| depth(*id));
+}
+
+/// The window to give a window created for `builder` as its owner
+/// ([`egui::ViewportBuilder::with_owner`]); `window_of` finds a viewport's window.
+pub(crate) fn owner_window(
+    id: ViewportId,
+    builder: &egui::ViewportBuilder,
+    window_of: impl Fn(ViewportId) -> Option<Arc<Window>>,
+) -> Option<Arc<Window>> {
+    let owner = builder.owner.filter(|owner| *owner != id)?;
+    let window = window_of(owner);
+    if window.is_none() {
+        log::debug!("Viewport {id:?} opens without an owner: {owner:?} has no window");
+    }
+    window
+}
+
 /// On Mac, a minimized window uses up all CPU:
 /// <https://github.com/emilk/egui/issues/325>
 ///
@@ -284,6 +316,37 @@ pub(crate) fn on_accesskit_window_event(
             // so there's no need to repaint.
             EventResult::Wait
         }
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    #[test]
+    fn owners_come_before_the_windows_they_own() {
+        let [root, find, format, other] =
+            ["root", "find", "format", "other"].map(ViewportId::from_hash_of);
+        let owner_of = |id| {
+            if id == format {
+                Some(find)
+            } else if id == find {
+                Some(root)
+            } else {
+                None
+            }
+        };
+        let mut ids = [format, other, find, root];
+        sort_owners_first(&mut ids, owner_of);
+        let at = |id| ids.iter().position(|i| *i == id);
+        assert!(at(root) < at(find));
+        assert!(at(find) < at(format));
+
+        // A cycle still sorts.
+        let mut cycle = [find, format];
+        sort_owners_first(&mut cycle, |id| {
+            Some(if id == find { format } else { find })
+        });
     }
 }
 

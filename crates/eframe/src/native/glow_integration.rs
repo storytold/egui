@@ -169,6 +169,11 @@ struct Viewport {
     /// Declared before `window` so that dropping the viewport reports the detach first.
     window_attachment: Option<super::viewport_hooks::WindowAttachment>,
 
+    /// Keeps the owner disabled while this modal window is open
+    /// ([`egui::ViewportBuilder::with_modal`]). Declared before `window` so that dropping the
+    /// viewport enables the owner before the window is destroyed.
+    disabled_owner: Option<egui_winit::DisabledOwner>,
+
     // These three live and die together.
     // TODO(emilk): clump them together into one struct!
     gl_surface: Option<glutin::surface::Surface<glutin::surface::WindowSurface>>,
@@ -361,15 +366,19 @@ fn create_window_for_viewport(
     event_loop: &ActiveEventLoop,
     startup_notify: bool,
     restore_geometry: Option<egui_winit::RecreatedWindowBounds>,
+    owner: Option<&Window>,
 ) -> Result<(Arc<Window>, ViewportInfo)> {
-    let window_attributes = egui_winit::apply_monitor_to_window_attributes(
-        egui_winit::create_winit_window_attributes_with_startup_notify(
-            egui_ctx,
-            builder.clone(),
-            startup_notify,
+    let window_attributes = egui_winit::apply_owner_to_window_attributes(
+        egui_winit::apply_monitor_to_window_attributes(
+            egui_winit::create_winit_window_attributes_with_startup_notify(
+                egui_ctx,
+                builder.clone(),
+                startup_notify,
+            ),
+            builder,
+            event_loop,
         ),
-        builder,
-        event_loop,
+        owner,
     );
     let window_attributes = if let Some(geometry) = restore_geometry {
         geometry.apply_to_window_attributes(window_attributes, event_loop)
@@ -1776,6 +1785,7 @@ impl GlutinWindowContext {
                 actions_requested: Default::default(),
                 viewport_ui_cb: None,
                 window_attachment: None,
+                disabled_owner: None,
                 gl_surface: None,
                 window: window.map(Arc::new),
                 egui_winit: None,
@@ -1893,7 +1903,10 @@ impl GlutinWindowContext {
     fn initialize_all_windows(&mut self, event_loop: &ActiveEventLoop) {
         profiling::function_scope!();
 
-        let viewports: Vec<ViewportId> = self.viewports.keys().copied().collect();
+        let mut viewports: Vec<ViewportId> = self.viewports.keys().copied().collect();
+        super::winit_integration::sort_owners_first(&mut viewports, |id| {
+            self.viewports.get(&id)?.builder.owner
+        });
 
         for viewport_id in viewports {
             if self.failed_opens.is_some() {
@@ -1916,6 +1929,7 @@ impl GlutinWindowContext {
     /// Attach a document without publishing a partial window or dropping the live GL context.
     #[expect(unsafe_code)]
     fn initialize_document(&mut self, id: ViewportId, event_loop: &ActiveEventLoop) {
+        let owner = self.owner_window(id);
         let Some(viewport) = self.viewports.get_mut(&id) else {
             return;
         };
@@ -1938,6 +1952,7 @@ impl GlutinWindowContext {
                         event_loop,
                         false,
                         restore_geometry,
+                        owner.as_deref(),
                     )
                     .map_err(|error| (ViewportOpenStage::Window, error))
                 },
@@ -1993,6 +2008,9 @@ impl GlutinWindowContext {
             viewport.restore_geometry = pending_geometry;
             egui_winit::update_viewport_info(&mut info, &self.egui_ctx, &window, true);
         }
+        viewport.disabled_owner = owner
+            .as_deref()
+            .and_then(|owner| egui_winit::DisabledOwner::new(&viewport.builder, owner));
         let mut state = egui_winit::State::new(
             self.egui_ctx.clone(),
             id,
@@ -2030,6 +2048,14 @@ impl GlutinWindowContext {
         );
     }
 
+    /// The owner window for the window of viewport `id` ([`egui::ViewportBuilder::with_owner`]).
+    fn owner_window(&self, id: ViewportId) -> Option<Arc<Window>> {
+        let builder = &self.viewports.get(&id)?.builder;
+        super::winit_integration::owner_window(id, builder, |owner| {
+            self.viewports.get(&owner)?.window.clone()
+        })
+    }
+
     /// Create a surface, window, and winit integration for the viewport, if missing.
     #[expect(unsafe_code)]
     pub(crate) fn initialize_window(
@@ -2039,6 +2065,7 @@ impl GlutinWindowContext {
     ) -> Result {
         profiling::function_scope!();
 
+        let owner = self.owner_window(viewport_id);
         let viewport = self
             .viewports
             .get_mut(&viewport_id)
@@ -2060,6 +2087,7 @@ impl GlutinWindowContext {
                 event_loop,
                 true,
                 viewport.restore_geometry,
+                owner.as_deref(),
             )?;
             if let Some(geometry) = viewport.restore_geometry.take() {
                 viewport.restore_geometry =
@@ -2074,6 +2102,9 @@ impl GlutinWindowContext {
             viewport.show_after_first_paint =
                 viewport.requested_visible.or(viewport.builder.visible) != Some(false);
             viewport.transparent_hint = viewport.builder.transparent.unwrap_or(false);
+            viewport.disabled_owner = owner
+                .as_deref()
+                .and_then(|owner| egui_winit::DisabledOwner::new(&viewport.builder, owner));
             viewport.window.insert(window)
         };
 
@@ -2192,6 +2223,7 @@ impl GlutinWindowContext {
         for (id, viewport) in &mut self.viewports {
             super::viewport_hooks::sync_window(&mut viewport.window_attachment, *id, None);
             viewport.gl_surface = None;
+            viewport.disabled_owner = None;
             viewport.window = None;
         }
         self.current_viewport = None;
@@ -2401,6 +2433,7 @@ fn initialize_or_update_viewport<'a>(
                 actions_requested: Default::default(),
                 viewport_ui_cb,
                 window_attachment: None,
+                disabled_owner: None,
                 window: None,
                 egui_winit: None,
                 gl_surface: None,
@@ -2449,6 +2482,7 @@ fn initialize_or_update_viewport<'a>(
                     )
                 });
                 super::viewport_hooks::sync_window(&mut viewport.window_attachment, ids.this, None);
+                viewport.disabled_owner = None;
                 viewport.window = None;
                 viewport.egui_winit = None;
                 viewport.gl_surface = None;

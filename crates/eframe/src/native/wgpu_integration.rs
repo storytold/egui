@@ -222,6 +222,11 @@ pub struct Viewport {
     /// Declared before `window` so that dropping the viewport reports the detach first.
     window_attachment: Option<super::viewport_hooks::WindowAttachment>,
 
+    /// Keeps the owner disabled while this modal window is open
+    /// ([`egui::ViewportBuilder::with_modal`]). Declared before `window` so that dropping the
+    /// viewport enables the owner before the window is destroyed.
+    disabled_owner: Option<egui_winit::DisabledOwner>,
+
     /// Window surface state that's initialized when the app starts running via a Resumed event
     /// and on Android will also be destroyed if the application is paused.
     window: Option<Arc<Window>>,
@@ -296,7 +301,15 @@ impl<'app> WgpuWinitApp<'app> {
             ..
         } = &mut *shared;
 
-        for viewport in viewports.values_mut() {
+        let mut ids: Vec<ViewportId> = viewports.keys().copied().collect();
+        super::winit_integration::sort_owners_first(&mut ids, |id| {
+            viewports.get(&id)?.builder.owner
+        });
+        for id in ids {
+            let owner = owner_window(viewports, id);
+            let Some(viewport) = viewports.get_mut(&id) else {
+                continue;
+            };
             if let Some(failed) = failed_opens.as_mut() {
                 if viewport.class == ViewportClass::Deferred {
                     viewport.initialize_document(
@@ -308,6 +321,7 @@ impl<'app> WgpuWinitApp<'app> {
                         *clipboard_shortcuts,
                         event_loop_proxy,
                         failed,
+                        owner.as_deref(),
                     );
                     if let Some(window) = &viewport.window
                         && viewport.show_after_first_paint
@@ -325,6 +339,7 @@ impl<'app> WgpuWinitApp<'app> {
                 painter,
                 *clipboard_shortcuts,
                 event_loop_proxy,
+                owner.as_deref(),
             );
         }
         if failed_opens
@@ -367,6 +382,7 @@ impl<'app> WgpuWinitApp<'app> {
             painter,
             *clipboard_shortcuts,
             event_loop_proxy,
+            None,
         );
     }
 
@@ -549,6 +565,7 @@ impl<'app> WgpuWinitApp<'app> {
                 actions_requested: Default::default(),
                 viewport_ui_cb: None,
                 window_attachment: None,
+                disabled_owner: None,
                 window,
                 egui_winit,
                 show_after_first_paint: false,
@@ -1706,6 +1723,7 @@ impl Viewport {
         clipboard_shortcuts: bool,
         event_loop_proxy: &EventLoopProxy<UserEvent>,
         failed: &mut super::windowless_root::FailedOpens,
+        owner: Option<&Window>,
     ) {
         if self.window.is_some() {
             return;
@@ -1716,9 +1734,11 @@ impl Viewport {
         let Some((window, (), pending_geometry)) = failed.prepare(id, || {
             super::windowless_root::open_document_window(
                 || {
-                    super::windowless_root::create_document_window(egui_ctx, event_loop, &builder)
-                        .map(Arc::new)
-                        .map_err(|error| (ViewportOpenStage::Window, error.into()))
+                    super::windowless_root::create_document_window(
+                        egui_ctx, event_loop, &builder, owner,
+                    )
+                    .map(Arc::new)
+                    .map_err(|error| (ViewportOpenStage::Window, error.into()))
                 },
                 |window| restore_geometry?.apply(egui_ctx, &builder, window),
                 |window| {
@@ -1755,6 +1775,8 @@ impl Viewport {
         failed.on_document_attached(&window, self.show_after_first_paint);
         super::run::route_window(windows_id, window.id(), id, replaced_windows);
         super::viewport_hooks::with(|hooks| hooks.window_created(id, &window));
+        self.disabled_owner =
+            owner.and_then(|owner| egui_winit::DisabledOwner::new(&self.builder, owner));
         self.window = Some(window);
         self.egui_winit = Some(state);
         super::viewport_hooks::sync_window(&mut self.window_attachment, id, self.window.as_ref());
@@ -1770,6 +1792,7 @@ impl Viewport {
         painter: &mut egui_wgpu::winit::Painter,
         clipboard_shortcuts: bool,
         event_loop_proxy: &EventLoopProxy<UserEvent>,
+        owner: Option<&Window>,
     ) {
         if self.window.is_some() {
             return; // we already have one
@@ -1784,10 +1807,13 @@ impl Viewport {
         // A window created again keeps the transparency its surface is given below.
         let mut hidden_builder = self.builder.clone().with_visible(false);
         hidden_builder.transparent = self.transparent();
-        let attributes = egui_winit::apply_monitor_to_window_attributes(
-            egui_winit::create_winit_window_attributes(egui_ctx, hidden_builder.clone()),
-            &hidden_builder,
-            event_loop,
+        let attributes = egui_winit::apply_owner_to_window_attributes(
+            egui_winit::apply_monitor_to_window_attributes(
+                egui_winit::create_winit_window_attributes(egui_ctx, hidden_builder.clone()),
+                &hidden_builder,
+                event_loop,
+            ),
+            owner,
         );
         let attributes = if let Some(geometry) = self.restore_geometry {
             geometry.apply_to_window_attributes(attributes, event_loop)
@@ -1796,6 +1822,8 @@ impl Viewport {
         };
         match event_loop.create_window(attributes) {
             Ok(window) => {
+                self.disabled_owner =
+                    owner.and_then(|owner| egui_winit::DisabledOwner::new(&self.builder, owner));
                 egui_winit::apply_viewport_builder_to_window(egui_ctx, &window, &hidden_builder);
                 super::run::route_window(windows_id, window.id(), viewport_id, replaced_windows);
                 if let Some(geometry) = self.restore_geometry.take() {
@@ -1878,6 +1906,14 @@ fn create_window(
     Ok((window, viewport_builder))
 }
 
+/// The owner window for the window of viewport `id` ([`egui::ViewportBuilder::with_owner`]).
+fn owner_window(viewports: &Viewports, id: ViewportId) -> Option<Arc<Window>> {
+    let builder = &viewports.get(&id)?.builder;
+    super::winit_integration::owner_window(id, builder, |owner| {
+        viewports.get(&owner)?.window.clone()
+    })
+}
+
 /// Is this viewport, or any of its (transitive) descendant viewports, visible, or asked for a
 /// painted frame while it is hidden?
 ///
@@ -1935,6 +1971,9 @@ fn render_immediate_viewport(
             ..
         } = &mut *shared.borrow_mut();
 
+        let owner = super::winit_integration::owner_window(ids.this, &builder, |owner| {
+            viewports.get(&owner)?.window.clone()
+        });
         let viewport = initialize_or_update_viewport(
             viewports,
             ids,
@@ -1955,6 +1994,7 @@ fn render_immediate_viewport(
                         *clipboard_shortcuts,
                         event_loop_proxy,
                         failed,
+                        owner.as_deref(),
                     );
                     if failed.has_pending() {
                         egui_ctx.request_repaint_of(ViewportId::ROOT);
@@ -1968,6 +2008,7 @@ fn render_immediate_viewport(
                         painter,
                         *clipboard_shortcuts,
                         event_loop_proxy,
+                        owner.as_deref(),
                     );
                 }
             });
@@ -2352,6 +2393,7 @@ fn initialize_or_update_viewport<'a>(
                 actions_requested: Vec::new(),
                 viewport_ui_cb,
                 window_attachment: None,
+                disabled_owner: None,
                 window: None,
                 egui_winit: None,
                 show_after_first_paint: false,
@@ -2403,6 +2445,7 @@ fn initialize_or_update_viewport<'a>(
                     viewport.ids.this,
                     None,
                 );
+                viewport.disabled_owner = None;
                 viewport.window = None;
                 viewport.egui_winit = None;
                 if let Err(err) = pollster::block_on(painter.set_window(viewport.ids.this, None)) {

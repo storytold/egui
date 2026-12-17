@@ -6114,6 +6114,114 @@ pub fn apply_monitor_to_window_attributes(
     window_attributes
 }
 
+/// Apply [`ViewportBuilder::with_owner`] to freshly-built [`winit::window::WindowAttributes`].
+///
+/// `owner` is the window of the viewport the builder names as its owner. On Windows it owns the
+/// new window; other platforms return the attributes unchanged.
+/// Every backend that builds a window from [`create_winit_window_attributes`] for a builder
+/// with an owner must call this, as it does [`apply_monitor_to_window_attributes`].
+pub fn apply_owner_to_window_attributes(
+    window_attributes: winit::window::WindowAttributes,
+    owner: Option<&Window>,
+) -> winit::window::WindowAttributes {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        use winit::platform::windows::WindowAttributesExtWindows as _;
+
+        let hwnd =
+            owner
+                .and_then(|owner| owner.window_handle().ok())
+                .and_then(|handle| match handle.as_raw() {
+                    RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                    _ => None,
+                });
+        if let Some(hwnd) = hwnd {
+            return window_attributes.with_owner_window(hwnd);
+        }
+    }
+    let _ = owner;
+    window_attributes
+}
+
+/// Keeps an owner window disabled while a modal window it owns is open
+/// ([`ViewportBuilder::with_modal`]), so the OS refuses input to the owner.
+///
+/// Dropping the last one for an owner enables it again. Drop it before the modal window is
+/// destroyed: Windows activates the owner only if it is enabled when its owned window goes away.
+pub struct DisabledOwner {
+    #[cfg(target_os = "windows")]
+    hwnd: isize,
+}
+
+impl DisabledOwner {
+    /// Disables `owner` for a modal window created for `builder`; `None` when the builder isn't
+    /// modal, on platforms other than Windows, and for an owner without a Win32 handle.
+    pub fn new(builder: &ViewportBuilder, owner: &Window) -> Option<Self> {
+        if builder.modal != Some(true) {
+            return None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+            let RawWindowHandle::Win32(handle) = owner.window_handle().ok()?.as_raw() else {
+                return None;
+            };
+            let hwnd = handle.hwnd.get();
+            if disabled_owner_count(hwnd, 1) == 1 {
+                enable_window(hwnd, false);
+            }
+            Some(Self { hwnd })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = owner;
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DisabledOwner {
+    fn drop(&mut self) {
+        if disabled_owner_count(self.hwnd, -1) == 0 {
+            enable_window(self.hwnd, true);
+        }
+    }
+}
+
+/// Adds `change` to the number of open modal windows that keep `hwnd` disabled, and returns it.
+#[cfg(target_os = "windows")]
+fn disabled_owner_count(hwnd: isize, change: isize) -> isize {
+    use core::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static COUNTS: RefCell<HashMap<isize, isize>> = RefCell::new(HashMap::new());
+    }
+    COUNTS.with_borrow_mut(|counts| {
+        let count = counts.entry(hwnd).or_default();
+        *count += change;
+        let count = *count;
+        if count <= 0 {
+            counts.remove(&hwnd);
+        }
+        count
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn enable_window(hwnd: isize, enable: bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+
+    // SAFETY: EnableWindow takes any window handle; one that is no longer valid makes it fail.
+    #[expect(unsafe_code)]
+    unsafe {
+        EnableWindow(hwnd as _, i32::from(enable));
+    }
+}
+
 pub fn create_winit_window_attributes(
     egui_ctx: &egui::Context,
     viewport_builder: ViewportBuilder,
@@ -6163,6 +6271,8 @@ pub fn create_winit_window_attributes_with_startup_notify(
         drag_and_drop: _drag_and_drop,
         taskbar: _taskbar, // and X11
         tool_window: _tool_window,
+        owner: _, // handled in `apply_owner_to_window_attributes` (needs the owner's window)
+        modal: _, // handled with `DisabledOwner` (needs the owner's window)
 
         // wayland:
         app_id: _app_id,
