@@ -238,6 +238,11 @@ impl Viewport {
             None,
             &self.deferred_commands,
         );
+        // Before the commands run, so a hidden modal window's owner is enabled first.
+        if !self.show_after_first_paint {
+            let shown = self.requested_visible.or(self.builder.visible) != Some(false);
+            self.ownership.set_shown(&self.builder, shown);
+        }
         let commands = core::mem::take(&mut self.deferred_commands);
         if let Some(transparent) = last_transparent_command(&commands) {
             self.transparent_hint = transparent;
@@ -470,7 +475,7 @@ impl<'app> GlowWinitApp<'app> {
 
         if !logical_root {
             // Creates the window - must come before we create our glow context.
-            glutin_window_context.initialize_window(ViewportId::ROOT, event_loop)?;
+            glutin_window_context.initialize_window(ViewportId::ROOT, event_loop, &[])?;
             let viewport = &glutin_window_context.viewports[&ViewportId::ROOT];
             let window = viewport.window.as_ref().unwrap();
             epi_integration::apply_window_settings(window, window_settings);
@@ -1336,6 +1341,7 @@ impl GlowWinitRunning<'_> {
                                 .flat_map(|output| &output.commands),
                         ),
                     ) != Some(false);
+                    viewport.ownership.set_shown(&viewport.builder, visible);
                     window.set_visible(visible);
                     viewport.requested_visible = Some(visible);
                 }
@@ -1829,7 +1835,7 @@ impl GlutinWindowContext {
         if logical_root {
             slf.make_controller_current()?;
         } else {
-            slf.initialize_window(ViewportId::ROOT, event_loop)?;
+            slf.initialize_window(ViewportId::ROOT, event_loop, &[])?;
         }
 
         Ok(slf)
@@ -1903,6 +1909,7 @@ impl GlutinWindowContext {
     fn initialize_all_windows(&mut self, event_loop: &ActiveEventLoop) {
         profiling::function_scope!();
 
+        // The orphans are dropped, and their owners come first.
         self.drop_orphaned_windows(None);
         let mut viewports: Vec<ViewportId> = self.viewports.keys().copied().collect();
         super::winit_integration::sort_owners_first(&mut viewports, |id| {
@@ -1912,7 +1919,7 @@ impl GlutinWindowContext {
         for viewport_id in viewports {
             if self.failed_opens.is_some() {
                 if self.viewports[&viewport_id].class == ViewportClass::Deferred {
-                    self.initialize_document(viewport_id, event_loop);
+                    self.initialize_document(viewport_id, event_loop, &[]);
                     if let Some(window) = self.window_opt(viewport_id)
                         && self.viewports[&viewport_id].show_after_first_paint
                     {
@@ -1921,16 +1928,23 @@ impl GlutinWindowContext {
                 }
                 continue;
             }
-            if let Err(err) = self.initialize_window(viewport_id, event_loop) {
+            if let Err(err) = self.initialize_window(viewport_id, event_loop, &[]) {
                 log::error!("Failed to initialize a window for viewport {viewport_id:?}: {err}");
             }
         }
     }
 
     /// Attach a document without publishing a partial window or dropping the live GL context.
+    ///
+    /// An owner in `orphans` counts as windowless (see [`Self::drop_orphaned_windows`]).
     #[expect(unsafe_code)]
-    fn initialize_document(&mut self, id: ViewportId, event_loop: &ActiveEventLoop) {
-        let owner = self.resolve_owner(id);
+    fn initialize_document(
+        &mut self,
+        id: ViewportId,
+        event_loop: &ActiveEventLoop,
+        orphans: &[ViewportId],
+    ) {
+        let owner = self.resolve_owner(id, orphans);
         let Some(viewport) = self.viewports.get_mut(&id) else {
             return;
         };
@@ -2009,9 +2023,7 @@ impl GlutinWindowContext {
             viewport.restore_geometry = pending_geometry;
             egui_winit::update_viewport_info(&mut info, &self.egui_ctx, &window, true);
         }
-        // The document's surface is made.
         viewport.ownership = super::winit_integration::WindowOwnership::new(owner);
-        viewport.ownership.disable_owner_if_modal(&viewport.builder);
         let mut state = egui_winit::State::new(
             self.egui_ctx.clone(),
             id,
@@ -2051,12 +2063,15 @@ impl GlutinWindowContext {
 
     /// The owner to create the window of viewport `id` with
     /// ([`egui::ViewportBuilder::with_owner`]).
+    /// Counts the owners in `orphans` as windowless.
     fn resolve_owner(
         &self,
         id: ViewportId,
+        orphans: &[ViewportId],
     ) -> super::winit_integration::CreatedOwner<egui_winit::OwnerHandle> {
         super::winit_integration::resolve_owner(
             id,
+            orphans,
             |id| self.viewports.get(&id)?.builder.owner,
             |id| self.viewports.get(&id)?.window.clone(),
         )
@@ -2064,15 +2079,15 @@ impl GlutinWindowContext {
 
     /// Drops the windows of the viewports [`super::winit_integration::orphaned_windows`] finds,
     /// of viewport `only` if given, so they are created again, owned by their owner's current
-    /// window.
-    fn drop_orphaned_windows(&mut self, only: Option<ViewportId>) {
-        // A window created without an owner to wait for is never orphaned.
+    /// window. Returns every orphan found, also those not dropped.
+    fn drop_orphaned_windows(&mut self, only: Option<ViewportId>) -> Vec<ViewportId> {
+        // Most windows have no owner.
         if only.is_some_and(|id| {
-            self.viewports.get(&id).is_none_or(|viewport| {
-                viewport.ownership.created_with() == super::winit_integration::CreatedOwner::None
-            })
+            self.viewports
+                .get(&id)
+                .is_none_or(|viewport| viewport.builder.owner.is_none())
         }) {
-            return;
+            return Vec::new();
         }
         let links = self
             .viewports
@@ -2086,7 +2101,8 @@ impl GlutinWindowContext {
                 (*id, link)
             })
             .collect();
-        for id in super::winit_integration::orphaned_windows(&links) {
+        let orphans = super::winit_integration::orphaned_windows(&links);
+        for &id in &orphans {
             if only.is_some_and(|only| only != id) {
                 continue;
             }
@@ -2108,18 +2124,22 @@ impl GlutinWindowContext {
                 self.current_viewport = None;
             }
         }
+        orphans
     }
 
     /// Create a surface, window, and winit integration for the viewport, if missing.
+    ///
+    /// An owner in `orphans` counts as windowless (see [`Self::drop_orphaned_windows`]).
     #[expect(unsafe_code)]
     pub(crate) fn initialize_window(
         &mut self,
         viewport_id: ViewportId,
         event_loop: &ActiveEventLoop,
+        orphans: &[ViewportId],
     ) -> Result {
         profiling::function_scope!();
 
-        let owner = self.resolve_owner(viewport_id);
+        let owner = self.resolve_owner(viewport_id, orphans);
         let viewport = self
             .viewports
             .get_mut(&viewport_id)
@@ -2246,8 +2266,6 @@ impl GlutinWindowContext {
 
             self.current_gl_context = Some(current_gl_context);
         }
-
-        viewport.ownership.disable_owner_if_modal(&viewport.builder);
 
         // This runs on every frame; report a window only when it is new for this viewport.
         if super::run::route_window(
@@ -2606,14 +2624,14 @@ fn render_immediate_viewport(
             None,
         );
         // Its owner may have got a new window earlier in this pass.
-        glutin.drop_orphaned_windows(Some(viewport_id));
+        let orphans = glutin.drop_orphaned_windows(Some(viewport_id));
 
         let ret = event_loop_context::with_current_event_loop(|event_loop| {
             if glutin.failed_opens.is_some() {
-                glutin.initialize_document(viewport_id, event_loop);
+                glutin.initialize_document(viewport_id, event_loop, &orphans);
                 Ok(())
             } else {
-                glutin.initialize_window(viewport_id, event_loop)
+                glutin.initialize_window(viewport_id, event_loop, &orphans)
             }
         });
 
@@ -2785,6 +2803,7 @@ fn render_immediate_viewport(
                     .flat_map(|output| &output.commands),
             ),
         ) != Some(false);
+        viewport.ownership.set_shown(&viewport.builder, visible);
         window.set_visible(visible);
         viewport.requested_visible = Some(visible);
     }

@@ -78,12 +78,17 @@ impl<W: Copy> CreatedOwner<W> {
 }
 
 /// The owner to create the window of viewport `id` with; `owner_of` gives a viewport's owner
-/// and `window_of` its window.
+/// and `window_of` its window. The root window has no owner. An owner in `orphans` counts as
+/// having no window: Windows destroyed its window, which is still to be dropped.
 pub(crate) fn resolve_owner(
     id: ViewportId,
+    orphans: &[ViewportId],
     owner_of: impl Fn(ViewportId) -> Option<ViewportId>,
     window_of: impl Fn(ViewportId) -> Option<Arc<Window>>,
 ) -> CreatedOwner<egui_winit::OwnerHandle> {
+    if id == ViewportId::ROOT {
+        return CreatedOwner::None;
+    }
     let Some(owner) = owner_of(id) else {
         return CreatedOwner::None;
     };
@@ -94,7 +99,7 @@ pub(crate) fn resolve_owner(
         log::warn!("Viewport {id:?} opens without an owner: its owners form a cycle");
         return CreatedOwner::None;
     }
-    let Some(window) = window_of(owner) else {
+    let Some(window) = window_of(owner).filter(|_| !orphans.contains(&owner)) else {
         log::debug!("Viewport {id:?} opens without an owner until {owner:?} has a window");
         return CreatedOwner::Waiting;
     };
@@ -125,8 +130,8 @@ pub(crate) struct WindowOwnership {
 }
 
 impl WindowOwnership {
-    /// For a window just created with `owner`. A modal window disables its owner only from
-    /// [`Self::disable_owner_if_modal`] on.
+    /// For a window just created with `owner`. A modal window disables its owner only once
+    /// [`Self::set_shown`] says it is shown.
     pub(crate) fn new(owner: CreatedOwner<egui_winit::OwnerHandle>) -> Self {
         Self {
             created_with: owner,
@@ -134,11 +139,14 @@ impl WindowOwnership {
         }
     }
 
-    /// Disables the owner if this window is modal ([`egui::ViewportBuilder::with_modal`]) and
-    /// hasn't done so yet. Backends call this whenever the window has a surface or is shown, so a
-    /// modal window that never appears leaves its owner usable.
-    pub(crate) fn disable_owner_if_modal(&mut self, builder: &egui::ViewportBuilder) {
-        if self.disabled_owner.is_none()
+    /// Keeps the owner of a modal window ([`egui::ViewportBuilder::with_modal`]) disabled while
+    /// the window is shown, and enables it while the window is hidden, so a hidden modal window
+    /// leaves its owner usable. Backends call this when they first show the window and whenever
+    /// a command changes its visibility, before hiding it.
+    pub(crate) fn set_shown(&mut self, builder: &egui::ViewportBuilder, shown: bool) {
+        if !shown {
+            self.disabled_owner = None;
+        } else if self.disabled_owner.is_none()
             && let Some(owner) = self.created_with.window()
         {
             self.disabled_owner = egui_winit::DisabledOwner::new(builder, owner);

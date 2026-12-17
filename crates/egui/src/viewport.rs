@@ -333,7 +333,7 @@ pub struct ViewportBuilder {
     /// The viewport whose window owns this one on Windows. See [`Self::with_owner`].
     pub owner: Option<ViewportId>,
 
-    /// Whether the owner is disabled while this window is open, on Windows. See [`Self::with_modal`].
+    /// Whether the owner is disabled while this window is shown, on Windows. See [`Self::with_modal`].
     pub modal: Option<bool>,
 
     pub close_button: Option<bool>,
@@ -561,12 +561,12 @@ impl ViewportBuilder {
         self
     }
 
-    /// Windows: from when this window can first be shown until it closes, its owner
-    /// ([`Self::with_owner`]) is disabled, so the OS refuses input to the owner as it does under a
-    /// modal dialog. A click on the owner brings this window forward instead.
+    /// Windows: while this window is shown, its owner ([`Self::with_owner`]) is disabled, so the
+    /// OS refuses input to the owner as it does under a modal dialog. A click on the owner brings
+    /// this window forward instead.
     ///
-    /// The owner is enabled again before this window closes, once no other modal window it owns
-    /// is open. Changing this recreates the window. Other platforms ignore this option.
+    /// The owner is enabled again before this window is hidden or closed, once no other shown
+    /// modal window it owns is left. Changing this recreates the window. Other platforms ignore this option.
     #[inline]
     pub fn with_modal(mut self, modal: bool) -> Self {
         self.modal = Some(modal);
