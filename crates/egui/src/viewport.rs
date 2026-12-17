@@ -553,7 +553,8 @@ impl ViewportBuilder {
     /// and has no taskbar or Alt-Tab entry of its own, as a dialog of that window should.
     /// The owner is given when the window is created, so the owner's window must exist by then;
     /// a window whose owner has no window yet opens without one. Changing the owner recreates
-    /// the window. Other platforms ignore this option.
+    /// the window, and so does a new window for the owner, since Windows destroys owned windows
+    /// with their owner. Other platforms ignore this option.
     #[inline]
     pub fn with_owner(mut self, owner: ViewportId) -> Self {
         self.owner = Some(owner);

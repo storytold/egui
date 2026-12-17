@@ -44,19 +44,28 @@ pub(crate) fn sort_owners_first(
     ids.sort_by_cached_key(|id| depth(*id));
 }
 
-/// The window to give a window created for `builder` as its owner
+/// The window to give the window of viewport `id` as its owner
 /// ([`egui::ViewportBuilder::with_owner`]); `window_of` finds a viewport's window.
 pub(crate) fn owner_window(
     id: ViewportId,
-    builder: &egui::ViewportBuilder,
+    owner: Option<ViewportId>,
     window_of: impl Fn(ViewportId) -> Option<Arc<Window>>,
 ) -> Option<Arc<Window>> {
-    let owner = builder.owner.filter(|owner| *owner != id)?;
+    let owner = owner.filter(|owner| *owner != id)?;
     let window = window_of(owner);
     if window.is_none() {
         log::debug!("Viewport {id:?} opens without an owner: {owner:?} has no window");
     }
     window
+}
+
+/// The id to remember for the owner a window was created with: Windows destroys owned windows
+/// with their owner, so a window whose owner's window is no longer this one is gone too.
+/// Other platforms keep no owner.
+pub(crate) fn owner_window_id(owner: Option<&Window>) -> Option<WindowId> {
+    owner
+        .filter(|_| cfg!(target_os = "windows"))
+        .map(|owner| owner.id())
 }
 
 /// On Mac, a minimized window uses up all CPU:
