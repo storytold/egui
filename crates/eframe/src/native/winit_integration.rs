@@ -44,28 +44,155 @@ pub(crate) fn sort_owners_first(
     ids.sort_by_cached_key(|id| depth(*id));
 }
 
-/// The window to give the window of viewport `id` as its owner
-/// ([`egui::ViewportBuilder::with_owner`]); `window_of` finds a viewport's window.
-pub(crate) fn owner_window(
-    id: ViewportId,
-    owner: Option<ViewportId>,
-    window_of: impl Fn(ViewportId) -> Option<Arc<Window>>,
-) -> Option<Arc<Window>> {
-    let owner = owner.filter(|owner| *owner != id)?;
-    let window = window_of(owner);
-    if window.is_none() {
-        log::debug!("Viewport {id:?} opens without an owner: {owner:?} has no window");
-    }
-    window
+/// The owner a window was created with ([`egui::ViewportBuilder::with_owner`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CreatedOwner<W> {
+    /// No owner to wait for: none was asked for, the platform has no owned windows, the owners
+    /// form a cycle, or the owner's window had no handle.
+    #[default]
+    None,
+
+    /// The owner had no window. The window is created again once the owner has one.
+    Waiting,
+
+    /// Owned by this window of the owner. Windows destroys owned windows with their owner, so
+    /// the window is gone once the owner's window is another or none.
+    Window(W),
 }
 
-/// The id to remember for the owner a window was created with: Windows destroys owned windows
-/// with their owner, so a window whose owner's window is no longer this one is gone too.
-/// Other platforms keep no owner.
-pub(crate) fn owner_window_id(owner: Option<&Window>) -> Option<WindowId> {
-    owner
-        .filter(|_| cfg!(target_os = "windows"))
-        .map(|owner| owner.id())
+impl<W: Copy> CreatedOwner<W> {
+    pub(crate) fn window(self) -> Option<W> {
+        match self {
+            Self::Window(owner) => Some(owner),
+            Self::None | Self::Waiting => None,
+        }
+    }
+
+    pub(crate) fn map<V>(self, f: impl FnOnce(W) -> V) -> CreatedOwner<V> {
+        match self {
+            Self::None => CreatedOwner::None,
+            Self::Waiting => CreatedOwner::Waiting,
+            Self::Window(owner) => CreatedOwner::Window(f(owner)),
+        }
+    }
+}
+
+/// The owner to create the window of viewport `id` with; `owner_of` gives a viewport's owner
+/// and `window_of` its window.
+pub(crate) fn resolve_owner(
+    id: ViewportId,
+    owner_of: impl Fn(ViewportId) -> Option<ViewportId>,
+    window_of: impl Fn(ViewportId) -> Option<Arc<Window>>,
+) -> CreatedOwner<egui_winit::OwnerHandle> {
+    let Some(owner) = owner_of(id) else {
+        return CreatedOwner::None;
+    };
+    if !cfg!(target_os = "windows") {
+        return CreatedOwner::None;
+    }
+    if owns_itself(id, &owner_of) {
+        log::warn!("Viewport {id:?} opens without an owner: its owners form a cycle");
+        return CreatedOwner::None;
+    }
+    let Some(window) = window_of(owner) else {
+        log::debug!("Viewport {id:?} opens without an owner until {owner:?} has a window");
+        return CreatedOwner::Waiting;
+    };
+    egui_winit::OwnerHandle::new(&window).map_or(CreatedOwner::None, CreatedOwner::Window)
+}
+
+/// Whether the chain of owners from `id` leads back to `id`.
+fn owns_itself(id: ViewportId, owner_of: impl Fn(ViewportId) -> Option<ViewportId>) -> bool {
+    let mut seen = egui::ViewportIdSet::default();
+    let mut next = owner_of(id);
+    while let Some(owner) = next {
+        if owner == id {
+            return true;
+        }
+        if !seen.insert(owner) {
+            return false; // a cycle that doesn't pass through `id`
+        }
+        next = owner_of(owner);
+    }
+    false
+}
+
+/// A viewport window's owner, and the lock a modal window keeps on it.
+#[derive(Default)]
+pub(crate) struct WindowOwnership {
+    created_with: CreatedOwner<egui_winit::OwnerHandle>,
+    disabled_owner: Option<egui_winit::DisabledOwner>,
+}
+
+impl WindowOwnership {
+    /// For a window just created with `owner`. A modal window disables its owner only from
+    /// [`Self::disable_owner_if_modal`] on.
+    pub(crate) fn new(owner: CreatedOwner<egui_winit::OwnerHandle>) -> Self {
+        Self {
+            created_with: owner,
+            disabled_owner: None,
+        }
+    }
+
+    /// Disables the owner if this window is modal ([`egui::ViewportBuilder::with_modal`]) and
+    /// hasn't done so yet. Backends call this whenever the window has a surface or is shown, so a
+    /// modal window that never appears leaves its owner usable.
+    pub(crate) fn disable_owner_if_modal(&mut self, builder: &egui::ViewportBuilder) {
+        if self.disabled_owner.is_none()
+            && let Some(owner) = self.created_with.window()
+        {
+            self.disabled_owner = egui_winit::DisabledOwner::new(builder, owner);
+        }
+    }
+
+    pub(crate) fn created_with(&self) -> CreatedOwner<WindowId> {
+        self.created_with.map(|owner| owner.window_id())
+    }
+}
+
+/// What [`orphaned_windows`] knows of a viewport.
+pub(crate) struct OwnerLink<W> {
+    /// The viewport's window.
+    pub window: Option<W>,
+
+    /// The viewport its builder names as owner.
+    pub owner: Option<ViewportId>,
+
+    pub created_with: CreatedOwner<W>,
+}
+
+/// The viewports whose windows must be dropped and created again: Windows destroyed them with
+/// their owner's window, directly or through a chain of owners, or they wait for an owner that
+/// now has a window.
+pub(crate) fn orphaned_windows<W: Copy + PartialEq>(
+    links: &std::collections::HashMap<ViewportId, OwnerLink<W>>,
+) -> Vec<ViewportId> {
+    let mut orphans: Vec<ViewportId> = Vec::new();
+    loop {
+        let found: Vec<ViewportId> = links
+            .iter()
+            .filter(|(id, link)| {
+                if link.window.is_none() || orphans.contains(id) {
+                    return false;
+                }
+                // An orphan's window is going away, and with it every window it owns.
+                let owner_window = link
+                    .owner
+                    .filter(|owner| !orphans.contains(owner))
+                    .and_then(|owner| links.get(&owner)?.window);
+                match link.created_with {
+                    CreatedOwner::None => false,
+                    CreatedOwner::Waiting => owner_window.is_some(),
+                    CreatedOwner::Window(created_with) => owner_window != Some(created_with),
+                }
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if found.is_empty() {
+            return orphans;
+        }
+        orphans.extend(found);
+    }
 }
 
 /// On Mac, a minimized window uses up all CPU:
@@ -356,6 +483,48 @@ mod owner_tests {
         sort_owners_first(&mut cycle, |id| {
             Some(if id == find { format } else { find })
         });
+    }
+
+    #[test]
+    fn windows_destroyed_with_their_owner_are_created_again() {
+        let [root, find, format, other, waiting] =
+            ["root", "find", "format", "other", "waiting"].map(ViewportId::from_hash_of);
+        let link = |window, owner, created_with| OwnerLink {
+            window: Some(window),
+            owner,
+            created_with,
+        };
+        // `root` has a new window (1); `find` was owned by its old one (0), and `format` by
+        // `find`'s window. `waiting` opened before `find` had a window.
+        let mut links = std::collections::HashMap::from([
+            (root, link(1, None, CreatedOwner::None)),
+            (find, link(2, Some(root), CreatedOwner::Window(0))),
+            (format, link(3, Some(find), CreatedOwner::Window(2))),
+            (other, link(4, Some(root), CreatedOwner::Window(1))),
+            (waiting, link(5, Some(find), CreatedOwner::Waiting)),
+        ]);
+        let orphans = orphaned_windows(&links);
+        assert!(orphans.contains(&find));
+        assert!(orphans.contains(&format), "owned through a chain of two");
+        assert!(!orphans.contains(&root) && !orphans.contains(&other));
+
+        // Once `find` has a window again, the window waiting for it is created again with it.
+        links.insert(find, link(6, Some(root), CreatedOwner::Window(1)));
+        links.insert(format, link(7, Some(find), CreatedOwner::Window(6)));
+        assert_eq!(orphaned_windows(&links), vec![waiting]);
+    }
+
+    #[test]
+    fn an_ownership_cycle_is_found() {
+        let [a, b, c] = ["a", "b", "c"].map(ViewportId::from_hash_of);
+        let owner_of = |id| Some(if id == a { b } else { a });
+        assert!(owns_itself(a, owner_of));
+        // `c` hangs off the cycle without being in it.
+        assert!(!owns_itself(c, |id| if id == c {
+            Some(a)
+        } else {
+            owner_of(id)
+        }));
     }
 }
 

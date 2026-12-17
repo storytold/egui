@@ -461,7 +461,7 @@ pub(super) fn create_document_window(
     ctx: &egui::Context,
     event_loop: &winit::event_loop::ActiveEventLoop,
     builder: &egui::ViewportBuilder,
-    owner: Option<&winit::window::Window>,
+    owner: Option<egui_winit::OwnerHandle>,
 ) -> Result<winit::window::Window, winit::error::OsError> {
     let attributes =
         egui_winit::create_winit_window_attributes_with_startup_notify(ctx, builder.clone(), false);

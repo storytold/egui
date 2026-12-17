@@ -3924,6 +3924,28 @@ impl RecreatedWindowBounds {
         )
     }
 
+    /// The geometry `info` last recorded for a window that is already gone, such as an owned
+    /// window Windows destroyed with its owner. `zoom_factor` is egui's zoom.
+    ///
+    /// Returns `None` in the same cases as [`Self::capture`], and when `info` has no geometry.
+    pub fn from_info(info: &ViewportInfo, zoom_factor: f32) -> Option<Self> {
+        let scale_factor = info.native_pixels_per_point?;
+        let pixels_per_point = zoom_factor * scale_factor;
+        let inner_size = (info.inner_rect?.size() * pixels_per_point).round();
+        let outer_position = info
+            .outer_rect
+            .map(|rect| (rect.min.to_vec2() * pixels_per_point).round());
+        Self::from_state(
+            info.minimized,
+            info.maximized.unwrap_or(false),
+            info.fullscreen.unwrap_or(false),
+            PhysicalSize::new(inner_size.x as u32, inner_size.y as u32),
+            outer_position
+                .map(|position| PhysicalPosition::new(position.x as i32, position.y as i32)),
+            f64::from(scale_factor),
+        )
+    }
+
     fn from_state(
         minimized: Option<bool>,
         maximized: bool,
@@ -6063,6 +6085,8 @@ fn to_winit_ime_purpose(purpose: egui::IMEPurpose) -> winit::window::ImePurpose 
 /// Build and intitlaize a window.
 ///
 /// Wrapper around `create_winit_window_builder` and `apply_viewport_builder_to_window`.
+/// The window gets no owner: [`ViewportBuilder::with_owner`] and [`ViewportBuilder::with_modal`]
+/// need the owner's window (see [`apply_owner_to_window_attributes`]).
 ///
 /// # Errors
 /// Possible causes of error include denied permission, incompatible system, and lack of memory.
@@ -6114,31 +6138,69 @@ pub fn apply_monitor_to_window_attributes(
     window_attributes
 }
 
+/// The window that owns a new window ([`ViewportBuilder::with_owner`]), on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerHandle {
+    window_id: winit::window::WindowId,
+    #[cfg(target_os = "windows")]
+    hwnd: isize,
+}
+
+impl OwnerHandle {
+    /// The handle of `owner`; `None` on platforms other than Windows, where windows have no
+    /// owner, and when `owner` has no Win32 handle (logged).
+    pub fn new(owner: &Window) -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+            match owner.window_handle().map(|handle| handle.as_raw()) {
+                Ok(RawWindowHandle::Win32(handle)) => Some(Self {
+                    window_id: owner.id(),
+                    hwnd: handle.hwnd.get(),
+                }),
+                Ok(handle) => {
+                    log::warn!(
+                        "The owner window has no Win32 handle ({handle:?}); creating the window without an owner"
+                    );
+                    None
+                }
+                Err(err) => {
+                    log::warn!(
+                        "No handle for the owner window ({err}); creating the window without an owner"
+                    );
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = owner;
+            None
+        }
+    }
+
+    /// The id of the owner window.
+    pub fn window_id(&self) -> winit::window::WindowId {
+        self.window_id
+    }
+}
+
 /// Apply [`ViewportBuilder::with_owner`] to freshly-built [`winit::window::WindowAttributes`].
 ///
-/// `owner` is the window of the viewport the builder names as its owner. On Windows it owns the
-/// new window; other platforms return the attributes unchanged.
-/// Every backend that builds a window from [`create_winit_window_attributes`] for a builder
-/// with an owner must call this, as it does [`apply_monitor_to_window_attributes`].
+/// `owner` is the window of the viewport the builder names as its owner; it owns the new window.
+/// A backend that can find the owner's window calls this beside
+/// [`apply_monitor_to_window_attributes`]; [`create_window`] has no owner's window, so it
+/// creates the window without one.
 pub fn apply_owner_to_window_attributes(
     window_attributes: winit::window::WindowAttributes,
-    owner: Option<&Window>,
+    owner: Option<OwnerHandle>,
 ) -> winit::window::WindowAttributes {
     #[cfg(target_os = "windows")]
-    {
-        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    if let Some(owner) = owner {
         use winit::platform::windows::WindowAttributesExtWindows as _;
 
-        let hwnd =
-            owner
-                .and_then(|owner| owner.window_handle().ok())
-                .and_then(|handle| match handle.as_raw() {
-                    RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
-                    _ => None,
-                });
-        if let Some(hwnd) = hwnd {
-            return window_attributes.with_owner_window(hwnd);
-        }
+        return window_attributes.with_owner_window(owner.hwnd);
     }
     let _ = owner;
     window_attributes
@@ -6156,19 +6218,14 @@ pub struct DisabledOwner {
 
 impl DisabledOwner {
     /// Disables `owner` for a modal window created for `builder`; `None` when the builder isn't
-    /// modal, on platforms other than Windows, and for an owner without a Win32 handle.
-    pub fn new(builder: &ViewportBuilder, owner: &Window) -> Option<Self> {
+    /// modal.
+    pub fn new(builder: &ViewportBuilder, owner: OwnerHandle) -> Option<Self> {
         if builder.modal != Some(true) {
             return None;
         }
         #[cfg(target_os = "windows")]
         {
-            use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-
-            let RawWindowHandle::Win32(handle) = owner.window_handle().ok()?.as_raw() else {
-                return None;
-            };
-            let hwnd = handle.hwnd.get();
+            let hwnd = owner.hwnd;
             if disabled_owner_count(hwnd, 1) == 1 {
                 enable_window(hwnd, false);
             }

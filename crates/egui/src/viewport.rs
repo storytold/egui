@@ -333,7 +333,7 @@ pub struct ViewportBuilder {
     /// The viewport whose window owns this one on Windows. See [`Self::with_owner`].
     pub owner: Option<ViewportId>,
 
-    /// Whether the owner is disabled while this window exists, on Windows. See [`Self::with_modal`].
+    /// Whether the owner is disabled while this window is open, on Windows. See [`Self::with_modal`].
     pub modal: Option<bool>,
 
     pub close_button: Option<bool>,
@@ -551,19 +551,19 @@ impl ViewportBuilder {
     ///
     /// An owned window stays above its owner, is minimized and restored with it, is closed with it,
     /// and has no taskbar or Alt-Tab entry of its own, as a dialog of that window should.
-    /// The owner is given when the window is created, so the owner's window must exist by then;
-    /// a window whose owner has no window yet opens without one. Changing the owner recreates
-    /// the window, and so does a new window for the owner, since Windows destroys owned windows
-    /// with their owner. Other platforms ignore this option.
+    /// The owner is given when the window is created: a window whose owner has no window yet
+    /// opens without one and is created again once the owner has a window. Changing the owner
+    /// recreates the window, and so does a new window for the owner, since Windows destroys owned
+    /// windows with their owner. Other platforms ignore this option.
     #[inline]
     pub fn with_owner(mut self, owner: ViewportId) -> Self {
         self.owner = Some(owner);
         self
     }
 
-    /// Windows: while this window exists, its owner ([`Self::with_owner`]) is disabled, so the OS
-    /// refuses input to the owner as it does under a modal dialog. A click on the owner brings this
-    /// window forward instead.
+    /// Windows: from when this window can first be shown until it closes, its owner
+    /// ([`Self::with_owner`]) is disabled, so the OS refuses input to the owner as it does under a
+    /// modal dialog. A click on the owner brings this window forward instead.
     ///
     /// The owner is enabled again before this window closes, once no other modal window it owns
     /// is open. Changing this recreates the window. Other platforms ignore this option.
