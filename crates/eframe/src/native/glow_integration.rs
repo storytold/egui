@@ -615,6 +615,7 @@ impl<'app> GlowWinitApp<'app> {
                 } else {
                     event_loop.display_handle().map(|h| h.as_raw())
                 },
+                owned_display_handle: Some(event_loop.owned_display_handle()),
                 raw_window_handle: window
                     .as_ref()
                     .ok_or(raw_window_handle::HandleError::NotSupported)

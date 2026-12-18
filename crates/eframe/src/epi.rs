@@ -94,6 +94,10 @@ pub struct CreationContext<'s> {
     /// Raw platform display handle for window
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) raw_display_handle: Result<RawDisplayHandle, HandleError>,
+
+    /// See [`Self::owned_display_handle`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) owned_display_handle: Option<winit::event_loop::OwnedDisplayHandle>,
 }
 
 #[expect(unsafe_code)]
@@ -134,7 +138,26 @@ impl CreationContext<'_> {
             raw_window_handle: Err(HandleError::NotSupported),
             #[cfg(not(target_arch = "wasm32"))]
             raw_display_handle: Err(HandleError::NotSupported),
+            #[cfg(not(target_arch = "wasm32"))]
+            owned_display_handle: None,
         }
+    }
+
+    /// An owned handle to the app's display connection (for example its Wayland connection).
+    ///
+    /// Unlike [`HasDisplayHandle`] on this [`CreationContext`], the handle borrows nothing:
+    /// it is [`Clone`], `Send`, `Sync` and `'static`, so the app can wrap it in an
+    /// [`std::sync::Arc`] and keep it for as long as it needs the display, for example to
+    /// give a clipboard library the connection the window already uses, rather than have it
+    /// open a second one.
+    ///
+    /// The handle keeps the connection alive for as long as it exists.
+    /// It is the same handle eframe gives wgpu when it creates a surface.
+    ///
+    /// `None` for headless (tests etc). Not available on the web.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn owned_display_handle(&self) -> Option<winit::event_loop::OwnedDisplayHandle> {
+        self.owned_display_handle.clone()
     }
 
     /// Access to the root [`winit::window::Window`].
@@ -1250,4 +1273,21 @@ pub struct ViewportOpenFailure {
 
     /// The underlying native or renderer error.
     pub error: crate::Error,
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod owned_display_handle_tests {
+    use super::*;
+
+    #[test]
+    fn the_owned_display_handle_can_be_kept_and_shared_across_threads() {
+        fn keepable<T: Clone + Send + Sync + HasDisplayHandle + 'static>() {}
+        keepable::<winit::event_loop::OwnedDisplayHandle>();
+    }
+
+    #[test]
+    fn a_headless_creation_context_has_no_display_handle() {
+        let cc = CreationContext::_new_kittest(egui::Context::default());
+        assert!(cc.owned_display_handle().is_none());
+    }
 }
