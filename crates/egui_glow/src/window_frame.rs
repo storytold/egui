@@ -40,7 +40,7 @@ uniform vec4 u_radii;
 // The rounded rectangle along the middle of the shadow's fade.
 uniform vec4 u_shadow_rect;
 uniform vec4 u_shadow_radii;
-// The shadow's colour: premultiplied, sRGB gamma, 0-1.
+// The shadow's color: premultiplied, sRGB gamma, 0-1.
 uniform vec4 u_shadow_color;
 // The width the shadow fades over, in physical pixels (at least one).
 uniform float u_shadow_fade;
@@ -205,7 +205,7 @@ impl WindowFrame {
             gl.uniform_1_f32(Some(&self.u_shadow_fade), px(fade).max(1.0));
             gl.uniform_1_f32(Some(&self.u_height), height as f32);
             self.vao.bind(gl);
-            // Keep `coverage` (the fragment's alpha) of the colour and alpha already there.
+            // Keep `coverage` (the fragment's alpha) of the color and alpha already there.
             gl.uniform_1_f32(Some(&self.u_shadow), 0.0);
             gl.blend_func(glow::ZERO, glow::SRC_ALPHA);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);

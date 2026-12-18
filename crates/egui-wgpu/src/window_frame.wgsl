@@ -13,7 +13,7 @@ struct Frame {
     // The rounded rectangle along the middle of the shadow's fade, as `rect` and `radii`.
     shadow_rect: vec4<f32>,
     shadow_radii: vec4<f32>,
-    // The shadow's colour: premultiplied, sRGB gamma, 0-1.
+    // The shadow's color: premultiplied, sRGB gamma, 0-1.
     shadow_color: vec4<f32>,
     // The width the shadow fades over, in physical pixels (at least one), and padding.
     shadow_fade: vec4<f32>,

@@ -127,6 +127,10 @@ struct LastPaint {
     size: winit::dpi::PhysicalSize<u32>,
     window: winit::window::WindowId,
     transparent: Option<bool>,
+
+    /// The frame the painter finishes ([`egui::ViewportCommand::WindowFrame`]): a frame that
+    /// changes, comes or goes is painted even when the shapes are the same.
+    frame: Option<egui::WindowFrame>,
 }
 
 /// Whether an immediate viewport's window is painted with `painting`: on its first paint, when
@@ -1661,11 +1665,22 @@ impl Viewport {
         {
             self.commanded_transparent = Some(transparent);
         }
-        // The last `WindowFrame` is the one in effect.
+        // The last `WindowFrame` is the one in effect. Commands are applied after the pass is
+        // painted, so a frame that changes asks for a paint, which finishes it.
+        let frame = self.frame;
         for command in &self.deferred_commands {
             if let egui::ViewportCommand::WindowFrame(frame) = command {
                 self.frame = *frame;
             }
+        }
+        if self.frame != frame {
+            // An immediate viewport is painted by its parent's pass.
+            let painted_by = if self.class == ViewportClass::Immediate {
+                self.ids.parent
+            } else {
+                self.ids.this
+            };
+            egui_ctx.request_repaint_of(painted_by);
         }
 
         // Commands that touch IME now need the owning `State`, not just the window. Keep the
@@ -2074,6 +2089,7 @@ fn render_immediate_viewport(
         transparent: viewport
             .commanded_transparent
             .or(viewport.builder.transparent),
+        frame: viewport.frame,
     };
     let hidden = !paints_immediate_viewport(&viewport.info, viewport.show_after_first_paint);
     if hidden {
@@ -2495,6 +2511,7 @@ mod tests {
             size: winit::dpi::PhysicalSize::new(100, 100),
             window: winit::window::WindowId::dummy(),
             transparent: None,
+            frame: None,
         }
     }
 
@@ -2516,6 +2533,39 @@ mod tests {
     /// A pass that draws the same shapes as the last paint, none of them a paint callback or a user
     /// texture, isn't painted again, and one that draws different shapes or is the window's first
     /// paint is.
+    #[test]
+    fn a_frame_that_comes_changes_or_goes_is_painted_over_the_same_shapes() {
+        let frame = egui::WindowFrame {
+            rect: egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(80.0, 80.0)),
+            corner_radius: egui::CornerRadius::same(8),
+            shadow: egui::Shadow::NONE,
+        };
+        let with = |frame: Option<egui::WindowFrame>| LastPaint {
+            frame,
+            ..paint_of(vec![square()])
+        };
+        let rounder = egui::WindowFrame {
+            corner_radius: egui::CornerRadius::same(12),
+            ..frame
+        };
+        assert!(
+            needs_paint(Some(&with(None)), &with(Some(frame)), false),
+            "comes"
+        );
+        assert!(
+            needs_paint(Some(&with(Some(frame))), &with(Some(rounder)), false),
+            "changes"
+        );
+        assert!(
+            needs_paint(Some(&with(Some(frame))), &with(None), false),
+            "goes"
+        );
+        assert!(
+            !needs_paint(Some(&with(Some(frame))), &with(Some(frame)), false),
+            "unchanged"
+        );
+    }
+
     #[test]
     fn an_unchanged_pass_without_callbacks_is_not_painted() {
         let last = paint_of(vec![square()]);

@@ -136,7 +136,7 @@ impl WindowFramer {
                 cache: None,
             })
         };
-        // Keep `coverage` (the fragment's alpha) of the colour and alpha already there.
+        // Keep `coverage` (the fragment's alpha) of the color and alpha already there.
         let clip = pipeline(
             "egui_window_frame_clip",
             "fs_clip",
