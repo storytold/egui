@@ -127,6 +127,10 @@ struct LastPaint {
     size: winit::dpi::PhysicalSize<u32>,
     window: winit::window::WindowId,
     transparent: Option<bool>,
+
+    /// The frame the painter finishes ([`egui::ViewportCommand::WindowFrame`]): a frame that
+    /// changes, comes or goes is painted even when the shapes are the same.
+    frame: Option<egui::WindowFrame>,
 }
 
 /// Whether an immediate viewport's window is painted with `painting`: on its first paint, when
@@ -209,6 +213,9 @@ pub struct Viewport {
     /// The transparency set by the last [`egui::ViewportCommand::Transparent`], which
     /// `builder` does not record. See [`Self::transparent`].
     commanded_transparent: Option<bool>,
+
+    /// The frame set by the last [`egui::ViewportCommand::WindowFrame`], which the painter finishes.
+    frame: Option<egui::WindowFrame>,
 
     deferred_commands: Vec<egui::viewport::ViewportCommand>,
     info: ViewportInfo,
@@ -568,6 +575,7 @@ impl<'app> WgpuWinitApp<'app> {
                 class: ViewportClass::Root,
                 builder,
                 commanded_transparent: None,
+                frame: None,
                 deferred_commands: vec![],
                 info: viewport_info,
                 actions_requested: Default::default(),
@@ -1326,6 +1334,7 @@ impl WgpuWinitRunning<'_> {
             let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
             let mut screenshot_callbacks = take_paint_requests(&mut viewport.actions_requested);
+            painter.set_viewport_frame(viewport_id, viewport.frame);
             let vsync_secs = painter
                 .paint_and_update_textures(
                     viewport_id,
@@ -1681,6 +1690,23 @@ impl Viewport {
                 })
         {
             self.commanded_transparent = Some(transparent);
+        }
+        // The last `WindowFrame` is the one in effect. Commands are applied after the pass is
+        // painted, so a frame that changes asks for a paint, which finishes it.
+        let frame = self.frame;
+        for command in &self.deferred_commands {
+            if let egui::ViewportCommand::WindowFrame(frame) = command {
+                self.frame = *frame;
+            }
+        }
+        if self.frame != frame {
+            // An immediate viewport is painted by its parent's pass.
+            let painted_by = if self.class == ViewportClass::Immediate {
+                self.ids.parent
+            } else {
+                self.ids.this
+            };
+            egui_ctx.request_repaint_of(painted_by);
         }
 
         // Commands that touch IME now need the owning `State`, not just the window. Keep the
@@ -2178,6 +2204,7 @@ fn render_immediate_viewport(
         transparent: viewport
             .commanded_transparent
             .or(viewport.builder.transparent),
+        frame: viewport.frame,
     };
     let hidden = !paints_immediate_viewport(&viewport.info, viewport.show_after_first_paint);
     if hidden {
@@ -2193,6 +2220,7 @@ fn render_immediate_viewport(
     ) {
         let mut screenshot_callbacks = take_paint_requests(&mut viewport.actions_requested);
         let clipped_primitives = egui_ctx.tessellate(painting.shapes.clone(), pixels_per_point);
+        painter.set_viewport_frame(ids.this, viewport.frame);
         // A paint that presented nothing leaves the window showing what it showed before.
         let presented = painter.paint_and_update_textures(
             ids.this,
@@ -2463,6 +2491,7 @@ fn initialize_or_update_viewport<'a>(
                 requested_visible: Some(builder.visible.unwrap_or(true)),
                 builder,
                 commanded_transparent: None,
+                frame: None,
                 deferred_commands: vec![],
                 info: Default::default(),
                 actions_requested: Vec::new(),
@@ -2600,6 +2629,7 @@ mod tests {
             size: winit::dpi::PhysicalSize::new(100, 100),
             window: winit::window::WindowId::dummy(),
             transparent: None,
+            frame: None,
         }
     }
 
@@ -2621,6 +2651,39 @@ mod tests {
     /// A pass that draws the same shapes as the last paint, none of them a paint callback or a user
     /// texture, isn't painted again, and one that draws different shapes or is the window's first
     /// paint is.
+    #[test]
+    fn a_frame_that_comes_changes_or_goes_is_painted_over_the_same_shapes() {
+        let frame = egui::WindowFrame {
+            rect: egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(80.0, 80.0)),
+            corner_radius: egui::CornerRadius::same(8),
+            shadow: egui::Shadow::NONE,
+        };
+        let with = |frame: Option<egui::WindowFrame>| LastPaint {
+            frame,
+            ..paint_of(vec![square()])
+        };
+        let rounder = egui::WindowFrame {
+            corner_radius: egui::CornerRadius::same(12),
+            ..frame
+        };
+        assert!(
+            needs_paint(Some(&with(None)), &with(Some(frame)), false),
+            "comes"
+        );
+        assert!(
+            needs_paint(Some(&with(Some(frame))), &with(Some(rounder)), false),
+            "changes"
+        );
+        assert!(
+            needs_paint(Some(&with(Some(frame))), &with(None), false),
+            "goes"
+        );
+        assert!(
+            !needs_paint(Some(&with(Some(frame))), &with(Some(frame)), false),
+            "unchanged"
+        );
+    }
+
     #[test]
     fn an_unchanged_pass_without_callbacks_is_not_painted() {
         let last = paint_of(vec![square()]);

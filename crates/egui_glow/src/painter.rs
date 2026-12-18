@@ -103,6 +103,12 @@ pub struct Painter {
 
     /// Used to make sure we are destroyed correctly.
     destroyed: bool,
+
+    /// The shaders' GLSL version, for programs made later.
+    shader_version: ShaderVersion,
+
+    /// Draws [`Self::paint_window_frame`]; made the first time it is asked for.
+    window_frame: Option<crate::window_frame::WindowFrame>,
 }
 
 /// A callback function that can be used to compose an [`egui::PaintCallback`] for custom rendering
@@ -268,6 +274,8 @@ impl Painter {
                 next_native_tex_id: 1 << 32,
                 textures_to_destroy: Vec::new(),
                 destroyed: false,
+                shader_version,
+                window_frame: None,
             })
         }
     }
@@ -346,6 +354,33 @@ impl Painter {
         }
 
         check_for_gl_error!(&self.gl, "prepare_painting");
+    }
+
+    /// Finishes the frame a window draws itself ([`egui::ViewportCommand::WindowFrame`]) in the framebuffer of
+    /// `screen_size_px`: rounds the corners of [`egui::WindowFrame::rect`] and draws its shadow behind the window.
+    /// Call it after painting a frame, for a window with a transparent framebuffer cleared to transparent.
+    ///
+    /// The blend function, viewport, program and vertex array are changed, and the scissor test is disabled.
+    pub fn paint_window_frame(
+        &mut self,
+        screen_size_px: [u32; 2],
+        pixels_per_point: f32,
+        frame: &egui::WindowFrame,
+    ) {
+        self.assert_not_destroyed();
+        if self.window_frame.is_none() {
+            match crate::window_frame::WindowFrame::new(&self.gl, self.shader_version) {
+                Ok(window_frame) => self.window_frame = Some(window_frame),
+                Err(err) => {
+                    log::warn!("Cannot draw the window's frame: {err}");
+                    return;
+                }
+            }
+        }
+        if let Some(window_frame) = &self.window_frame {
+            window_frame.draw(&self.gl, screen_size_px, pixels_per_point, frame);
+            check_for_gl_error!(&self.gl, "window frame");
+        }
     }
 
     pub fn clear(&self, screen_size_in_pixels: [u32; 2], clear_color: [f32; 4]) {
@@ -711,6 +746,9 @@ impl Painter {
             for t in &self.textures_to_destroy {
                 self.gl.delete_texture(*t);
             }
+        }
+        if let Some(window_frame) = &self.window_frame {
+            window_frame.destroy(&self.gl);
         }
     }
 

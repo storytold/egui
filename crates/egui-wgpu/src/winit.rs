@@ -233,6 +233,12 @@ pub struct Painter {
     /// Viewports whose transparency differs from `support_transparent_backbuffer`
     /// ([`Self::set_viewport_transparent`]).
     transparent: ViewportIdMap<bool>,
+
+    /// The frame each viewport draws itself, which the painter finishes ([`Self::set_viewport_frame`]).
+    frames: ViewportIdMap<egui::WindowFrame>,
+
+    /// Draws [`Self::frames`]; made for the first viewport that has one.
+    framer: Option<crate::window_frame::WindowFramer>,
 }
 
 impl Painter {
@@ -274,6 +280,27 @@ impl Painter {
             surfaces: Default::default(),
             msaa_texture_view: Default::default(),
             transparent: Default::default(),
+            frames: Default::default(),
+            framer: None,
+        }
+    }
+
+    /// Finishes the frame `viewport_id` draws itself from its next paint on ([`egui::ViewportCommand::WindowFrame`]):
+    /// rounds the corners of [`egui::WindowFrame::rect`] and draws its shadow behind the window; `None` paints the
+    /// window as it is. For a window with a transparent backbuffer ([`Self::set_viewport_transparent`]), cleared to
+    /// transparent.
+    pub fn set_viewport_frame(
+        &mut self,
+        viewport_id: ViewportId,
+        frame: Option<egui::WindowFrame>,
+    ) {
+        match frame {
+            Some(frame) => {
+                self.frames.insert(viewport_id, frame);
+            }
+            None => {
+                self.frames.remove(&viewport_id);
+            }
         }
     }
 
@@ -1135,11 +1162,25 @@ impl Painter {
             // Forgetting the pass' lifetime means that we are no longer compile-time protected from
             // runtime errors caused by accessing the parent encoder before the render pass is dropped.
             // Since we don't pass it on to the renderer, we should be perfectly safe against this mistake here!
-            renderer.render(
-                &mut render_pass.forget_lifetime(),
-                clipped_primitives,
-                &screen_descriptor,
-            );
+            let mut render_pass = render_pass.forget_lifetime();
+            renderer.render(&mut render_pass, clipped_primitives, &screen_descriptor);
+            if let Some(frame) = self.frames.get(&viewport_id) {
+                let framer = self.framer.get_or_insert_with(|| {
+                    crate::window_frame::WindowFramer::new(
+                        &render_state.device,
+                        render_state.target_format,
+                        &self.options,
+                    )
+                });
+                framer.draw(
+                    &render_state.queue,
+                    &mut render_pass,
+                    screen_descriptor.size_in_pixels,
+                    frame,
+                    screen_descriptor.pixels_per_point,
+                );
+            }
+            drop(render_pass);
 
             if capture && let Some(capture_state) = &mut self.screen_capture_state {
                 capture_buffer = Some(capture_state.copy_textures(
@@ -1270,6 +1311,7 @@ impl Painter {
             .retain(|id, _| active_viewports.contains(id));
         self.transparent
             .retain(|id, _| active_viewports.contains(id));
+        self.frames.retain(|id, _| active_viewports.contains(id));
     }
 
     /// Whether the device has been lost; see [`RenderState::is_device_lost`].
