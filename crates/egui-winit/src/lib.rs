@@ -154,12 +154,9 @@ pub struct State {
     current_cursor_icon: Option<egui::CursorIcon>,
 
     /// Cached `CustomCursor` for the last RGBA bitmap pushed through
-    /// `PlatformOutput::cursor_image`. We dedupe by `Arc::as_ptr` so the
-    /// integration only re-uploads the bitmap to the OS when the app
-    /// switches sprite, not every frame the cursor moves. `usize` is the
-    /// raw pointer of the source `Arc<[u8]>` — opaque, only used as a
-    /// cache key.
-    current_custom_cursor: Option<(usize, CustomCursor)>,
+    /// `PlatformOutput::cursor_image`, with the image it was made from.
+    /// See [`cached_custom_cursor`].
+    current_custom_cursor: Option<(egui::CustomCursorImage, CustomCursor)>,
 
     clipboard: clipboard::Clipboard,
 
@@ -3758,36 +3755,25 @@ impl State {
         // dropped and we fall through to the icon path — this is the
         // documented fallback for integrations that didn't opt in.
         if let (Some(image), Some(event_loop)) = (cursor_image, event_loop) {
-            let key = std::sync::Arc::as_ptr(&image.rgba).cast::<u8>() as usize;
-            let cached = self
-                .current_custom_cursor
-                .as_ref()
-                .filter(|(k, _)| *k == key)
-                .map(|(_, c)| c.clone());
-
-            let custom = match cached {
-                Some(c) => c,
-                None => match winit::window::CustomCursor::from_rgba(
+            let custom = cached_custom_cursor(&mut self.current_custom_cursor, image, || {
+                winit::window::CustomCursor::from_rgba(
                     image.rgba.to_vec(),
                     image.size[0],
                     image.size[1],
                     image.hotspot[0],
                     image.hotspot[1],
-                ) {
-                    Ok(source) => {
-                        let c = event_loop.create_custom_cursor(source);
-                        self.current_custom_cursor = Some((key, c.clone()));
-                        c
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "egui-winit: invalid cursor bitmap, falling back to cursor_icon: {err:?}"
-                        );
-                        self.current_custom_cursor = None;
-                        self.set_cursor_icon_inner(window, cursor_icon);
-                        return;
-                    }
-                },
+                )
+                .map(|source| event_loop.create_custom_cursor(source))
+            });
+            let custom = match custom {
+                Ok(custom) => custom,
+                Err(err) => {
+                    log::warn!(
+                        "egui-winit: invalid cursor bitmap, falling back to cursor_icon: {err:?}"
+                    );
+                    self.set_cursor_icon_inner(window, cursor_icon);
+                    return;
+                }
             };
 
             window.set_cursor_visible(true);
@@ -3820,6 +3806,31 @@ impl State {
             window.set_cursor_visible(false);
         }
     }
+}
+
+/// The cursor for `image`: the one in `cache` if it was made from the same bitmap with the same
+/// size and hotspot, else a new one from `create`, which replaces it. A failed `create` empties
+/// the cache.
+///
+/// Bitmaps are compared with `Arc::ptr_eq`, so the bitmap is uploaded to the OS when the app
+/// switches sprite, not every frame. The cache keeps the `Arc`, so a new bitmap can't get the
+/// address of the cached one.
+fn cached_custom_cursor<C: Clone, E>(
+    cache: &mut Option<(egui::CustomCursorImage, C)>,
+    image: &egui::CustomCursorImage,
+    create: impl FnOnce() -> Result<C, E>,
+) -> Result<C, E> {
+    if let Some((cached, cursor)) = cache.as_ref()
+        && std::sync::Arc::ptr_eq(&cached.rgba, &image.rgba)
+        && cached.size == image.size
+        && cached.hotspot == image.hotspot
+    {
+        return Ok(cursor.clone());
+    }
+    *cache = None;
+    let cursor = create()?;
+    *cache = Some((image.clone(), cursor.clone()));
+    Ok(cursor)
 }
 
 fn to_egui_touch_phase(phase: winit::event::TouchPhase) -> egui::TouchPhase {
@@ -6783,6 +6794,80 @@ mod tests {
         for kind in [K::Interrupted, K::TimedOut, K::Busy, K::Disconnected] {
             assert!(regular_paste_failure_event(kind).is_none(), "{kind:?}");
         }
+    }
+
+    /// A 4x4 bitmap cursor.
+    fn cursor_image() -> egui::CustomCursorImage {
+        egui::CustomCursorImage {
+            rgba: vec![255; 4 * 4 * 4].into(),
+            size: [4, 4],
+            hotspot: [1, 1],
+        }
+    }
+
+    /// Asks for the cursor of `image`; a new cursor is the number of cursors made so far.
+    fn cursor_number(
+        cache: &mut Option<(egui::CustomCursorImage, usize)>,
+        made: &mut usize,
+        image: &egui::CustomCursorImage,
+    ) -> usize {
+        let cursor = cached_custom_cursor(cache, image, || {
+            *made += 1;
+            Ok::<_, ()>(*made)
+        });
+        cursor.expect("`create` never fails here")
+    }
+
+    #[test]
+    fn an_unchanged_bitmap_cursor_is_made_once() {
+        let (mut cache, mut made) = (None, 0);
+        let image = cursor_image();
+        assert_eq!(cursor_number(&mut cache, &mut made, &image), 1);
+        assert_eq!(cursor_number(&mut cache, &mut made, &image.clone()), 1);
+        assert_eq!(made, 1);
+    }
+
+    #[test]
+    fn a_bitmap_cursor_with_another_hotspot_or_size_is_made_again() {
+        let (mut cache, mut made) = (None, 0);
+        let mut image = cursor_image();
+        assert_eq!(cursor_number(&mut cache, &mut made, &image), 1);
+        image.hotspot = [1, 0];
+        assert_eq!(cursor_number(&mut cache, &mut made, &image), 2, "hotspot");
+        image.size = [2, 8];
+        assert_eq!(cursor_number(&mut cache, &mut made, &image), 3, "size");
+    }
+
+    #[test]
+    fn a_new_bitmap_never_reuses_the_cursor_of_a_dropped_one() {
+        let (mut cache, mut made) = (None, 0);
+        let first = cursor_image();
+        let bitmap = std::sync::Arc::downgrade(&first.rgba);
+        assert_eq!(cursor_number(&mut cache, &mut made, &first), 1);
+        drop(first);
+        assert!(
+            bitmap.upgrade().is_some(),
+            "the cache must keep the bitmap, or a new one can get its address"
+        );
+        assert_eq!(
+            cursor_number(&mut cache, &mut made, &cursor_image()),
+            2,
+            "equal pixels in a new bitmap"
+        );
+        assert!(
+            bitmap.upgrade().is_none(),
+            "the cache keeps only the last bitmap"
+        );
+    }
+
+    #[test]
+    fn a_bitmap_cursor_that_fails_empties_the_cache() {
+        let mut cache = Some((cursor_image(), 1));
+        assert_eq!(
+            cached_custom_cursor(&mut cache, &cursor_image(), || Err("invalid")),
+            Err("invalid")
+        );
+        assert!(cache.is_none());
     }
 
     /// winit keeps the platform attributes private; their `Debug` output names `skip_taskbar`.
