@@ -2259,7 +2259,7 @@ fn render_immediate_viewport(
         );
     }
 
-    egui_winit.handle_platform_output(window, platform_output);
+    event_loop_context::handle_platform_output(egui_winit, window, platform_output);
 
     handle_viewport_output(
         &egui_ctx,
