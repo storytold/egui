@@ -3467,7 +3467,7 @@ impl State {
     /// Same as [`Self::handle_platform_output`] but threads the
     /// `ActiveEventLoop` so we can register a `winit::CustomCursor` from
     /// `PlatformOutput::cursor_image`. Integration paths that don't have
-    /// access to the event loop (e.g. immediate viewports) should call
+    /// access to the event loop should call
     /// [`Self::handle_platform_output`] instead — any custom cursor
     /// request is silently dropped there and the standard `cursor_icon`
     /// path still runs.
