@@ -3396,11 +3396,18 @@ impl State {
             use winit::platform::latin_layout::KeyEventExtLatinLayout as _;
             self.egui_input.keyboard_layout_is_latin = Some(event.is_latin_layout());
         }
-        let logical_key = letter_key(
-            key_from_winit_key(winit_logical_key),
-            latin_key,
-            prefer_latin,
-        );
+        #[cfg(target_os = "windows")]
+        let typed_key = {
+            use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
+            key_from_winit_key(&windows_shortcut_key(
+                winit_logical_key,
+                event.key_without_modifiers(),
+                self.modifiers,
+            ))
+        };
+        #[cfg(not(target_os = "windows"))]
+        let typed_key = key_from_winit_key(winit_logical_key);
+        let logical_key = letter_key(typed_key, latin_key, prefer_latin);
 
         // Helpful logging to enable when adding new key support
         log::trace!(
@@ -5370,6 +5377,27 @@ fn windows_virtual_key(physical_key: winit::keyboard::PhysicalKey) -> Option<u32
     (virtual_key != 0).then_some(virtual_key)
 }
 
+/// The winit key a press on Windows stands for in shortcuts.
+///
+/// Windows types the `AltGr` level when Ctrl and Alt are held, so winit's logical key is what
+/// `AltGr` types on the key rather than the key itself: `i` on the Turkish Q `ı` key, `[` on the
+/// Hungarian F key, and nothing on the Turkish Q `i` key, where Ctrl+Alt+I then arrived as the
+/// key's position, `'`. A Ctrl+Alt shortcut names the key, so with both held the press is what
+/// the key types without modifiers. The `AltGr` key itself reports neither Ctrl nor Alt, so
+/// presses with it keep the level they type.
+#[cfg(any(target_os = "windows", test))]
+fn windows_shortcut_key(
+    logical_key: &winit::keyboard::Key,
+    key_without_modifiers: winit::keyboard::Key,
+    modifiers: egui::Modifiers,
+) -> winit::keyboard::Key {
+    if modifiers.ctrl && modifiers.alt {
+        key_without_modifiers
+    } else {
+        logical_key.clone()
+    }
+}
+
 fn key_from_named_key(named_key: winit::keyboard::NamedKey) -> Option<egui::Key> {
     use egui::Key;
     use winit::keyboard::NamedKey;
@@ -7177,6 +7205,44 @@ mod tests {
         let enter_vk = windows_virtual_letter(Some(VK_RETURN));
         assert_eq!(letter_key(enter, enter_vk, false), Some(Key::Enter));
         assert_eq!(letter_key(enter, None, true), Some(Key::Enter));
+    }
+
+    /// Windows types the `AltGr` level with Ctrl+Alt held; a Ctrl+Alt shortcut is still the key
+    /// pressed (storytold/photocraft#17086: Ctrl+Alt+I on a Turkish Q keyboard).
+    #[test]
+    fn windows_ctrl_alt_keys() {
+        use egui::Key;
+        use winit::keyboard::{Key as WinitKey, NativeKey};
+        const OEM_7: u32 = 0xDE; // VK_OEM_7
+        let vk = |c: char| Some(c as u32);
+        let t = |s: &str| WinitKey::Character(s.into());
+        // No character on the key at the AltGr level: `ToUnicodeEx` finds none.
+        let none = |vk: u32| WinitKey::Unidentified(NativeKey::Windows(vk as u16));
+        let ctrl_alt = egui::Modifiers::CTRL | egui::Modifiers::ALT;
+
+        // (layout, key with Ctrl+Alt (the AltGr level), without modifiers, virtual key, expected)
+        let presses = [
+            ("Turkish Q", none(OEM_7), t("i"), Some(OEM_7), Key::I),
+            ("Turkish Q", t("i"), t("ı"), vk('I'), Key::I),
+            ("Hungarian", t("["), t("f"), vk('F'), Key::F),
+            ("German", t("@"), t("q"), vk('Q'), Key::Q),
+            ("German", t("["), t("8"), vk('8'), Key::Num8),
+            ("US", none('I' as u32), t("i"), vk('I'), Key::I),
+        ];
+        for (layout, altgr, plain, virtual_key, expected) in presses {
+            let key = windows_shortcut_key(&altgr, plain.clone(), ctrl_alt);
+            let latin = windows_virtual_letter(virtual_key);
+            let got = letter_key(key_from_winit_key(&key), latin, false);
+            assert_eq!(
+                got,
+                Some(expected),
+                "Windows {layout}: Ctrl+Alt on the {plain:?} key"
+            );
+        }
+
+        // The AltGr key reports neither Ctrl nor Alt: it keeps the character it types.
+        let altgr_f = windows_shortcut_key(&t("["), t("f"), egui::Modifiers::NONE);
+        assert_eq!(key_from_winit_key(&altgr_f), Some(Key::OpenBracket));
     }
 
     #[test]
