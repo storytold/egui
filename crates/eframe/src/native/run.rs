@@ -361,12 +361,11 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         // the window will simply sleep.
         // See: https://github.com/emilk/egui/issues/7776
         if !invisible_window_ids.is_empty() {
-            let next_paint = Instant::now() + INVISIBLE_WINDOW_REPAINT_INTERVAL;
-            for window_id in &invisible_window_ids {
-                self.windows_next_repaint_times
-                    .entry(*window_id)
-                    .and_modify(|t| *t = (*t).min(next_paint));
-            }
+            throttle_invisible_repaints(
+                &mut self.windows_next_repaint_times,
+                &invisible_window_ids,
+                Instant::now() + INVISIBLE_WINDOW_REPAINT_INTERVAL,
+            );
         }
 
         // Keep the app logic running for windows whose `RedrawRequested` is overdue,
@@ -703,6 +702,22 @@ pub(super) fn route_window<S: core::hash::BuildHasher>(
     previous
 }
 
+/// Delays any already-scheduled repaint for invisible windows to at least `earliest`, while
+/// leaving later timers and windows with no scheduled repaint untouched.
+///
+/// See <https://github.com/emilk/egui/issues/7776>.
+fn throttle_invisible_repaints<S: core::hash::BuildHasher>(
+    repaint_times: &mut std::collections::HashMap<WindowId, Instant, S>,
+    invisible_window_ids: &[WindowId],
+    earliest: Instant,
+) {
+    for window_id in invisible_window_ids {
+        repaint_times
+            .entry(*window_id)
+            .and_modify(|t| *t = (*t).max(earliest));
+    }
+}
+
 /// Moves the repaints pending for each replaced window to its replacement.
 ///
 /// A repaint scheduled for a viewport's window (say by `request_repaint_after`) is keyed by that
@@ -947,7 +962,7 @@ mod tests {
     use super::{
         WindowRoute, after_skipping_document_redraw, carry_over_repaints,
         paint_due_logical_root_from_native_callback, route_window, take_quit_documents,
-        window_route,
+        throttle_invisible_repaints, window_route,
     };
     use crate::native::windowless_root::RootDeadline;
     use winit::window::WindowId;
@@ -1240,5 +1255,42 @@ mod tests {
         route_window(&mut routes, second, document, &mut replaced);
         route_window(&mut routes, second, document, &mut replaced);
         assert_eq!(replaced, [(first, second)]);
+    }
+
+    #[test]
+    fn throttling_invisible_windows_delays_immediate_repaints_without_pulling_later_timers_earlier()
+    {
+        let (immediate, idle_timer, sleeping, visible) = (
+            WindowId::from(1),
+            WindowId::from(2),
+            WindowId::from(3),
+            WindowId::from(4),
+        );
+        let now = Instant::now();
+        let earliest = now + Duration::from_millis(100);
+        let later = now + Duration::from_secs(30);
+
+        let mut pending = HashMap::from([(immediate, now), (idle_timer, later), (visible, now)]);
+        throttle_invisible_repaints(&mut pending, &[immediate, idle_timer, sleeping], earliest);
+
+        assert_eq!(
+            pending.get(&immediate),
+            Some(&earliest),
+            "immediate repaints on invisible windows must be delayed to the throttle interval"
+        );
+        assert_eq!(
+            pending.get(&idle_timer),
+            Some(&later),
+            "later timers must not be pulled earlier to the throttle interval"
+        );
+        assert!(
+            !pending.contains_key(&sleeping),
+            "invisible windows with no scheduled repaint must stay asleep"
+        );
+        assert_eq!(
+            pending.get(&visible),
+            Some(&now),
+            "visible windows must not be throttled"
+        );
     }
 }
