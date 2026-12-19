@@ -239,7 +239,7 @@ impl FontDefinitions {
 impl FontProvider for FontDefinitions {
     fn fonts_for_family(&self, family: &FontFamily) -> Vec<FontInsert> {
         let Some(font_names) = self.families.get(family) else {
-            log::warn!("FontFamily::{family:?} is not bound to any fonts");
+            // A later provider may supply this family. Family::new reports an empty chain.
             return Vec::new();
         };
 
