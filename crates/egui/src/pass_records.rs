@@ -34,6 +34,7 @@ impl PassMark {
 pub struct PassRecords {
     pub(crate) shapes: Vec<(LayerId, Arc<[ClippedShape]>)>,
     pub(crate) widgets: Vec<WidgetRect>,
+    pub(crate) primary_modifiers: crate::IdMap<crate::PrimaryModifiers>,
     pub(crate) nodes: Vec<(Id, accesskit::Node)>,
 
     /// The AccessKit parent of each widget and node that has one.
@@ -54,6 +55,7 @@ impl PassRecords {
         Self {
             shapes,
             widgets,
+            primary_modifiers: Default::default(),
             nodes,
             parents,
             callbacks,
@@ -87,6 +89,7 @@ impl PassRecords {
                 .iter()
                 .map(|(id, node)| (*id, shift.node(node)))
                 .collect(),
+            primary_modifiers: self.primary_modifiers.clone(),
             parents: self.parents.clone(),
             callbacks: self.callbacks,
         }
@@ -122,7 +125,8 @@ impl PassRecords {
     ///
     /// Positions (points, rects, clip rects and AccessKit bounds) compare within `tolerance` points; everything else
     /// (ids, counts, colours, sizes, widths, angles, opacity, texture coordinates, text and its layout, flags) compares
-    /// exactly. Records
+    /// exactly. Pointer-admission sets also compare exactly: a `Widget` difference may have
+    /// identical rectangles when only its admission policy changed. Records
     /// moved by [`Self::shifted`] from positions off the float grid differ from the part run at the new place by
     /// rounding only, which a small `tolerance` covers; `0.0` compares exactly. A paint callback cannot be compared
     /// (its callback is opaque, and a backend wraps every callback in one type): a callback on either side is
@@ -161,6 +165,7 @@ impl PassRecords {
         }
         if let Some((index, left, right)) = first_unequal(&self.widgets, &other.widgets, |a, b| {
             near::widget(a, b, tolerance) == *b
+                && self.primary_modifiers.get(&a.id) == other.primary_modifiers.get(&b.id)
         }) {
             return Some(PassRecordsDiff::Widget {
                 index,
