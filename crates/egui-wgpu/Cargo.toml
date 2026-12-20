@@ -76,3 +76,7 @@ winit = { workspace = true, optional = true, default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-quartz-core = { workspace = true, optional = true, features = ["std", "CALayer", "CAMetalLayer"] }
+
+[dev-dependencies]
+pollster.workspace = true
+wgpu = { workspace = true, features = ["noop"] }
