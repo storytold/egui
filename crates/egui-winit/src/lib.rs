@@ -25,6 +25,12 @@ pub use winit;
 mod macos_scroll_momentum;
 
 pub mod clipboard;
+#[cfg(target_os = "windows")]
+mod clipboard_output;
+#[cfg(target_os = "windows")]
+pub use clipboard_output::{
+    WindowsClipboardOutput, WindowsClipboardPublication, WindowsClipboardPublisher,
+};
 mod clipboard_bridge;
 #[cfg(all(
     feature = "clipboard-image",
@@ -54,6 +60,8 @@ mod ime_reset;
     not(target_os = "redox"),
 ))]
 mod ime_surrounding;
+#[cfg(all(test, target_os = "windows"))]
+mod native_key_token_tests;
 mod output_selector;
 mod safe_area;
 mod window_settings;
@@ -111,6 +119,16 @@ pub struct EventResponse {
 
 // ----------------------------------------------------------------------------
 
+/// A token captured with a native key press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeKeyToken {
+    /// The position of the key press in [`egui::RawInput::events`].
+    pub event_index: usize,
+
+    /// The value returned by the capture callback.
+    pub token: u64,
+}
+
 /// Handles the integration between egui and a winit Window.
 ///
 /// Instantiate one of these per viewport/window.
@@ -121,6 +139,7 @@ pub struct State {
     viewport_id: ViewportId,
     start_time: web_time::Instant,
     egui_input: egui::RawInput,
+    native_key_tokens: Vec<NativeKeyToken>,
 
     /// The current modifier state.
     ///
@@ -135,14 +154,14 @@ pub struct State {
     current_cursor_icon: Option<egui::CursorIcon>,
 
     /// Cached `CustomCursor` for the last RGBA bitmap pushed through
-    /// `PlatformOutput::cursor_image`. We dedupe by `Arc::as_ptr` so the
-    /// integration only re-uploads the bitmap to the OS when the app
-    /// switches sprite, not every frame the cursor moves. `usize` is the
-    /// raw pointer of the source `Arc<[u8]>` — opaque, only used as a
-    /// cache key.
-    current_custom_cursor: Option<(usize, CustomCursor)>,
+    /// `PlatformOutput::cursor_image`, with the image it was made from.
+    /// See [`cached_custom_cursor`].
+    current_custom_cursor: Option<(egui::CustomCursorImage, CustomCursor)>,
 
     clipboard: clipboard::Clipboard,
+
+    #[cfg(target_os = "windows")]
+    clipboard_output_publisher: Option<std::sync::Arc<dyn WindowsClipboardPublisher>>,
 
     /// Pending asynchronous clipboard reads for this window.
     clipboard_paste: clipboard_bridge::PasteBridge,
@@ -258,6 +277,10 @@ pub struct State {
     /// Only one touch will be interpreted as pointer at any time.
     pointer_touch_id: Option<u64>,
 
+    /// The mouse buttons held right now, whatever `simulate_touch_screen` says. A move while one is held
+    /// is a drag and always gets a pass; the pointer-move gate only sees moves with none held.
+    held_mouse_buttons: HeldMouseButtons,
+
     #[cfg(feature = "accesskit")]
     pub accesskit: Option<accesskit_winit::Adapter>,
 
@@ -297,7 +320,7 @@ pub struct State {
 
     // TODO(emilk): remove once we are on a winit with https://github.com/rust-windowing/winit/pull/4732
     #[cfg(target_os = "macos")]
-    scroll_momentum_monitor: Option<macos_scroll_momentum::ScrollMomentumMonitor>,
+    scroll_source_monitor: Option<macos_scroll_momentum::ScrollSourceMonitor>,
 
     /// Used by [`State::try_on_ime_processed_keyboard_input`] to track key
     /// release events that should be filtered out. See comments in that method
@@ -394,6 +417,7 @@ enum OutputClaimOrigins {
     /// No winit Wayland transport is available for this output.
     #[default]
     NotWayland,
+
     /// One captured-or-fallback origin per selected clipboard family.
     #[cfg(all(
         feature = "clipboard",
@@ -415,6 +439,7 @@ enum OutputClaimOrigin {
     /// No winit Wayland transport is available for this output.
     #[default]
     NotWayland,
+
     /// The exact token or permitted fallback to use for this family.
     #[cfg(all(
         feature = "clipboard",
@@ -428,6 +453,7 @@ enum OutputClaimOrigin {
         ),
     ))]
     Ready(winit::platform::wayland::InputOriginToken),
+
     /// The family must fail explicitly without consulting another origin.
     #[cfg(all(
         feature = "clipboard",
@@ -562,6 +588,7 @@ impl State {
                 .unwrap_or_else(web_time::Instant::now),
             egui_ctx,
             egui_input,
+            native_key_tokens: Vec::new(),
             modifiers: egui::Modifiers::default(),
             held_keys: held_keys::HeldKeys::default(),
             pointer_pos_in_points: None,
@@ -570,6 +597,8 @@ impl State {
             current_custom_cursor: None,
 
             clipboard,
+            #[cfg(target_os = "windows")]
+            clipboard_output_publisher: None,
             clipboard_paste: clipboard_bridge::PasteBridge::new(viewport_id),
             #[cfg(all(
                 feature = "clipboard",
@@ -648,6 +677,7 @@ impl State {
 
             simulate_touch_screen: false,
             pointer_touch_id: None,
+            held_mouse_buttons: HeldMouseButtons::default(),
 
             #[cfg(feature = "accesskit")]
             accesskit: None,
@@ -676,7 +706,7 @@ impl State {
             ))]
             ime_gate: ime_surrounding::ImeGate::default(),
             #[cfg(target_os = "macos")]
-            scroll_momentum_monitor: macos_scroll_momentum::ScrollMomentumMonitor::install(),
+            scroll_source_monitor: macos_scroll_momentum::ScrollSourceMonitor::install(),
             #[cfg(target_os = "windows")]
             pressed_processed_physical_keys: HashSet::new(),
         };
@@ -1541,6 +1571,9 @@ impl State {
                     // regular offer (including `InvalidData` from a stale self-source) is a
                     // failed paste, never a synchronous arboard read on the event path.
                     self.record_clipboard_failure("regular paste request", &err.to_io_error());
+                    self.egui_input
+                        .events
+                        .extend(regular_paste_failure_event(err.kind()));
                 }
             }
             return;
@@ -1561,25 +1594,18 @@ impl State {
             // No winit clipboard means no validated asynchronous transport. Do not substitute a
             // blocking arboard/data-control read on the Wayland event path.
             self.clipboard_failures = self.clipboard_failures.wrapping_add(1);
-            log::warn!("winit Wayland clipboard is unavailable; ignoring paste request");
+            log::warn!("winit Wayland clipboard is unavailable; sending an empty paste");
+            // The app may still paste from its own clipboard: see `regular_paste_event`.
+            self.egui_input
+                .events
+                .push(egui::Event::Paste(String::new()));
             return;
         }
 
         // Non-Wayland platforms retain their existing synchronous clipboard behavior.
-        if let Some(contents) = self.clipboard.get() {
-            let contents = contents.replace("\r\n", "\n");
-            if !contents.is_empty() {
-                self.egui_input.events.push(egui::Event::Paste(contents));
-            }
-        } else if let Some(image) = self.clipboard.get_image() {
-            // No usable text on the clipboard (e.g. an image was copied with
-            // mspaint/Snipping Tool, which never puts a text representation
-            // alongside it) — fall back to an image paste rather than doing
-            // nothing, mirroring `Event::Copy`/`OutputCommand::CopyImage`.
-            self.egui_input
-                .events
-                .push(egui::Event::PasteImage(std::sync::Arc::new(image)));
-        }
+        let text = self.clipboard.get();
+        let event = regular_paste_event(text, || self.clipboard.get_image());
+        self.egui_input.events.push(event);
     }
 
     /// Start a non-blocking PRIMARY paste for a middle-click on Wayland.
@@ -1648,16 +1674,17 @@ impl State {
         for outcome in outcomes {
             match outcome {
                 clipboard_bridge::PasteOutcome::Regular(Ok(text)) => {
-                    // A present empty text is a successful read. Preserve egui's existing
-                    // no-op-for-empty paste behavior without treating it as absent content.
+                    // A present empty text is a successful read; it is sent like the synchronous
+                    // path's empty paste, which `TextEdit` ignores.
                     let text = text.replace("\r\n", "\n");
-                    if !text.is_empty() {
-                        self.egui_input.events.push(egui::Event::Paste(text));
-                    }
+                    self.egui_input.events.push(egui::Event::Paste(text));
                 }
                 clipboard_bridge::PasteOutcome::Regular(Err(err)) => {
                     // No image fallback here: see `begin_regular_clipboard_paste`.
                     self.record_clipboard_failure("regular paste", &err.to_io_error());
+                    self.egui_input
+                        .events
+                        .extend(regular_paste_failure_event(err.kind()));
                 }
                 clipboard_bridge::PasteOutcome::RegularImage(decoded) => {
                     let clipboard_bridge::DecodedPasteImage {
@@ -1763,6 +1790,24 @@ impl State {
         }
 
         let _ = origin;
+        #[cfg(target_os = "windows")]
+        {
+            let viewport = self.viewport_id;
+            let publisher = self.clipboard_output_publisher.as_deref();
+            let result = clipboard_output::publish_or_default(
+                text,
+                publisher.map(|publisher| {
+                    move |text: &String| {
+                        publisher.publish(_window, viewport, WindowsClipboardOutput::Text(text))
+                    }
+                }),
+                |text| self.clipboard.set_text(text),
+            );
+            if let (Some(publisher), Some(result)) = (publisher, result) {
+                publisher.publication_finished(viewport, result);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
         self.clipboard.set_text(text);
     }
 
@@ -1902,8 +1947,28 @@ impl State {
         }
 
         let _ = origin;
-        self.clipboard.set_image(&image);
-        drop(image);
+        #[cfg(target_os = "windows")]
+        {
+            let viewport = self.viewport_id;
+            let publisher = self.clipboard_output_publisher.as_deref();
+            let result = clipboard_output::publish_or_default(
+                image,
+                publisher.map(|publisher| {
+                    move |image: &egui::ColorImage| {
+                        publisher.publish(_window, viewport, WindowsClipboardOutput::Image(image))
+                    }
+                }),
+                |image| self.clipboard.set_image(&image),
+            );
+            if let (Some(publisher), Some(result)) = (publisher, result) {
+                publisher.publication_finished(viewport, result);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.clipboard.set_image(&image);
+            drop(image);
+        }
     }
 
     /// Put a selected settled selection on PRIMARY.
@@ -2036,6 +2101,17 @@ impl State {
         self.clipboard_shortcuts = enabled;
     }
 
+    /// Sets the publisher for this window's regular clipboard output on Windows.
+    ///
+    /// With `None` (the default), egui uses its existing clipboard writer.
+    #[cfg(target_os = "windows")]
+    pub fn set_windows_clipboard_publisher(
+        &mut self,
+        publisher: Option<std::sync::Arc<dyn WindowsClipboardPublisher>>,
+    ) {
+        self.clipboard_output_publisher = publisher;
+    }
+
     #[inline]
     pub fn egui_ctx(&self) -> &egui::Context {
         &self.egui_ctx
@@ -2052,6 +2128,7 @@ impl State {
     /// This is changed by [`Self::on_window_event`] and cleared by [`Self::take_egui_input`].
     #[inline]
     pub fn egui_input_mut(&mut self) -> &mut egui::RawInput {
+        self.native_key_tokens.clear();
         &mut self.egui_input
     }
 
@@ -2063,6 +2140,22 @@ impl State {
     /// Use [`update_viewport_info`] to update the info for each
     /// viewport.
     pub fn take_egui_input(&mut self, window: &Window) -> egui::RawInput {
+        self.native_key_tokens.clear();
+        self.take_input(window)
+    }
+
+    /// Takes the accumulated input and the tokens for its native key presses.
+    /// The tokens are indexed into the returned input. [`Self::egui_input_mut`] clears pending
+    /// tokens before a caller can edit the buffered events.
+    pub fn take_egui_input_with_key_tokens(
+        &mut self,
+        window: &Window,
+    ) -> (egui::RawInput, Vec<NativeKeyToken>) {
+        let input = self.take_input(window);
+        (input, core::mem::take(&mut self.native_key_tokens))
+    }
+
+    fn take_input(&mut self, window: &Window) -> egui::RawInput {
         profiling::function_scope!();
 
         // Completed clipboard reads are revalidated and emitted exactly once here, before the
@@ -2101,6 +2194,30 @@ impl State {
         self.ime_reset.drain_retired(&mut self.egui_input.events);
 
         self.egui_input.take()
+    }
+
+    /// Handles a window event and captures a token for each key press it adds to the input.
+    /// The callback runs before `on_window_event_with_key_capture` returns. Return `None` to
+    /// skip a key. Retrieve the tokens with [`Self::take_egui_input_with_key_tokens`].
+    pub fn on_window_event_with_key_capture(
+        &mut self,
+        window: &Window,
+        event: &winit::event::WindowEvent,
+        mut capture: impl FnMut(ViewportId, &egui::Event) -> Option<u64>,
+    ) -> EventResponse {
+        let first = self.egui_input.events.len();
+        let response = self.on_window_event(window, event);
+        if matches!(event, winit::event::WindowEvent::KeyboardInput { .. }) {
+            for (event_index, event) in self.egui_input.events.iter().enumerate().skip(first) {
+                if matches!(event, egui::Event::Key { pressed: true, .. })
+                    && let Some(token) = capture(self.viewport_id, event)
+                {
+                    self.native_key_tokens
+                        .push(NativeKeyToken { event_index, token });
+                }
+            }
+        }
+        response
     }
 
     /// Call this when there is a new event.
@@ -2151,7 +2268,7 @@ impl State {
                 // Once winit v0.31 has been released this can be reworked to get the safe area from
                 // `Window::safe_area`, and updated from a new event which is being discussed in
                 // https://github.com/rust-windowing/winit/issues/3911.
-                self.egui_input_mut().safe_area_insets = Some(safe_area::get_safe_area_insets());
+                self.egui_input.safe_area_insets = Some(safe_area::get_safe_area_insets());
             }
             _ => {}
         }
@@ -2186,9 +2303,13 @@ impl State {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                let from = self.pointer_pos_in_points;
                 self.on_cursor_moved(window, *position);
+                let repaint = self
+                    .pointer_pos_in_points
+                    .is_none_or(|to| self.pointer_move_needs_repaint(from, to));
                 EventResponse {
-                    repaint: true,
+                    repaint,
                     consumed: self.egui_ctx.egui_is_using_pointer(),
                 }
             }
@@ -2307,6 +2428,8 @@ impl State {
                     // Avoid sticky modifiers when focus is lost (egui clears its own copy too).
                     self.modifiers = egui::Modifiers::default();
                     self.held_keys.clear();
+                    // A release that happens while another window has focus may never reach this one.
+                    self.held_mouse_buttons.clear();
                     #[cfg(target_os = "windows")]
                     self.pressed_processed_physical_keys.clear();
                     #[cfg(all(
@@ -2402,6 +2525,7 @@ impl State {
             WindowEvent::Destroyed => {
                 self.ime_reset.invalidate();
                 self.held_keys.clear();
+                self.held_mouse_buttons.clear();
                 self.modifiers = egui::Modifiers::default();
                 self.egui_input.focused = false;
                 self.egui_input
@@ -2443,10 +2567,15 @@ impl State {
             | WindowEvent::CursorEntered { .. }
             | WindowEvent::Occluded(_)
             | WindowEvent::Resized(_)
-            | WindowEvent::Moved(_)
             | WindowEvent::TouchpadPressure { .. }
             | WindowEvent::CloseRequested => EventResponse {
                 repaint: true,
+                consumed: false,
+            },
+
+            // A move changes nothing egui shows, unless the app says it does.
+            WindowEvent::Moved(_) => EventResponse {
+                repaint: self.egui_ctx.window_move_needs_pass(),
                 consumed: false,
             },
 
@@ -2551,7 +2680,7 @@ impl State {
             // (I can't find a documentation page dedicated to this value.)
             //
             // Keep this defensive code while any supported `winit` build can
-            // still emit IME-processed presses. If a pin drops that behaviour
+            // still emit IME-processed presses. If a pin drops that behavior
             // entirely, `pressed_processed_physical_keys` and this method can
             // be removed.
             //
@@ -2849,6 +2978,30 @@ impl State {
         true
     }
 
+    /// Whether raw mouse motion that [`Self::on_mouse_motion`] sent to egui needs a repaint of its own.
+    ///
+    /// With a held mouse button (a drag), with `simulate_touch_screen`, with the pointer outside the window
+    /// or with no [pointer-move gate](egui::Context::set_pointer_move_gate) it does, as before. Otherwise the
+    /// gate decides, asked with the pointer's current position as both the last and the new one: the
+    /// `CursorMoved` that usually comes with the motion asks it with the real positions. An app that locks the
+    /// pointer and reads [`egui::InputState::pointer`]'s motion lets such moves through in its gate.
+    pub fn mouse_motion_needs_repaint(&self) -> bool {
+        self.pointer_pos_in_points
+            .is_none_or(|pos| self.pointer_move_needs_repaint(Some(pos), pos))
+    }
+
+    /// Whether a pointer move from `from` to `to` needs a repaint: always with a held mouse button or
+    /// `simulate_touch_screen`, else when the app's pointer-move gate (if it set one) says so.
+    fn pointer_move_needs_repaint(&self, from: Option<egui::Pos2>, to: egui::Pos2) -> bool {
+        pointer_move_needs_repaint(
+            &self.egui_ctx,
+            self.viewport_id,
+            self.held_mouse_buttons.any() || self.simulate_touch_screen,
+            from,
+            to,
+        )
+    }
+
     /// Returns `true` when the pointer is currently inside the window.
     pub fn is_pointer_in_window(&self) -> bool {
         self.pointer_pos_in_points.is_some()
@@ -2874,6 +3027,9 @@ impl State {
         state: winit::event::ElementState,
         button: winit::event::MouseButton,
     ) {
+        // Also outside the window: a drag that leaves it keeps the button held.
+        self.held_mouse_buttons
+            .set(button, state == winit::event::ElementState::Pressed);
         if let Some(pos) = self.pointer_pos_in_points
             && let Some(button) = translate_mouse_button(button)
         {
@@ -3038,26 +3194,28 @@ impl State {
             let phase = to_egui_touch_phase(phase);
             let modifiers = self.modifiers;
 
-            // winit doesn't tell us what is driving the scroll, and collapses the macOS
-            // momentum phase into the regular `TouchPhase`, so we detect that ourselves.
+            // winit doesn't tell us what is driving the scroll, collapses the macOS
+            // momentum phase into the regular `TouchPhase`, and reports a phase-less wheel
+            // event as `TouchPhase::Moved`, so we detect that ourselves from the `NSEvent`.
+            // Precise deltas alone don't mean a trackpad: a mouse with smooth scrolling
+            // (e.g. Logitech Options+) sends them too, but without a gesture phase.
             // TODO(emilk): use `WindowEvent::MouseWheel::source` once we are on a winit
             // with https://github.com/rust-windowing/winit/pull/4732
             let source = cfg_select! {
                 target_os = "macos" => {
-                    if self
-                        .scroll_momentum_monitor
+                    match self
+                        .scroll_source_monitor
                         .as_ref()
-                        .is_some_and(|monitor| monitor.latest_scroll_event_is_momentum())
+                        .map(|monitor| monitor.latest_scroll_source())
                     {
-                        egui::MouseWheelSource::Momentum
-                    } else {
-                        // On macOS, only trackpads (and the Magic Mouse) report precise deltas:
-                        match unit {
+                        Some(source) if source != egui::MouseWheelSource::Unknown => source,
+                        // No monitor (not on the main thread): guess from the unit.
+                        _ => match unit {
                             egui::MouseWheelUnit::Point => egui::MouseWheelSource::Trackpad,
                             egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
                                 egui::MouseWheelSource::Wheel
                             }
-                        }
+                        },
                     }
                 }
                 _ => egui::MouseWheelSource::Unknown,
@@ -3145,6 +3303,43 @@ impl State {
         true
     }
 
+    /// Emit the key events for a key going down or up, given the egui key its layout
+    /// produced (if any).
+    ///
+    /// Returns `false` if a press was consumed as a clipboard shortcut.
+    fn key_input(
+        &mut self,
+        physical: winit::keyboard::PhysicalKey,
+        logical_key: Option<egui::Key>,
+        pressed: bool,
+    ) -> bool {
+        // "Logical OR physical key" is a fallback mechanism for keyboard layouts without Latin characters: it lets them
+        // emit events as if the corresponding keys from the Latin layout were pressed. In this case, clipboard shortcuts
+        // are mapped to the physical keys that normally contain C, X, V, etc.
+        // See also: https://github.com/emilk/egui/issues/3653
+        // The physical side of the fallback keeps its pre-`Key::Numpad*` identity: an
+        // unidentified numpad key fell back to its collapsed main-row logical, and
+        // consumers matching that must not start receiving `Numpad*` instead.
+        let (physical_key, fallback_key) = match physical {
+            winit::keyboard::PhysicalKey::Code(keycode) => (
+                key_from_key_code(keycode),
+                logical_fallback_key_from_key_code(keycode),
+            ),
+            winit::keyboard::PhysicalKey::Unidentified(_) => (None, None),
+        };
+        let translated = logical_key.or(fallback_key);
+        if pressed {
+            if self.try_clipboard_shortcut(physical, translated) {
+                return false;
+            }
+
+            let _ = self.press_keyboard_input(physical, physical_key, translated);
+        } else {
+            self.release_keyboard_input(physical);
+        }
+        true
+    }
+
     fn on_keyboard_input(&mut self, event: &winit::event::KeyEvent) {
         let winit::event::KeyEvent {
             // Represents the position of a key independent of the currently active layout.
@@ -3213,19 +3408,8 @@ impl State {
             physical_key
         );
 
-        // "Logical OR physical key" is a fallback mechanism for keyboard layouts without Latin characters: it lets them
-        // emit events as if the corresponding keys from the Latin layout were pressed. In this case, clipboard shortcuts
-        // are mapped to the physical keys that normally contain C, X, V, etc.
-        // See also: https://github.com/emilk/egui/issues/3653
-        let translated = logical_key.or(physical_key);
-        if pressed {
-            if self.try_clipboard_shortcut(event.physical_key, translated) {
-                return;
-            }
-
-            let _ = self.press_keyboard_input(event.physical_key, physical_key, translated);
-        } else {
-            self.release_keyboard_input(event.physical_key);
+        if !self.key_input(event.physical_key, logical_key, pressed) {
+            return;
         }
 
         if let Some(text) = text
@@ -3280,7 +3464,7 @@ impl State {
     /// Same as [`Self::handle_platform_output`] but threads the
     /// `ActiveEventLoop` so we can register a `winit::CustomCursor` from
     /// `PlatformOutput::cursor_image`. Integration paths that don't have
-    /// access to the event loop (e.g. immediate viewports) should call
+    /// access to the event loop should call
     /// [`Self::handle_platform_output`] instead — any custom cursor
     /// request is silently dropped there and the standard `cursor_icon`
     /// path still runs.
@@ -3571,36 +3755,25 @@ impl State {
         // dropped and we fall through to the icon path — this is the
         // documented fallback for integrations that didn't opt in.
         if let (Some(image), Some(event_loop)) = (cursor_image, event_loop) {
-            let key = std::sync::Arc::as_ptr(&image.rgba).cast::<u8>() as usize;
-            let cached = self
-                .current_custom_cursor
-                .as_ref()
-                .filter(|(k, _)| *k == key)
-                .map(|(_, c)| c.clone());
-
-            let custom = match cached {
-                Some(c) => c,
-                None => match winit::window::CustomCursor::from_rgba(
+            let custom = cached_custom_cursor(&mut self.current_custom_cursor, image, || {
+                winit::window::CustomCursor::from_rgba(
                     image.rgba.to_vec(),
                     image.size[0],
                     image.size[1],
                     image.hotspot[0],
                     image.hotspot[1],
-                ) {
-                    Ok(source) => {
-                        let c = event_loop.create_custom_cursor(source);
-                        self.current_custom_cursor = Some((key, c.clone()));
-                        c
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "egui-winit: invalid cursor bitmap, falling back to cursor_icon: {err:?}"
-                        );
-                        self.current_custom_cursor = None;
-                        self.set_cursor_icon_inner(window, cursor_icon);
-                        return;
-                    }
-                },
+                )
+                .map(|source| event_loop.create_custom_cursor(source))
+            });
+            let custom = match custom {
+                Ok(custom) => custom,
+                Err(err) => {
+                    log::warn!(
+                        "egui-winit: invalid cursor bitmap, falling back to cursor_icon: {err:?}"
+                    );
+                    self.set_cursor_icon_inner(window, cursor_icon);
+                    return;
+                }
             };
 
             window.set_cursor_visible(true);
@@ -3633,6 +3806,31 @@ impl State {
             window.set_cursor_visible(false);
         }
     }
+}
+
+/// The cursor for `image`: the one in `cache` if it was made from the same bitmap with the same
+/// size and hotspot, else a new one from `create`, which replaces it. A failed `create` empties
+/// the cache.
+///
+/// Bitmaps are compared with `Arc::ptr_eq`, so the bitmap is uploaded to the OS when the app
+/// switches sprite, not every frame. The cache keeps the `Arc`, so a new bitmap can't get the
+/// address of the cached one.
+fn cached_custom_cursor<C: Clone, E>(
+    cache: &mut Option<(egui::CustomCursorImage, C)>,
+    image: &egui::CustomCursorImage,
+    create: impl FnOnce() -> Result<C, E>,
+) -> Result<C, E> {
+    if let Some((cached, cursor)) = cache.as_ref()
+        && std::sync::Arc::ptr_eq(&cached.rgba, &image.rgba)
+        && cached.size == image.size
+        && cached.hotspot == image.hotspot
+    {
+        return Ok(cursor.clone());
+    }
+    *cache = None;
+    let cursor = create()?;
+    *cache = Some((image.clone(), cursor.clone()));
+    Ok(cursor)
 }
 
 fn to_egui_touch_phase(phase: winit::event::TouchPhase) -> egui::TouchPhase {
@@ -3673,6 +3871,1117 @@ pub fn outer_rect_in_points(window: &Window, pixels_per_point: f32) -> Option<Re
     let outer_rect_px = egui::Rect::from_min_size(outer_pos_px, outer_size_px);
 
     Some(outer_rect_px / pixels_per_point)
+}
+
+/// The inner size and outer position of a window in physical pixels, taken from a window that is
+/// about to be replaced and given to its replacement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecreatedWindowBounds {
+    pub inner_size: Option<PhysicalSize<u32>>,
+    pub outer_position: Option<PhysicalPosition<i32>>,
+
+    /// Scale factor of the old window, without egui zoom.
+    pub scale_factor: f64,
+
+    scale_changed: bool,
+    destination_reached: bool,
+
+    /// Size limits set by commands while the bounds are pending, in points.
+    size_limits: PendingSizeLimits,
+}
+
+/// Minimum and maximum inner size from commands.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PendingSizeLimits {
+    min_inner_size: SizeLimit,
+    max_inner_size: SizeLimit,
+}
+
+/// A size limit from a command, or the viewport builder's limit when no command set one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum SizeLimit {
+    #[default]
+    Builder,
+    Set(Option<Vec2>),
+}
+
+impl SizeLimit {
+    fn or_builder(self, builder: Option<Vec2>) -> Option<Vec2> {
+        match self {
+            Self::Builder => builder,
+            Self::Set(limit) => limit,
+        }
+    }
+}
+
+impl RecreatedWindowBounds {
+    /// Read the window's current geometry.
+    ///
+    /// Returns `None` when the window is minimized, maximized or fullscreen, or has no area,
+    /// so the replacement opens with the viewport builder's own size and position.
+    pub fn capture(window: &Window, info: &ViewportInfo) -> Option<Self> {
+        let (minimized, maximized) = if cfg!(target_os = "macos") {
+            (info.minimized, info.maximized.unwrap_or(false))
+        } else {
+            (window.is_minimized(), window.is_maximized())
+        };
+        Self::from_state(
+            minimized,
+            maximized,
+            window.fullscreen().is_some(),
+            window.inner_size(),
+            window.outer_position().ok(),
+            window.scale_factor(),
+        )
+    }
+
+    /// The geometry `info` last recorded for a window that is already gone, such as an owned
+    /// window Windows destroyed with its owner. `zoom_factor` is egui's zoom.
+    ///
+    /// Returns `None` in the same cases as [`Self::capture`], and when `info` has no geometry.
+    pub fn from_info(info: &ViewportInfo, zoom_factor: f32) -> Option<Self> {
+        let scale_factor = info.native_pixels_per_point?;
+        let pixels_per_point = zoom_factor * scale_factor;
+        let inner_size = (info.inner_rect?.size() * pixels_per_point).round();
+        let outer_position = info
+            .outer_rect
+            .map(|rect| (rect.min.to_vec2() * pixels_per_point).round());
+        Self::from_state(
+            info.minimized,
+            info.maximized.unwrap_or(false),
+            info.fullscreen.unwrap_or(false),
+            PhysicalSize::new(inner_size.x as u32, inner_size.y as u32),
+            outer_position
+                .map(|position| PhysicalPosition::new(position.x as i32, position.y as i32)),
+            f64::from(scale_factor),
+        )
+    }
+
+    fn from_state(
+        minimized: Option<bool>,
+        maximized: bool,
+        fullscreen: bool,
+        inner_size: PhysicalSize<u32>,
+        outer_position: Option<PhysicalPosition<i32>>,
+        scale_factor: f64,
+    ) -> Option<Self> {
+        if minimized == Some(true)
+            || maximized
+            || fullscreen
+            || inner_size.width == 0
+            || inner_size.height == 0
+            || !(scale_factor.is_finite() && scale_factor > 0.0)
+        {
+            return None;
+        }
+        Some(Self {
+            inner_size: Some(inner_size),
+            outer_position,
+            scale_factor,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        })
+    }
+
+    /// Discard saved geometry for fields that changed in the viewport builder.
+    pub fn retain_unchanged_geometry(
+        &mut self,
+        previous_position: Option<Pos2>,
+        previous_inner_size: Option<Vec2>,
+        builder: &ViewportBuilder,
+    ) {
+        if previous_position != builder.position {
+            self.outer_position = None;
+        }
+        if previous_inner_size != builder.inner_size {
+            self.inner_size = None;
+        }
+    }
+
+    /// Set the saved X11 position in the replacement's creation attributes.
+    pub fn apply_to_window_attributes(
+        self,
+        attributes: winit::window::WindowAttributes,
+        event_loop: &ActiveEventLoop,
+    ) -> winit::window::WindowAttributes {
+        let is_x11 = matches!(
+            event_loop.display_handle().map(|handle| handle.as_raw()),
+            Ok(raw_window_handle::RawDisplayHandle::Xlib(_)
+                | raw_window_handle::RawDisplayHandle::Xcb(_))
+        );
+        self.with_creation_position(attributes, is_x11)
+    }
+
+    fn with_creation_position(
+        self,
+        attributes: winit::window::WindowAttributes,
+        is_x11: bool,
+    ) -> winit::window::WindowAttributes {
+        if is_x11 && let Some(position) = self.outer_position {
+            attributes.with_position(position)
+        } else {
+            attributes
+        }
+    }
+
+    /// Discard pending restoration when the caller processes a newer resize command.
+    pub fn cancel_pending_resize(pending: &mut Option<Self>, commands: &[ViewportCommand]) {
+        if commands
+            .iter()
+            .any(|command| matches!(command, ViewportCommand::InnerSize(_)))
+        {
+            *pending = None;
+        }
+    }
+
+    /// Update the size limits for pending bounds and cancel them for an explicit resize.
+    pub fn update_pending_bounds(pending: &mut Option<Self>, commands: &[ViewportCommand]) {
+        if let Some(bounds) = pending {
+            for command in commands {
+                match command {
+                    ViewportCommand::MinInnerSize(size) => {
+                        bounds.size_limits.min_inner_size = SizeLimit::Set(
+                            (size.is_finite() && *size != Vec2::ZERO).then_some(*size),
+                        );
+                    }
+                    ViewportCommand::MaxInnerSize(size) => {
+                        bounds.size_limits.max_inner_size = SizeLimit::Set(
+                            (size.is_finite() && *size != Vec2::INFINITY).then_some(*size),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self::cancel_pending_resize(pending, commands);
+    }
+
+    /// Move the replacement `window` to the old window's position, then give it the old size,
+    /// kept within the builder's minimum and maximum inner size.
+    ///
+    /// A replacement that was created maximized or fullscreen keeps its state and bounds.
+    /// This returns pending bounds when X11 has not reported the destination scale yet.
+    /// The caller forwards subsequent window events to [`Self::apply_pending`] for pending bounds.
+    pub fn apply(
+        self,
+        egui_ctx: &egui::Context,
+        builder: &ViewportBuilder,
+        window: &Window,
+    ) -> Option<Self> {
+        if window.is_maximized() || window.fullscreen().is_some() {
+            return None;
+        }
+        if let Some(position) = self.outer_position {
+            if cfg!(target_os = "macos") {
+                // Mac places windows in points of the window's own monitor.
+                window.set_outer_position(position.to_logical::<f64>(self.scale_factor));
+            } else {
+                window.set_outer_position(position);
+            }
+        }
+        let is_x11 = matches!(
+            window.display_handle().map(|handle| handle.as_raw()),
+            Ok(raw_window_handle::RawDisplayHandle::Xlib(_)
+                | raw_window_handle::RawDisplayHandle::Xcb(_))
+        );
+        let scale_factor = window.scale_factor();
+        if self.waits_for_scale(scale_factor, is_x11) {
+            return Some(self);
+        }
+        if let Some(size) = self.apply_size_limits(egui_ctx, builder, window, scale_factor) {
+            let _ = window.request_inner_size(size);
+        }
+        None
+    }
+
+    fn waits_for_scale(self, scale_factor: f64, is_x11: bool) -> bool {
+        is_x11 && self.outer_position.is_some() && scale_factor != self.scale_factor
+    }
+
+    /// Keep pending X11 bounds until the saved scale arrives or a later move changes the position.
+    fn pending_step(
+        &mut self,
+        scale_factor: Option<f64>,
+        position: Option<PhysicalPosition<i32>>,
+    ) -> PendingStep {
+        if position.is_some() {
+            self.destination_reached = self.at_destination(position);
+        }
+        let at_destination = self.destination_reached;
+        match scale_factor {
+            Some(scale_factor) if self.waits_for_scale(scale_factor, true) => {
+                self.scale_changed = true;
+                PendingStep::Keep
+            }
+            Some(_) if at_destination => PendingStep::Apply,
+            Some(_) => PendingStep::Discard,
+            None if self.scale_changed && position.is_some() && !at_destination => {
+                PendingStep::Discard
+            }
+            None => PendingStep::Keep,
+        }
+    }
+
+    fn at_destination(self, position: Option<PhysicalPosition<i32>>) -> bool {
+        Option::zip(self.outer_position, position).is_some_and(|(saved, position)| {
+            saved.x.abs_diff(position.x) <= 1 && saved.y.abs_diff(position.y) <= 1
+        })
+    }
+
+    /// Apply pending X11 bounds at the saved scale, or discard them after a later move elsewhere.
+    pub fn apply_pending(
+        pending: &mut Option<Self>,
+        egui_ctx: &egui::Context,
+        builder: &ViewportBuilder,
+        window: &Window,
+        event: &winit::event::WindowEvent,
+    ) {
+        if pending.is_none() {
+            return;
+        }
+        let scale = match event {
+            winit::event::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                Some(*scale_factor)
+            }
+            _ => None,
+        };
+        let position = match event {
+            winit::event::WindowEvent::Moved(position) => Some(*position),
+            winit::event::WindowEvent::ScaleFactorChanged { .. } => window.outer_position().ok(),
+            _ => return,
+        };
+        let scale = scale.or_else(|| {
+            pending
+                .as_ref()
+                .filter(|bounds| bounds.at_destination(position))
+                .map(|_| window.scale_factor())
+        });
+        match pending
+            .as_mut()
+            .map(|bounds| bounds.pending_step(scale, position))
+        {
+            Some(PendingStep::Discard) => {
+                *pending = None;
+                return;
+            }
+            Some(PendingStep::Apply) => {}
+            Some(PendingStep::Keep) | None => return,
+        }
+        if let Some(bounds) = pending.take()
+            && !window.is_maximized()
+            && window.fullscreen().is_none()
+            && let Some(scale_factor) = scale
+            && let Some(size) = bounds.apply_size_limits(egui_ctx, builder, window, scale_factor)
+        {
+            let size = size.to_physical::<u32>(scale_factor);
+            if let winit::event::WindowEvent::ScaleFactorChanged {
+                inner_size_writer, ..
+            } = event
+            {
+                let _ = inner_size_writer.clone().request_inner_size(size);
+                // On X11, `request_inner_size` also sets the fixed size hints of a window that is
+                // not resizable, and keeps the limits that `Resizable(true)` restores.
+                if !window.is_resizable() {
+                    let _ = window.request_inner_size(size);
+                }
+            } else {
+                let _ = window.request_inner_size(size);
+            }
+        }
+    }
+
+    /// The minimum and maximum inner size in points: limits from commands, else the builder's.
+    fn size_limits(self, builder: &ViewportBuilder) -> (Option<Vec2>, Option<Vec2>) {
+        (
+            self.size_limits
+                .min_inner_size
+                .or_builder(builder.min_inner_size),
+            max_inner_size_limit(
+                self.size_limits
+                    .max_inner_size
+                    .or_builder(builder.max_inner_size),
+            ),
+        )
+    }
+
+    fn apply_size_limits(
+        self,
+        egui_ctx: &egui::Context,
+        builder: &ViewportBuilder,
+        window: &Window,
+        scale_factor: f64,
+    ) -> Option<winit::dpi::Size> {
+        let pixels_per_point = scale_factor as f32 * egui_ctx.zoom_factor();
+        let (min_inner_size, max_inner_size) = self.size_limits(builder);
+        if let Some(size) = min_inner_size {
+            window.set_min_inner_size(Some(PhysicalSize::new(
+                pixels_per_point * size.x,
+                pixels_per_point * size.y,
+            )));
+        }
+        if let Some(size) = max_inner_size {
+            window.set_max_inner_size(Some(PhysicalSize::new(
+                pixels_per_point * size.x,
+                pixels_per_point * size.y,
+            )));
+        }
+        let is_wayland = matches!(
+            window.display_handle().map(|handle| handle.as_raw()),
+            Ok(raw_window_handle::RawDisplayHandle::Wayland(_))
+        );
+        self.target_size(
+            scale_factor,
+            egui_ctx.zoom_factor(),
+            min_inner_size,
+            max_inner_size,
+            is_wayland,
+        )
+    }
+
+    /// Return the replacement's inner size, using logical units on Wayland.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "zoom factor is manually accounted for"
+    )]
+    fn target_size(
+        self,
+        new_scale_factor: f64,
+        zoom_factor: f32,
+        min_points: Option<Vec2>,
+        max_points: Option<Vec2>,
+        is_wayland: bool,
+    ) -> Option<winit::dpi::Size> {
+        let inner_size = self.inner_size?;
+        let mut width = f64::from(inner_size.width);
+        let mut height = f64::from(inner_size.height);
+        if is_wayland {
+            width /= self.scale_factor;
+            height /= self.scale_factor;
+        } else if cfg!(target_os = "macos") {
+            // Mac keeps the size in points when a window changes monitor.
+            width *= new_scale_factor / self.scale_factor;
+            height *= new_scale_factor / self.scale_factor;
+        }
+        let pixels_per_point = if is_wayland { 1.0 } else { new_scale_factor };
+        let pixels_per_point = pixels_per_point * f64::from(zoom_factor);
+        if let Some(max) = max_points {
+            width = width.min(f64::from(max.x) * pixels_per_point);
+            height = height.min(f64::from(max.y) * pixels_per_point);
+        }
+        if let Some(min) = min_points {
+            width = width.max(f64::from(min.x) * pixels_per_point);
+            height = height.max(f64::from(min.y) * pixels_per_point);
+        }
+        Some(if is_wayland {
+            winit::dpi::LogicalSize::new(width, height).into()
+        } else {
+            PhysicalSize::new(width, height).into()
+        })
+    }
+}
+
+/// Return the last visibility command, the last requested visibility, or the native visibility.
+pub fn replacement_window_visibility<'a>(
+    requested_visible: Option<bool>,
+    window_visible: Option<bool>,
+    commands: impl IntoIterator<Item = &'a ViewportCommand>,
+) -> Option<bool> {
+    let commanded = commands
+        .into_iter()
+        .filter_map(|command| match command {
+            ViewportCommand::Visible(visible) => Some(*visible),
+            _ => None,
+        })
+        .last();
+    commanded.or(requested_visible).or(window_visible)
+}
+
+/// Return the visibility for a recreated viewport, including queued commands.
+pub fn recreated_window_visibility<'a>(
+    requested_visible: Option<bool>,
+    window_visible: Option<bool>,
+    show_after_first_paint: bool,
+    commands: impl IntoIterator<Item = &'a ViewportCommand>,
+) -> Option<bool> {
+    replacement_window_visibility(
+        window_visible.filter(|_| !show_after_first_paint),
+        requested_visible,
+        commands,
+    )
+}
+
+/// Return whether `commands` maximize, minimize or fullscreen the window, or undo one of these.
+pub fn has_window_state_command(commands: &[ViewportCommand]) -> bool {
+    commands.iter().any(is_window_state_command)
+}
+
+fn is_window_state_command(command: &ViewportCommand) -> bool {
+    matches!(
+        command,
+        ViewportCommand::Maximized(_)
+            | ViewportCommand::Minimized(_)
+            | ViewportCommand::Fullscreen(_)
+    )
+}
+
+/// Remove and return size and position commands in their original order.
+///
+/// Commands after a maximize, minimize or fullscreen command stay in `commands`, so they still
+/// run after it.
+pub fn take_window_positioning_commands(
+    commands: &mut Vec<ViewportCommand>,
+) -> Vec<ViewportCommand> {
+    let mut positioning = Vec::new();
+    let mut after_state_change = false;
+    commands.retain(|command| {
+        after_state_change |= is_window_state_command(command);
+        if !after_state_change
+            && matches!(
+                command,
+                ViewportCommand::OuterPosition(_)
+                    | ViewportCommand::InnerSize(_)
+                    | ViewportCommand::MinInnerSize(_)
+                    | ViewportCommand::MaxInnerSize(_)
+            )
+        {
+            positioning.push(command.clone());
+            false
+        } else {
+            true
+        }
+    });
+    positioning
+}
+
+/// The builder's maximum inner size as a window limit: a maximum that is unbounded on both axes means no maximum,
+/// as for [`ViewportCommand::MaxInnerSize`]. A maximum with one finite axis keeps it.
+fn max_inner_size_limit(size: Option<Vec2>) -> Option<Vec2> {
+    size.filter(|size| size.x.is_finite() || size.y.is_finite())
+}
+
+/// What a window event does to pending [`RecreatedWindowBounds`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingStep {
+    Keep,
+    Apply,
+    Discard,
+}
+
+#[cfg(test)]
+mod recreated_window_bounds_tests {
+    use super::{
+        PendingSizeLimits, PhysicalPosition, PhysicalSize, RecreatedWindowBounds as Bounds,
+        SizeLimit,
+    };
+
+    #[test]
+    fn x11_creation_attributes_use_the_retained_position() {
+        let position = PhysicalPosition::new(2100, -50);
+        let mut bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(position),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        let builder_position = PhysicalPosition::new(20, 30);
+        let attributes = winit::window::Window::default_attributes();
+        let x11 = bounds.with_creation_position(attributes.clone(), true);
+        assert_eq!(x11.position, Some(position.into()));
+        let other = bounds.with_creation_position(attributes, false);
+        assert_eq!(other.position, None);
+        let attributes =
+            winit::window::Window::default_attributes().with_position(builder_position);
+        let x11 = bounds.with_creation_position(attributes.clone(), true);
+        assert_eq!(x11.position, Some(position.into()));
+        bounds.retain_unchanged_geometry(
+            None,
+            None,
+            &egui::ViewportBuilder::default().with_position(egui::pos2(20.0, 30.0)),
+        );
+        let x11 = bounds.with_creation_position(attributes, true);
+        assert_eq!(x11.position, Some(builder_position.into()));
+    }
+
+    #[test]
+    fn pending_bounds_survive_intermediate_scales_until_a_later_move() {
+        use super::PendingStep;
+        let mut bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        let elsewhere = Some(PhysicalPosition::new(20, 30));
+        assert_eq!(bounds.pending_step(None, elsewhere), PendingStep::Keep);
+        assert_eq!(bounds.pending_step(Some(1.5), None), PendingStep::Keep);
+        assert_eq!(bounds.pending_step(Some(1.25), None), PendingStep::Keep);
+        assert_eq!(bounds.pending_step(None, None), PendingStep::Keep);
+        let saved_position = bounds.outer_position;
+        assert_eq!(bounds.pending_step(None, saved_position), PendingStep::Keep);
+        let mut moved = bounds;
+        assert_eq!(moved.pending_step(None, elsewhere), PendingStep::Discard);
+        assert_eq!(bounds.pending_step(Some(2.0), None), PendingStep::Apply);
+    }
+
+    #[test]
+    fn pending_bounds_require_both_the_destination_and_scale() {
+        use super::PendingStep;
+        let original = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        let destination = original.outer_position;
+        let elsewhere = Some(PhysicalPosition::new(20, 30));
+
+        let mut bounds = original;
+        assert_eq!(bounds.pending_step(None, destination), PendingStep::Keep);
+        assert_eq!(
+            bounds.pending_step(Some(1.5), destination),
+            PendingStep::Keep
+        );
+        assert_eq!(bounds.pending_step(None, destination), PendingStep::Keep);
+        assert_eq!(
+            bounds.pending_step(Some(2.0), destination),
+            PendingStep::Apply
+        );
+
+        let mut bounds = original;
+        assert_eq!(bounds.pending_step(Some(1.5), elsewhere), PendingStep::Keep);
+        assert_eq!(bounds.pending_step(None, destination), PendingStep::Keep);
+        assert_eq!(
+            bounds.pending_step(Some(2.0), destination),
+            PendingStep::Apply
+        );
+
+        let mut bounds = original;
+        assert_eq!(bounds.pending_step(None, elsewhere), PendingStep::Keep);
+        assert_eq!(bounds.pending_step(Some(1.5), elsewhere), PendingStep::Keep);
+        assert_eq!(
+            bounds.pending_step(Some(2.0), elsewhere),
+            PendingStep::Discard
+        );
+        assert_eq!(bounds.pending_step(Some(2.0), None), PendingStep::Discard);
+    }
+
+    #[test]
+    fn pending_destination_allows_only_one_pixel_of_rounding() {
+        let bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        for dx in -2..=2 {
+            for dy in -2..=2 {
+                assert_eq!(
+                    bounds.at_destination(Some(PhysicalPosition::new(2100 + dx, -50 + dy))),
+                    (-1..=1).contains(&dx) && (-1..=1).contains(&dy)
+                );
+            }
+        }
+        assert!(!bounds.at_destination(None));
+        let bounds = Bounds {
+            outer_position: Some(PhysicalPosition::new(i32::MIN, i32::MAX)),
+            ..bounds
+        };
+        assert!(!bounds.at_destination(Some(PhysicalPosition::new(i32::MAX, i32::MIN))));
+        assert!(
+            !Bounds {
+                outer_position: None,
+                ..bounds
+            }
+            .at_destination(Some(PhysicalPosition::new(0, 0)))
+        );
+    }
+
+    #[test]
+    fn pending_bounds_use_the_latest_size_limits() {
+        use egui::{ViewportBuilder, ViewportCommand};
+        let bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        let mut pending = Some(bounds);
+        let builder = ViewportBuilder::default()
+            .with_min_inner_size([100.0, 100.0])
+            .with_max_inner_size([200.0, 200.0]);
+        let limits = |pending: &Option<Bounds>| {
+            pending
+                .map(|bounds| bounds.size_limits(&builder))
+                .unwrap_or_default()
+        };
+        Bounds::update_pending_bounds(
+            &mut pending,
+            &[
+                ViewportCommand::MinInnerSize(egui::vec2(300.0, 300.0)),
+                ViewportCommand::MaxInnerSize(egui::vec2(800.0, 800.0)),
+                ViewportCommand::MinInnerSize(egui::vec2(600.0, 100.0)),
+                ViewportCommand::MaxInnerSize(egui::vec2(2000.0, 200.0)),
+            ],
+        );
+        assert_eq!(
+            pending,
+            Some(Bounds {
+                size_limits: PendingSizeLimits {
+                    min_inner_size: SizeLimit::Set(Some(egui::vec2(600.0, 100.0))),
+                    max_inner_size: SizeLimit::Set(Some(egui::vec2(2000.0, 200.0))),
+                },
+                ..bounds
+            })
+        );
+        let (min, max) = limits(&pending);
+        assert_eq!(min, Some(egui::vec2(600.0, 100.0)));
+        assert_eq!(max, Some(egui::vec2(2000.0, 200.0)));
+        assert_eq!(
+            bounds.target_size(2.0, 1.0, min, max, false),
+            Some(PhysicalSize::new(1200.0, 400.0).into())
+        );
+        Bounds::update_pending_bounds(
+            &mut pending,
+            &[
+                ViewportCommand::MinInnerSize(egui::Vec2::ZERO),
+                ViewportCommand::MaxInnerSize(egui::Vec2::INFINITY),
+            ],
+        );
+        assert_eq!(
+            pending.map(|bounds| bounds.size_limits),
+            Some(PendingSizeLimits {
+                min_inner_size: SizeLimit::Set(None),
+                max_inner_size: SizeLimit::Set(None),
+            })
+        );
+        let (min, max) = limits(&pending);
+        assert_eq!(
+            bounds.target_size(2.0, 1.0, min, max, false),
+            Some(PhysicalSize::new(1000.0, 600.0).into())
+        );
+        Bounds::update_pending_bounds(
+            &mut pending,
+            &[ViewportCommand::InnerSize(egui::vec2(400.0, 300.0))],
+        );
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn pending_size_limits_override_the_builder() {
+        use egui::{ViewportBuilder, ViewportCommand};
+        let mut pending = Some(Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        });
+        let builder = ViewportBuilder::default()
+            .with_min_inner_size([100.0, 100.0])
+            .with_max_inner_size([200.0, 200.0]);
+        let bounds = pending.unwrap_or_else(|| panic!("pending bounds"));
+        assert_eq!(
+            bounds.size_limits(&builder),
+            (
+                Some(egui::vec2(100.0, 100.0)),
+                Some(egui::vec2(200.0, 200.0))
+            )
+        );
+        Bounds::update_pending_bounds(
+            &mut pending,
+            &[ViewportCommand::MaxInnerSize(egui::vec2(800.0, 800.0))],
+        );
+        let bounds = pending.unwrap_or_else(|| panic!("pending bounds"));
+        assert_eq!(
+            bounds.size_limits(&builder),
+            (
+                Some(egui::vec2(100.0, 100.0)),
+                Some(egui::vec2(800.0, 800.0))
+            )
+        );
+        Bounds::update_pending_bounds(
+            &mut pending,
+            &[ViewportCommand::MinInnerSize(egui::Vec2::ZERO)],
+        );
+        let bounds = pending.unwrap_or_else(|| panic!("pending bounds"));
+        assert_eq!(
+            bounds.size_limits(&builder),
+            (None, Some(egui::vec2(800.0, 800.0)))
+        );
+        assert_eq!(builder.min_inner_size, Some(egui::vec2(100.0, 100.0)));
+        assert_eq!(builder.max_inner_size, Some(egui::vec2(200.0, 200.0)));
+    }
+
+    #[test]
+    fn positioning_commands_stay_after_a_window_state_command() {
+        use super::take_window_positioning_commands;
+        use egui::ViewportCommand::{Fullscreen, Maximized, Minimized, OuterPosition, Visible};
+        let position = OuterPosition(egui::pos2(2100.0, -50.0));
+        for state in [Maximized(true), Fullscreen(true), Minimized(true)] {
+            let mut commands = vec![Visible(true), state.clone(), position.clone()];
+            assert!(take_window_positioning_commands(&mut commands).is_empty());
+            assert_eq!(commands, vec![Visible(true), state, position.clone()]);
+        }
+    }
+
+    #[test]
+    fn recreation_preserves_native_visibility_after_first_paint() {
+        use super::recreated_window_visibility as visibility;
+        use egui::ViewportCommand::Visible;
+        for requested in [false, true] {
+            for native in [false, true] {
+                assert_eq!(
+                    visibility(Some(requested), Some(native), false, &[]),
+                    Some(native)
+                );
+                assert_eq!(
+                    visibility(Some(requested), Some(native), true, &[]),
+                    Some(requested)
+                );
+                assert_eq!(
+                    visibility(
+                        Some(requested),
+                        Some(native),
+                        false,
+                        &[Visible(true), Visible(false)],
+                    ),
+                    Some(false)
+                );
+                assert_eq!(
+                    visibility(
+                        Some(requested),
+                        Some(native),
+                        false,
+                        &[Visible(false), Visible(true)],
+                    ),
+                    Some(true)
+                );
+            }
+            assert_eq!(
+                visibility(Some(requested), None, false, &[]),
+                Some(requested)
+            );
+        }
+        assert_eq!(visibility(None, None, false, &[]), None);
+    }
+
+    #[test]
+    fn positioning_commands_keep_their_order_before_first_show() {
+        use super::take_window_positioning_commands;
+        use egui::ViewportCommand::{
+            InnerSize, MaxInnerSize, MinInnerSize, OuterPosition, Visible,
+        };
+        let position = OuterPosition(egui::pos2(2100.0, -50.0));
+        let size = InnerSize(egui::vec2(400.0, 300.0));
+        let min = MinInnerSize(egui::vec2(200.0, 100.0));
+        let max = MaxInnerSize(egui::vec2(800.0, 600.0));
+        let mut deferred = vec![Visible(false), position.clone(), min.clone()];
+        let mut current = vec![max.clone(), Visible(true), size.clone(), position.clone()];
+        let mut positioning = take_window_positioning_commands(&mut deferred);
+        positioning.extend(take_window_positioning_commands(&mut current));
+        assert_eq!(
+            positioning,
+            vec![position.clone(), min, max, size, position]
+        );
+        assert_eq!(deferred, vec![Visible(false)]);
+        assert_eq!(current, vec![Visible(true)]);
+        assert!(take_window_positioning_commands(&mut current).is_empty());
+        assert!(take_window_positioning_commands(&mut Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_replacement_keeps_the_old_windows_visibility() {
+        use super::replacement_window_visibility as replacement_visibility;
+        use egui::ViewportCommand::{InnerSize, Visible};
+        assert_eq!(
+            replacement_visibility(Some(true), Some(false), &[]),
+            Some(true)
+        );
+        assert_eq!(replacement_visibility(None, Some(false), &[]), Some(false));
+        assert_eq!(replacement_visibility(Some(false), None, &[]), Some(false));
+        assert_eq!(
+            replacement_visibility(Some(false), Some(true), &[]),
+            Some(false)
+        );
+        assert_eq!(replacement_visibility(None, None, &[]), None);
+        let hide = [
+            Visible(true),
+            InnerSize(egui::vec2(1.0, 1.0)),
+            Visible(false),
+        ];
+        assert_eq!(
+            replacement_visibility(Some(true), Some(true), &hide),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn the_last_queued_visibility_command_controls_first_paint() {
+        use super::replacement_window_visibility as replacement_visibility;
+        use egui::ViewportCommand::Visible;
+
+        let deferred = [Visible(true), Visible(false)];
+        assert_eq!(
+            replacement_visibility(Some(true), None, &deferred),
+            Some(false)
+        );
+        let show = [Visible(false), Visible(true)];
+        assert_eq!(
+            replacement_visibility(Some(false), None, core::iter::chain(&deferred, &show)),
+            Some(true)
+        );
+        assert_eq!(
+            replacement_visibility(Some(true), None, core::iter::chain(&show, &deferred)),
+            Some(false)
+        );
+        let requested = replacement_visibility(Some(false), None, &show);
+        assert_eq!(
+            replacement_visibility(requested, Some(false), &[]),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn an_unbounded_maximum_is_no_window_limit() {
+        use super::max_inner_size_limit;
+        assert_eq!(max_inner_size_limit(None), None);
+        assert_eq!(max_inner_size_limit(Some(egui::Vec2::INFINITY)), None);
+        let wide = egui::vec2(f32::INFINITY, 400.0);
+        assert_eq!(max_inner_size_limit(Some(wide)), Some(wide));
+        let max = egui::vec2(800.0, 400.0);
+        assert_eq!(max_inner_size_limit(Some(max)), Some(max));
+    }
+
+    #[test]
+    fn a_new_resize_cancels_pending_restoration() {
+        let bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        assert!(bounds.waits_for_scale(1.0, true));
+        let mut pending = Some(bounds);
+        Bounds::cancel_pending_resize(&mut pending, &[]);
+        assert_eq!(pending, Some(bounds));
+        Bounds::cancel_pending_resize(&mut pending, &[egui::ViewportCommand::Visible(true)]);
+        assert_eq!(pending, Some(bounds));
+        let commands = [
+            egui::ViewportCommand::Visible(true),
+            egui::ViewportCommand::InnerSize(egui::vec2(400.0, 300.0)),
+        ];
+        Bounds::cancel_pending_resize(&mut pending, &commands);
+        assert_eq!(pending, None);
+        Bounds::cancel_pending_resize(&mut pending, &commands);
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn only_a_normal_window_passes_its_bounds_on() {
+        let size = PhysicalSize::new(1000, 600);
+        let position = Some(PhysicalPosition::new(2100, -50));
+        assert_eq!(
+            Bounds::from_state(Some(false), false, false, size, position, 1.5),
+            Some(Bounds {
+                inner_size: Some(size),
+                outer_position: position,
+                scale_factor: 1.5,
+                scale_changed: false,
+                destination_reached: false,
+                size_limits: PendingSizeLimits::default(),
+            })
+        );
+        assert_eq!(
+            Bounds::from_state(None, false, false, size, None, 1.0),
+            Some(Bounds {
+                inner_size: Some(size),
+                outer_position: None,
+                scale_factor: 1.0,
+                scale_changed: false,
+                destination_reached: false,
+                size_limits: PendingSizeLimits::default(),
+            })
+        );
+        let minimized = Bounds::from_state(Some(true), false, false, size, position, 1.0);
+        assert_eq!(minimized, None);
+        let maximized = Bounds::from_state(Some(false), true, false, size, position, 1.0);
+        assert_eq!(maximized, None);
+        let fullscreen = Bounds::from_state(Some(false), false, true, size, position, 1.0);
+        assert_eq!(fullscreen, None);
+        let no_scale = Bounds::from_state(Some(false), false, false, size, position, 0.0);
+        assert_eq!(no_scale, None);
+        let empty = PhysicalSize::new(0, 600);
+        let empty = Bounds::from_state(Some(false), false, false, empty, position, 1.0);
+        assert_eq!(empty, None);
+    }
+
+    #[test]
+    fn the_replacement_size_stays_within_the_builder_limits() {
+        let bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: None,
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        let same = if cfg!(target_os = "macos") {
+            PhysicalSize::new(500.0, 300.0)
+        } else {
+            PhysicalSize::new(1000.0, 600.0)
+        };
+        assert_eq!(
+            bounds.target_size(1.0, 1.0, None, None, false),
+            Some(same.into())
+        );
+        let min = Some(egui::vec2(800.0, 100.0));
+        let max = Some(egui::vec2(2000.0, 400.0));
+        let clamped = if cfg!(target_os = "macos") {
+            PhysicalSize::new(800.0, 300.0)
+        } else {
+            PhysicalSize::new(1000.0, 400.0)
+        };
+        assert_eq!(
+            bounds.target_size(1.0, 1.0, min, max, false),
+            Some(clamped.into())
+        );
+        let zoomed_height = if cfg!(target_os = "macos") {
+            300.0
+        } else {
+            600.0
+        };
+        assert_eq!(
+            bounds.target_size(1.0, 2.0, min, max, false),
+            Some(PhysicalSize::new(1600.0, zoomed_height).into())
+        );
+        assert_eq!(
+            bounds.target_size(2.0, 1.0, min, max, false),
+            Some(PhysicalSize::new(1600.0, 600.0).into())
+        );
+    }
+
+    #[test]
+    fn x11_waits_for_the_saved_positions_scale_before_restoring_size() {
+        for (initial_scale, destination_scale) in [(1.0, 2.0), (2.0, 1.0)] {
+            let bounds = Bounds {
+                inner_size: Some(PhysicalSize::new(1000, 600)),
+                outer_position: Some(PhysicalPosition::new(2100, -50)),
+                scale_factor: destination_scale,
+                scale_changed: false,
+                destination_reached: false,
+                size_limits: PendingSizeLimits::default(),
+            };
+            assert!(bounds.waits_for_scale(initial_scale, true));
+            assert!(!bounds.waits_for_scale(destination_scale, true));
+            assert_eq!(
+                bounds.target_size(
+                    destination_scale,
+                    1.0,
+                    Some(egui::vec2(600.0, 100.0)),
+                    Some(egui::vec2(2000.0, 400.0)),
+                    false,
+                ),
+                Some(
+                    PhysicalSize::new(
+                        1000.0_f64.max(600.0 * destination_scale),
+                        600.0_f64.min(400.0 * destination_scale),
+                    )
+                    .into()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn only_x11_moves_to_a_different_scale_defer_restoration() {
+        let mut bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(1000, 600)),
+            outer_position: Some(PhysicalPosition::new(2100, -50)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        assert!(!bounds.waits_for_scale(1.0, false));
+        assert!(!bounds.waits_for_scale(2.0, true));
+        bounds.inner_size = None;
+        assert!(bounds.waits_for_scale(1.0, true));
+        bounds.outer_position = None;
+        assert!(!bounds.waits_for_scale(1.0, true));
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_types, reason = "the expected sizes are logical")]
+    fn wayland_keeps_logical_size_before_the_output_scale_is_known() {
+        let bounds = Bounds {
+            inner_size: Some(PhysicalSize::new(800, 600)),
+            outer_position: None,
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        let logical_size = Some(winit::dpi::LogicalSize::new(400.0, 300.0).into());
+        assert_eq!(bounds.target_size(1.0, 1.0, None, None, true), logical_size);
+        assert_eq!(bounds.target_size(2.0, 1.0, None, None, true), logical_size);
+        let min = Some(egui::vec2(250.0, 100.0));
+        let max = Some(egui::vec2(600.0, 125.0));
+        assert_eq!(
+            bounds.target_size(1.0, 2.0, min, max, true),
+            Some(winit::dpi::LogicalSize::new(500.0, 250.0).into())
+        );
+    }
+
+    #[test]
+    fn changed_builder_geometry_is_not_restored() {
+        let position = Some(egui::pos2(20.0, 30.0));
+        let inner_size = Some(egui::vec2(400.0, 300.0));
+        let original = Bounds {
+            inner_size: Some(PhysicalSize::new(800, 600)),
+            outer_position: Some(PhysicalPosition::new(40, 60)),
+            scale_factor: 2.0,
+            scale_changed: false,
+            destination_reached: false,
+            size_limits: PendingSizeLimits::default(),
+        };
+        for position_changed in [false, true] {
+            for size_changed in [false, true] {
+                let mut builder = egui::ViewportBuilder {
+                    position,
+                    inner_size,
+                    ..Default::default()
+                };
+                let patch = egui::ViewportBuilder {
+                    position: position_changed.then_some(egui::pos2(100.0, 150.0)),
+                    inner_size: size_changed.then_some(egui::vec2(500.0, 350.0)),
+                    active: Some(true),
+                    ..Default::default()
+                };
+                let (_, recreate) = builder.patch(patch);
+                assert!(recreate);
+                let mut bounds = original;
+                bounds.retain_unchanged_geometry(position, inner_size, &builder);
+                assert_eq!(bounds.outer_position.is_none(), position_changed);
+                assert_eq!(bounds.inner_size.is_none(), size_changed);
+                let target_size = bounds.target_size(1.0, 1.0, None, None, false);
+                assert_eq!(target_size.is_none(), size_changed);
+            }
+        }
+    }
 }
 
 /// Update the given viewport info with the current state of the window.
@@ -3747,6 +5056,36 @@ fn open_url_in_browser(_url: &str) {
     }
 }
 
+/// The one event a synchronous regular paste sends: the clipboard text, else its image (e.g. one
+/// copied with mspaint/Snipping Tool, which puts no text alongside it, mirroring
+/// `Event::Copy`/`OutputCommand::CopyImage`), else an empty [`egui::Event::Paste`].
+///
+/// The paste shortcut sends no key press, so without an event the app never learns of it: a file
+/// copied in Explorer (only a file list on the clipboard) left Ctrl+V doing nothing, while the
+/// app could read the files itself. `TextEdit` ignores an empty paste.
+fn regular_paste_event(
+    text: Option<String>,
+    image: impl FnOnce() -> Option<egui::ColorImage>,
+) -> egui::Event {
+    match text {
+        Some(text) => egui::Event::Paste(text.replace("\r\n", "\n")),
+        None => image().map_or_else(
+            || egui::Event::Paste(String::new()),
+            |image| egui::Event::PasteImage(std::sync::Arc::new(image)),
+        ),
+    }
+}
+
+/// The event a failed asynchronous (Wayland) regular paste sends: an empty [`egui::Event::Paste`]
+/// when the clipboard simply holds no text (no offer, only other types such as a copied file
+/// list, or a stale offer of our own), as [`regular_paste_event`] does; nothing when the transfer
+/// itself failed (interrupted by a focus or window change, timed out, busy, …).
+fn regular_paste_failure_event(kind: clipboard_bridge::PasteErrorKind) -> Option<egui::Event> {
+    use clipboard_bridge::PasteErrorKind as K;
+    matches!(kind, K::Absent | K::NotOffered | K::StaleSelfSource)
+        .then(|| egui::Event::Paste(String::new()))
+}
+
 /// Winit sends special keys (backspace, delete, F1, …) as characters.
 /// Ignore those.
 /// We also ignore '\r', '\n', '\t'.
@@ -3775,6 +5114,59 @@ fn is_paste_command(modifiers: egui::Modifiers, keycode: egui::Key) -> bool {
     keycode == egui::Key::Paste
         || (modifiers.command_only() && keycode == egui::Key::V)
         || (cfg!(target_os = "windows") && modifiers.shift && keycode == egui::Key::Insert)
+}
+
+/// Whether a pointer move needs a repaint: always while a button is held (`bypass_gate`), else as the
+/// context's pointer-move gate answers.
+fn pointer_move_needs_repaint(
+    ctx: &egui::Context,
+    viewport_id: ViewportId,
+    bypass_gate: bool,
+    from: Option<egui::Pos2>,
+    to: egui::Pos2,
+) -> bool {
+    bypass_gate || ctx.pointer_move_needs_pass(viewport_id, from, to)
+}
+
+/// The mouse buttons held down: one bit per named button, and a count of the `Other` buttons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HeldMouseButtons {
+    named: u8,
+    other: u16,
+}
+
+impl HeldMouseButtons {
+    fn set(&mut self, button: winit::event::MouseButton, pressed: bool) {
+        use winit::event::MouseButton;
+        let bit = match button {
+            MouseButton::Left => 1,
+            MouseButton::Right => 1 << 1,
+            MouseButton::Middle => 1 << 2,
+            MouseButton::Back => 1 << 3,
+            MouseButton::Forward => 1 << 4,
+            MouseButton::Other(_) => {
+                self.other = if pressed {
+                    self.other.saturating_add(1)
+                } else {
+                    self.other.saturating_sub(1)
+                };
+                return;
+            }
+        };
+        if pressed {
+            self.named |= bit;
+        } else {
+            self.named &= !bit;
+        }
+    }
+
+    fn any(self) -> bool {
+        self.named != 0 || self.other != 0
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 fn translate_mouse_button(button: winit::event::MouseButton) -> Option<egui::PointerButton> {
@@ -3941,18 +5333,22 @@ fn latin_key(
 }
 
 /// The character of a key that types exactly one.
+// Unused where `latin_key` has no layout to read, except by the tests.
 #[cfg_attr(
-    not(any(
-        target_os = "macos",
-        all(
-            unix,
-            not(target_vendor = "apple"),
-            not(target_os = "android"),
-            not(target_os = "emscripten"),
-            not(target_os = "redox"),
-            any(feature = "x11", feature = "wayland")
-        )
-    )),
+    all(
+        not(test),
+        not(any(
+            target_os = "macos",
+            all(
+                unix,
+                not(target_vendor = "apple"),
+                not(target_os = "android"),
+                not(target_os = "emscripten"),
+                not(target_os = "redox"),
+                any(feature = "x11", feature = "wayland")
+            )
+        ))
+    ),
     expect(dead_code)
 )]
 fn key_char(key: &winit::keyboard::Key) -> Option<char> {
@@ -4100,7 +5496,7 @@ fn key_from_key_code(key: winit::keyboard::KeyCode) -> Option<egui::Key> {
         KeyCode::Escape => Key::Escape,
         KeyCode::Tab => Key::Tab,
         KeyCode::Backspace => Key::Backspace,
-        KeyCode::Enter | KeyCode::NumpadEnter => Key::Enter,
+        KeyCode::Enter => Key::Enter,
 
         KeyCode::Insert => Key::Insert,
         KeyCode::Delete => Key::Delete,
@@ -4116,7 +5512,7 @@ fn key_from_key_code(key: winit::keyboard::KeyCode) -> Option<egui::Key> {
         // KeyCode::Colon => Key::Colon, // NOTE: there is no physical colon key on an american keyboard
         KeyCode::Semicolon => Key::Semicolon,
         KeyCode::Backslash => Key::Backslash,
-        KeyCode::Slash | KeyCode::NumpadDivide => Key::Slash,
+        KeyCode::Slash => Key::Slash,
         KeyCode::BracketLeft => Key::OpenBracket,
         KeyCode::BracketRight => Key::CloseBracket,
         KeyCode::Backquote => Key::Backtick,
@@ -4125,20 +5521,40 @@ fn key_from_key_code(key: winit::keyboard::KeyCode) -> Option<egui::Key> {
         KeyCode::Cut => Key::Cut,
         KeyCode::Copy => Key::Copy,
         KeyCode::Paste => Key::Paste,
-        KeyCode::Minus | KeyCode::NumpadSubtract => Key::Minus,
-        KeyCode::NumpadAdd => Key::Plus,
+        KeyCode::Minus => Key::Minus,
         KeyCode::Equal => Key::Equals,
 
-        KeyCode::Digit0 | KeyCode::Numpad0 => Key::Num0,
-        KeyCode::Digit1 | KeyCode::Numpad1 => Key::Num1,
-        KeyCode::Digit2 | KeyCode::Numpad2 => Key::Num2,
-        KeyCode::Digit3 | KeyCode::Numpad3 => Key::Num3,
-        KeyCode::Digit4 | KeyCode::Numpad4 => Key::Num4,
-        KeyCode::Digit5 | KeyCode::Numpad5 => Key::Num5,
-        KeyCode::Digit6 | KeyCode::Numpad6 => Key::Num6,
-        KeyCode::Digit7 | KeyCode::Numpad7 => Key::Num7,
-        KeyCode::Digit8 | KeyCode::Numpad8 => Key::Num8,
-        KeyCode::Digit9 | KeyCode::Numpad9 => Key::Num9,
+        KeyCode::Digit0 => Key::Num0,
+        KeyCode::Digit1 => Key::Num1,
+        KeyCode::Digit2 => Key::Num2,
+        KeyCode::Digit3 => Key::Num3,
+        KeyCode::Digit4 => Key::Num4,
+        KeyCode::Digit5 => Key::Num5,
+        KeyCode::Digit6 => Key::Num6,
+        KeyCode::Digit7 => Key::Num7,
+        KeyCode::Digit8 => Key::Num8,
+        KeyCode::Digit9 => Key::Num9,
+
+        // Numpad keys keep their physical identity so apps can bind
+        // numpad-specific shortcuts (e.g. Pro Tools' Transport mode).
+        KeyCode::NumpadEnter => Key::NumpadEnter,
+        KeyCode::Numpad0 => Key::Numpad0,
+        KeyCode::Numpad1 => Key::Numpad1,
+        KeyCode::Numpad2 => Key::Numpad2,
+        KeyCode::Numpad3 => Key::Numpad3,
+        KeyCode::Numpad4 => Key::Numpad4,
+        KeyCode::Numpad5 => Key::Numpad5,
+        KeyCode::Numpad6 => Key::Numpad6,
+        KeyCode::Numpad7 => Key::Numpad7,
+        KeyCode::Numpad8 => Key::Numpad8,
+        KeyCode::Numpad9 => Key::Numpad9,
+        KeyCode::NumpadAdd => Key::NumpadAdd,
+        KeyCode::NumpadSubtract => Key::NumpadSubtract,
+        KeyCode::NumpadMultiply => Key::NumpadMultiply,
+        KeyCode::NumpadDivide => Key::NumpadDivide,
+        KeyCode::NumpadDecimal => Key::NumpadDecimal,
+        KeyCode::NumpadComma => Key::NumpadComma,
+        KeyCode::NumpadEqual => Key::NumpadEqual,
 
         KeyCode::KeyA => Key::A,
         KeyCode::KeyB => Key::B,
@@ -4261,6 +5677,40 @@ fn key_from_key_code(key: winit::keyboard::KeyCode) -> Option<egui::Key> {
             return None;
         }
     })
+}
+
+/// The key a physical code contributed to `Event::Key`'s "logical or physical"
+/// fallback before `Key::Numpad*` existed: a numpad key with an unrecognized
+/// logical identity fell back to its collapsed main-row logical (`Numpad1` →
+/// `Num1`, `NumpadEnter` → `Enter`), and the codes nothing mapped to
+/// (`NumpadDecimal`, `NumpadComma`, `NumpadEqual`) stayed unmapped — they get no
+/// new logical alias. `NumpadMultiply` is the exception: `*` has no egui `Key`,
+/// so it falls back to its physical identity like every other code, otherwise no
+/// `Event::Key` would ever fire for it; it is the one numpad key whose logical
+/// `key` is a `Key::Numpad*` variant. `physical_key` still reports the real
+/// `Numpad*` identity for consumers that opt into it.
+fn logical_fallback_key_from_key_code(key: winit::keyboard::KeyCode) -> Option<egui::Key> {
+    use egui::Key;
+    use winit::keyboard::KeyCode;
+
+    match key {
+        KeyCode::NumpadEnter => Some(Key::Enter),
+        KeyCode::NumpadDivide => Some(Key::Slash),
+        KeyCode::NumpadSubtract => Some(Key::Minus),
+        KeyCode::NumpadAdd => Some(Key::Plus),
+        KeyCode::Numpad0 => Some(Key::Num0),
+        KeyCode::Numpad1 => Some(Key::Num1),
+        KeyCode::Numpad2 => Some(Key::Num2),
+        KeyCode::Numpad3 => Some(Key::Num3),
+        KeyCode::Numpad4 => Some(Key::Num4),
+        KeyCode::Numpad5 => Some(Key::Num5),
+        KeyCode::Numpad6 => Some(Key::Num6),
+        KeyCode::Numpad7 => Some(Key::Num7),
+        KeyCode::Numpad8 => Some(Key::Num8),
+        KeyCode::Numpad9 => Some(Key::Num9),
+        KeyCode::NumpadDecimal | KeyCode::NumpadComma | KeyCode::NumpadEqual => None,
+        _ => key_from_key_code(key),
+    }
 }
 
 fn translate_cursor(cursor_icon: egui::CursorIcon) -> Option<winit::window::CursorIcon> {
@@ -4646,6 +6096,8 @@ fn to_winit_ime_purpose(purpose: egui::IMEPurpose) -> winit::window::ImePurpose 
 /// Build and intitlaize a window.
 ///
 /// Wrapper around `create_winit_window_builder` and `apply_viewport_builder_to_window`.
+/// The window gets no owner: [`ViewportBuilder::with_owner`] and [`ViewportBuilder::with_modal`]
+/// need the owner's window (see [`apply_owner_to_window_attributes`]).
 ///
 /// # Errors
 /// Possible causes of error include denied permission, incompatible system, and lack of memory.
@@ -4697,10 +6149,169 @@ pub fn apply_monitor_to_window_attributes(
     window_attributes
 }
 
+/// The window that owns a new window ([`ViewportBuilder::with_owner`]), on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerHandle {
+    window_id: winit::window::WindowId,
+    #[cfg(target_os = "windows")]
+    hwnd: isize,
+}
+
+impl OwnerHandle {
+    /// The handle of `owner`; `None` on platforms other than Windows, where windows have no
+    /// owner, and when `owner` has no Win32 handle (logged).
+    pub fn new(owner: &Window) -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+            match owner.window_handle().map(|handle| handle.as_raw()) {
+                Ok(RawWindowHandle::Win32(handle)) => Some(Self {
+                    window_id: owner.id(),
+                    hwnd: handle.hwnd.get(),
+                }),
+                Ok(handle) => {
+                    log::warn!(
+                        "The owner window has no Win32 handle ({handle:?}); creating the window without an owner"
+                    );
+                    None
+                }
+                Err(err) => {
+                    log::warn!(
+                        "No handle for the owner window ({err}); creating the window without an owner"
+                    );
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = owner;
+            None
+        }
+    }
+
+    /// The id of the owner window.
+    pub fn window_id(&self) -> winit::window::WindowId {
+        self.window_id
+    }
+}
+
+/// Apply [`ViewportBuilder::with_owner`] to freshly-built [`winit::window::WindowAttributes`].
+///
+/// `owner` is the window of the viewport the builder names as its owner; it owns the new window.
+/// A backend that can find the owner's window calls this beside
+/// [`apply_monitor_to_window_attributes`]; [`create_window`] has no owner's window, so it
+/// creates the window without one.
+pub fn apply_owner_to_window_attributes(
+    window_attributes: winit::window::WindowAttributes,
+    owner: Option<OwnerHandle>,
+) -> winit::window::WindowAttributes {
+    #[cfg(target_os = "windows")]
+    if let Some(owner) = owner {
+        use winit::platform::windows::WindowAttributesExtWindows as _;
+
+        return window_attributes.with_owner_window(owner.hwnd);
+    }
+    let _ = owner;
+    window_attributes
+}
+
+/// Keeps an owner window disabled while a modal window it owns is open
+/// ([`ViewportBuilder::with_modal`]), so the OS refuses input to the owner.
+///
+/// Dropping the last one for an owner enables it again. Drop it before the modal window is
+/// destroyed: Windows activates the owner only if it is enabled when its owned window goes away.
+pub struct DisabledOwner {
+    #[cfg(target_os = "windows")]
+    hwnd: isize,
+
+    /// Not `Send`: the count of modal windows keeping an owner disabled is per thread.
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl DisabledOwner {
+    /// Disables `owner` for a modal window created for `builder`; `None` when the builder isn't
+    /// modal.
+    pub fn new(builder: &ViewportBuilder, owner: OwnerHandle) -> Option<Self> {
+        if builder.modal != Some(true) {
+            return None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd = owner.hwnd;
+            if disabled_owner_count(hwnd, 1) == 1 {
+                enable_window(hwnd, false);
+            }
+            Some(Self {
+                hwnd,
+                _not_send: core::marker::PhantomData,
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = owner;
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DisabledOwner {
+    fn drop(&mut self) {
+        if disabled_owner_count(self.hwnd, -1) == 0 {
+            enable_window(self.hwnd, true);
+        }
+    }
+}
+
+/// Adds `change` to the number of open modal windows that keep `hwnd` disabled, and returns it.
+#[cfg(target_os = "windows")]
+fn disabled_owner_count(hwnd: isize, change: isize) -> isize {
+    use core::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static COUNTS: RefCell<HashMap<isize, isize>> = RefCell::new(HashMap::new());
+    }
+    COUNTS.with_borrow_mut(|counts| {
+        let count = counts.entry(hwnd).or_default();
+        *count += change;
+        let count = *count;
+        if count <= 0 {
+            counts.remove(&hwnd);
+        }
+        count
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn enable_window(hwnd: isize, enable: bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+
+    // SAFETY: EnableWindow takes any window handle; one that is no longer valid makes it fail.
+    #[expect(unsafe_code)]
+    unsafe {
+        EnableWindow(hwnd as _, i32::from(enable));
+    }
+}
+
 pub fn create_winit_window_attributes(
     egui_ctx: &egui::Context,
     viewport_builder: ViewportBuilder,
 ) -> winit::window::WindowAttributes {
+    create_winit_window_attributes_with_startup_notify(egui_ctx, viewport_builder, true)
+}
+
+/// Build native attributes, optionally consuming the launcher's startup activation token.
+/// Renderer helper windows and initially hidden windowless documents must not consume it.
+#[doc(hidden)]
+pub fn create_winit_window_attributes_with_startup_notify(
+    egui_ctx: &egui::Context,
+    viewport_builder: ViewportBuilder,
+    startup_notify: bool,
+) -> winit::window::WindowAttributes {
+    let _ = startup_notify;
     profiling::function_scope!();
 
     let ViewportBuilder {
@@ -4733,7 +6344,10 @@ pub fn create_winit_window_attributes(
 
         // Windows:
         drag_and_drop: _drag_and_drop,
-        taskbar: _taskbar,
+        taskbar: _taskbar, // and X11
+        tool_window: _tool_window,
+        owner: _, // handled in `apply_owner_to_window_attributes` (needs the owner's window)
+        modal: _, // handled with `DisabledOwner` (needs the owner's window)
 
         // wayland:
         app_id: _app_id,
@@ -4809,7 +6423,7 @@ pub fn create_winit_window_attributes(
                 .with_min_inner_size(LogicalSize::new(zoom_factor * size.x, zoom_factor * size.y));
         }
 
-        if let Some(size) = max_inner_size {
+        if let Some(size) = max_inner_size_limit(max_inner_size) {
             window_attributes = window_attributes
                 .with_max_inner_size(LogicalSize::new(zoom_factor * size.x, zoom_factor * size.y));
         }
@@ -4858,7 +6472,7 @@ pub fn create_winit_window_attributes(
     // spec: a token is single-use, and leaving it in the environment would
     // have every later window — and every child process — replay it.
     #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
-    {
+    if startup_notify {
         use winit::platform::startup_notify::{
             WindowAttributesExtStartupNotify as _, reset_activation_token_env,
         };
@@ -4874,7 +6488,16 @@ pub fn create_winit_window_attributes(
         }
     }
 
-    #[cfg(all(feature = "x11", target_os = "linux"))]
+    #[cfg(all(
+        feature = "x11",
+        any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )
+    ))]
     {
         use winit::platform::x11::WindowAttributesExtX11 as _;
         if let Some(window_type) = _window_type {
@@ -4899,6 +6522,9 @@ pub fn create_winit_window_attributes(
         if let Some(override_redirect) = _override_redirect {
             window_attributes = window_attributes.with_override_redirect(override_redirect);
         }
+        if let Some(show) = _taskbar {
+            window_attributes = window_attributes.with_skip_taskbar(!show);
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -4909,6 +6535,9 @@ pub fn create_winit_window_attributes(
         }
         if let Some(show) = _taskbar {
             window_attributes = window_attributes.with_skip_taskbar(!show);
+        }
+        if let Some(tool_window) = _tool_window {
+            window_attributes = window_attributes.with_tool_window(tool_window);
         }
 
         // don't request the undecorated-window drop shadow in fullscreen (#8399)
@@ -4983,11 +6612,13 @@ pub fn apply_viewport_builder_to_window(
                 pixels_per_point * size.y,
             )));
         }
-        if let Some(size) = builder.max_inner_size {
+        if let Some(size) = max_inner_size_limit(builder.max_inner_size) {
             window.set_max_inner_size(Some(PhysicalSize::new(
                 pixels_per_point * size.x,
                 pixels_per_point * size.y,
             )));
+        } else if builder.max_inner_size.is_some() {
+            window.set_max_inner_size(None::<PhysicalSize<u32>>);
         }
         if let Some(pos) = builder.position {
             let pos = PhysicalPosition::new(pixels_per_point * pos.x, pixels_per_point * pos.y);
@@ -5145,6 +6776,255 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paste_with_neither_text_nor_an_image_still_sends_a_paste() {
+        let event = regular_paste_event(None, || None);
+        assert!(matches!(event, egui::Event::Paste(text) if text.is_empty()));
+    }
+
+    #[test]
+    fn a_wayland_paste_without_text_still_sends_a_paste_but_a_failed_transfer_does_not() {
+        use clipboard_bridge::PasteErrorKind as K;
+        for kind in [K::Absent, K::NotOffered, K::StaleSelfSource] {
+            let event = regular_paste_failure_event(kind);
+            assert!(
+                matches!(&event, Some(egui::Event::Paste(text)) if text.is_empty()),
+                "{kind:?}: {event:?}"
+            );
+        }
+        for kind in [K::Interrupted, K::TimedOut, K::Busy, K::Disconnected] {
+            assert!(regular_paste_failure_event(kind).is_none(), "{kind:?}");
+        }
+    }
+
+    /// A 4x4 bitmap cursor.
+    fn cursor_image() -> egui::CustomCursorImage {
+        egui::CustomCursorImage {
+            rgba: vec![255; 4 * 4 * 4].into(),
+            size: [4, 4],
+            hotspot: [1, 1],
+        }
+    }
+
+    /// Asks for the cursor of `image`; a new cursor is the number of cursors made so far.
+    fn cursor_number(
+        cache: &mut Option<(egui::CustomCursorImage, usize)>,
+        made: &mut usize,
+        image: &egui::CustomCursorImage,
+    ) -> usize {
+        let cursor = cached_custom_cursor(cache, image, || {
+            *made += 1;
+            Ok::<_, ()>(*made)
+        });
+        cursor.expect("`create` never fails here")
+    }
+
+    #[test]
+    fn an_unchanged_bitmap_cursor_is_made_once() {
+        let (mut cache, mut made) = (None, 0);
+        let image = cursor_image();
+        assert_eq!(cursor_number(&mut cache, &mut made, &image), 1);
+        assert_eq!(cursor_number(&mut cache, &mut made, &image.clone()), 1);
+        assert_eq!(made, 1);
+    }
+
+    #[test]
+    fn a_bitmap_cursor_with_another_hotspot_or_size_is_made_again() {
+        let (mut cache, mut made) = (None, 0);
+        let mut image = cursor_image();
+        assert_eq!(cursor_number(&mut cache, &mut made, &image), 1);
+        image.hotspot = [1, 0];
+        assert_eq!(cursor_number(&mut cache, &mut made, &image), 2, "hotspot");
+        image.size = [2, 8];
+        assert_eq!(cursor_number(&mut cache, &mut made, &image), 3, "size");
+    }
+
+    #[test]
+    fn a_new_bitmap_never_reuses_the_cursor_of_a_dropped_one() {
+        let (mut cache, mut made) = (None, 0);
+        let first = cursor_image();
+        let bitmap = std::sync::Arc::downgrade(&first.rgba);
+        assert_eq!(cursor_number(&mut cache, &mut made, &first), 1);
+        drop(first);
+        assert!(
+            bitmap.upgrade().is_some(),
+            "the cache must keep the bitmap, or a new one can get its address"
+        );
+        assert_eq!(
+            cursor_number(&mut cache, &mut made, &cursor_image()),
+            2,
+            "equal pixels in a new bitmap"
+        );
+        assert!(
+            bitmap.upgrade().is_none(),
+            "the cache keeps only the last bitmap"
+        );
+    }
+
+    #[test]
+    fn a_bitmap_cursor_that_fails_empties_the_cache() {
+        let mut cache = Some((cursor_image(), 1));
+        assert_eq!(
+            cached_custom_cursor(&mut cache, &cursor_image(), || Err("invalid")),
+            Err("invalid")
+        );
+        assert!(cache.is_none());
+    }
+
+    /// winit keeps the platform attributes private; their `Debug` output names `skip_taskbar`.
+    #[cfg(any(
+        all(
+            feature = "x11",
+            any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            )
+        ),
+        target_os = "windows"
+    ))]
+    #[test]
+    fn with_taskbar_false_keeps_the_window_off_the_taskbar() {
+        let skips = |builder: ViewportBuilder| {
+            let attributes = create_winit_window_attributes_with_startup_notify(
+                &egui::Context::default(),
+                builder,
+                false,
+            );
+            let debug = format!("{attributes:?}");
+            match (
+                debug.contains("skip_taskbar: true"),
+                debug.contains("skip_taskbar: false"),
+            ) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => panic!("no single skip_taskbar field in {debug}"),
+            }
+        };
+        assert!(skips(ViewportBuilder::default().with_taskbar(false)));
+        assert!(!skips(ViewportBuilder::default().with_taskbar(true)));
+        assert!(!skips(ViewportBuilder::default()));
+    }
+
+    #[test]
+    fn a_paste_prefers_text_then_the_image() {
+        let image = || Some(egui::ColorImage::filled([1, 1], egui::Color32::RED));
+        let text = regular_paste_event(Some("a\r\nb".to_owned()), image);
+        assert!(matches!(text, egui::Event::Paste(text) if text == "a\nb"));
+        assert!(matches!(
+            regular_paste_event(None, image),
+            egui::Event::PasteImage(_)
+        ));
+    }
+
+    mod pointer_move_gate {
+        use super::*;
+
+        struct NoDisplay;
+
+        impl HasDisplayHandle for NoDisplay {
+            fn display_handle(
+                &self,
+            ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError>
+            {
+                Err(raw_window_handle::HandleError::Unavailable)
+            }
+        }
+
+        /// A `State` whose context has a gate that holds back every move.
+        fn gated_state() -> State {
+            let ctx = egui::Context::default();
+            ctx.set_pointer_move_gate(Some(std::sync::Arc::new(
+                |_: &egui::Context, _: ViewportId, _: Option<egui::Pos2>, _: egui::Pos2| false,
+            )));
+            let mut state = State::new(ctx, ViewportId::ROOT, &NoDisplay, Some(1.0), None, None);
+            state.pointer_pos_in_points = Some(egui::pos2(10.0, 10.0));
+            state
+        }
+
+        fn press(state: &mut State, button: winit::event::MouseButton, pressed: bool) {
+            let element = if pressed {
+                winit::event::ElementState::Pressed
+            } else {
+                winit::event::ElementState::Released
+            };
+            state.on_mouse_button_input(element, button);
+        }
+
+        fn cursor_move_repaints(state: &State) -> bool {
+            state.pointer_move_needs_repaint(Some(egui::pos2(10.0, 10.0)), egui::pos2(11.0, 10.0))
+        }
+
+        #[test]
+        fn a_move_with_no_button_held_follows_the_gate_on_both_paths() {
+            let state = gated_state();
+            assert!(!cursor_move_repaints(&state), "CursorMoved asks the gate");
+            assert!(
+                !state.mouse_motion_needs_repaint(),
+                "raw MouseMotion asks the gate too"
+            );
+        }
+
+        #[test]
+        fn a_drag_bypasses_the_gate_on_both_paths_without_touch_simulation() {
+            use winit::event::MouseButton;
+            let mut state = gated_state();
+            assert!(!state.simulate_touch_screen);
+            press(&mut state, MouseButton::Left, true);
+            assert!(cursor_move_repaints(&state), "CursorMoved while dragging");
+            assert!(
+                state.mouse_motion_needs_repaint(),
+                "raw MouseMotion while dragging"
+            );
+
+            // Two buttons held, one released: still a drag.
+            press(&mut state, MouseButton::Right, true);
+            press(&mut state, MouseButton::Left, false);
+            assert!(cursor_move_repaints(&state), "one of two buttons released");
+            press(&mut state, MouseButton::Right, false);
+            assert!(!cursor_move_repaints(&state), "every button released");
+
+            // The same for a button egui has no name for.
+            press(&mut state, MouseButton::Other(7), true);
+            assert!(state.mouse_motion_needs_repaint(), "an extra button held");
+            press(&mut state, MouseButton::Other(7), false);
+            assert!(
+                !state.mouse_motion_needs_repaint(),
+                "the extra button released"
+            );
+        }
+
+        #[test]
+        fn a_press_outside_the_window_still_counts_as_held() {
+            let mut state = gated_state();
+            state.pointer_pos_in_points = None;
+            press(&mut state, winit::event::MouseButton::Left, true);
+            state.pointer_pos_in_points = Some(egui::pos2(10.0, 10.0));
+            assert!(cursor_move_repaints(&state));
+        }
+
+        #[test]
+        fn without_a_gate_or_with_touch_simulation_every_move_repaints() {
+            let mut state = gated_state();
+            state.simulate_touch_screen = true;
+            assert!(cursor_move_repaints(&state));
+            assert!(state.mouse_motion_needs_repaint());
+
+            state.simulate_touch_screen = false;
+            state.egui_ctx.set_pointer_move_gate(None);
+            assert!(cursor_move_repaints(&state));
+            assert!(state.mouse_motion_needs_repaint());
+
+            state.pointer_pos_in_points = None;
+            assert!(
+                state.mouse_motion_needs_repaint(),
+                "motion with the pointer outside the window keeps its repaint"
+            );
+        }
+    }
 
     #[test]
     fn destroyed_window_resets_ime_cursor_purpose_and_allow_on_every_platform() {
@@ -5384,5 +7264,93 @@ mod tests {
         let enter_vk = windows_virtual_letter(Some(VK_RETURN));
         assert_eq!(letter_key(enter, enter_vk, false), Some(Key::Enter));
         assert_eq!(letter_key(enter, None, true), Some(Key::Enter));
+    }
+
+    #[test]
+    fn numpad_keys_keep_distinct_physical_keys() {
+        use egui::Key;
+        use winit::keyboard::KeyCode;
+
+        let numpad = [
+            (KeyCode::NumpadEnter, Key::NumpadEnter),
+            (KeyCode::Numpad0, Key::Numpad0),
+            (KeyCode::Numpad1, Key::Numpad1),
+            (KeyCode::Numpad2, Key::Numpad2),
+            (KeyCode::Numpad3, Key::Numpad3),
+            (KeyCode::Numpad4, Key::Numpad4),
+            (KeyCode::Numpad5, Key::Numpad5),
+            (KeyCode::Numpad6, Key::Numpad6),
+            (KeyCode::Numpad7, Key::Numpad7),
+            (KeyCode::Numpad8, Key::Numpad8),
+            (KeyCode::Numpad9, Key::Numpad9),
+            (KeyCode::NumpadAdd, Key::NumpadAdd),
+            (KeyCode::NumpadSubtract, Key::NumpadSubtract),
+            (KeyCode::NumpadMultiply, Key::NumpadMultiply),
+            (KeyCode::NumpadDivide, Key::NumpadDivide),
+            (KeyCode::NumpadDecimal, Key::NumpadDecimal),
+            (KeyCode::NumpadComma, Key::NumpadComma),
+            (KeyCode::NumpadEqual, Key::NumpadEqual),
+        ];
+        for (code, expected) in numpad {
+            assert_eq!(key_from_key_code(code), Some(expected), "physical {code:?}");
+        }
+
+        // Main-row keys still map to the shared logical variants.
+        assert_eq!(key_from_key_code(KeyCode::Enter), Some(Key::Enter));
+        assert_eq!(key_from_key_code(KeyCode::Digit0), Some(Key::Num0));
+        assert_eq!(key_from_key_code(KeyCode::Digit9), Some(Key::Num9));
+        assert_eq!(key_from_key_code(KeyCode::Minus), Some(Key::Minus));
+        assert_eq!(key_from_key_code(KeyCode::Slash), Some(Key::Slash));
+        assert_eq!(key_from_key_code(KeyCode::Equal), Some(Key::Equals));
+    }
+
+    #[test]
+    fn numpad_logical_fallback_keeps_pre_numpad_variants() {
+        use egui::Key;
+        use winit::keyboard::KeyCode;
+
+        // An unrecognized logical key with an identified numpad code emits the
+        // collapsed main-row logical it had before `Key::Numpad*` existed, while
+        // `physical_key` still reports the real numpad identity.
+        let collapsed = [
+            (KeyCode::NumpadEnter, Key::Enter, Key::NumpadEnter),
+            (KeyCode::Numpad0, Key::Num0, Key::Numpad0),
+            (KeyCode::Numpad1, Key::Num1, Key::Numpad1),
+            (KeyCode::Numpad9, Key::Num9, Key::Numpad9),
+            (KeyCode::NumpadDivide, Key::Slash, Key::NumpadDivide),
+            (KeyCode::NumpadSubtract, Key::Minus, Key::NumpadSubtract),
+            (KeyCode::NumpadAdd, Key::Plus, Key::NumpadAdd),
+        ];
+        for (code, logical, physical) in collapsed {
+            assert_eq!(
+                logical_fallback_key_from_key_code(code),
+                Some(logical),
+                "logical fallback {code:?}"
+            );
+            assert_eq!(key_from_key_code(code), Some(physical), "physical {code:?}");
+        }
+
+        // Codes that mapped to nothing stay unmapped — no invented logical alias.
+        for code in [
+            KeyCode::NumpadDecimal,
+            KeyCode::NumpadComma,
+            KeyCode::NumpadEqual,
+        ] {
+            assert_eq!(logical_fallback_key_from_key_code(code), None, "{code:?}");
+        }
+
+        // `NumpadMultiply` is the exception: `*` has no egui `Key`, so nothing
+        // would emit an `Event::Key` for it. Like every other unidentified code
+        // it falls back to its physical identity, on press and release.
+        assert_eq!(
+            logical_fallback_key_from_key_code(KeyCode::NumpadMultiply),
+            Some(Key::NumpadMultiply)
+        );
+
+        // Non-numpad codes still fall back to their (unchanged) physical identity.
+        assert_eq!(
+            logical_fallback_key_from_key_code(KeyCode::KeyC),
+            Some(Key::C)
+        );
     }
 }

@@ -152,7 +152,10 @@ tokio = "1.53"
 toml = { version = "1.1", default-features = false }
 type-map = "0.5.1"
 unicode_names2 = { version = "3.1", default-features = false }
-unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
+unicode-bidi = { version = "0.3.18", default-features = false, features = [
+  "hardcoded-data",
+  "std",
+] }
 unicode-general-category = "1.1"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["emoji"] }
 unicode-script = "0.5.8"
@@ -176,7 +179,7 @@ winit = { version = "0.30.13", default-features = false }
 # The Craft suite's reviewed immutable winit fork, including native lifecycle, clipboard,
 # IME and Latin-letter shortcut support.
 [patch.crates-io]
-winit = { git = "https://github.com/mocenigo/winit-mine.git", rev = "c8eea702240a0c43baba3a9f79a43da63132545c" }
+winit = { git = "https://github.com/mocenigo/winit-mine.git", rev = "fc45fecf8089e02d94182c18e81ac33436a8f1a7" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

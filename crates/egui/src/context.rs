@@ -396,6 +396,14 @@ impl ViewportRepaintInfo {
     }
 }
 
+/// Decides whether a pointer move needs a pass: called with the context, the viewport, the last pointer position (if
+/// any) and the new one, in points. See [`Context::set_pointer_move_gate`].
+pub type PointerMoveGate =
+    Arc<dyn Fn(&Context, ViewportId, Option<Pos2>, Pos2) -> bool + Send + Sync>;
+
+/// Publishes text selected for Cut from the given viewport. Returns whether publication succeeded.
+pub type TextCutPublisher = Arc<dyn Fn(ViewportId, &str) -> bool + Send + Sync>;
+
 // ----------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -442,6 +450,17 @@ struct ContextImpl {
     paint_stats: PaintStats,
 
     request_repaint_callback: Option<Box<dyn Fn(RequestRepaintInfo) + Send + Sync>>,
+
+    /// Asked by an integration whether a pointer move needs a pass ([`Context::set_pointer_move_gate`]).
+    pointer_move_gate: Option<PointerMoveGate>,
+    text_cut_publisher: Option<TextCutPublisher>,
+
+    /// A move of a window runs no pass by itself ([`Context::set_window_move_needs_pass`]).
+    window_move_skips_pass: bool,
+
+    /// A pass whose only input was pointer moves leaves its follow-up repaint to the gate: the viewport and the
+    /// pointer's place before and after the moves. [`Context::begin_pass`] asks the gate once the context is unlocked.
+    pending_move_check: Option<(ViewportId, Option<Pos2>, Pos2)>,
     repaint_observer: Option<Box<dyn Fn(RequestRepaintInfo) + Send + Sync>>,
 
     viewport_parents: ViewportIdMap<ViewportId>,
@@ -502,6 +521,7 @@ impl ContextImpl {
 
         self.memory.begin_pass(&new_raw_input, &all_viewport_ids);
 
+        let pointer_before = viewport.input.pointer.latest_pos();
         viewport.input = core::mem::take(&mut viewport.input).begin_pass(
             new_raw_input,
             viewport.repaint.requested_immediate_repaint_prev_pass(),
@@ -601,7 +621,29 @@ impl ContextImpl {
         self.update_fonts_mut();
 
         if let Some(delay) = repaint_after {
-            self.request_repaint_after(delay, viewport_id, RepaintCause::new());
+            // With a pointer-move gate, a pass whose only input was pointer moves with no button held asks the gate
+            // whether the moves change anything before it asks for a follow-up pass.
+            let moved_to = self.pointer_move_gate.as_ref().and_then(|_| {
+                let viewport = self.viewports.get(&viewport_id)?;
+                let input = &viewport.input;
+                let only_moves = delay.is_zero()
+                    && !input.events.is_empty()
+                    && input.events.iter().all(|event| {
+                        matches!(
+                            event,
+                            crate::Event::PointerMoved(_) | crate::Event::MouseMoved(_)
+                        )
+                    })
+                    && !input.pointer.any_down()
+                    && input.raw.hovered_files.is_empty()
+                    && input.raw.dropped_files.is_empty()
+                    && input.smooth_scroll_delta() == Vec2::ZERO;
+                only_moves.then(|| input.pointer.latest_pos()).flatten()
+            });
+            match moved_to {
+                Some(to) => self.pending_move_check = Some((viewport_id, pointer_before, to)),
+                None => self.request_repaint_after(delay, viewport_id, RepaintCause::new()),
+            }
         }
     }
 
@@ -1141,25 +1183,35 @@ impl Context {
 
             self.begin_pass(new_input.take());
             run_ui(self);
-            output.append(self.end_pass());
+            let mut pass = self.end_pass();
+            let textures_delta = core::mem::take(&mut pass.textures_delta);
+            output.append(pass);
             debug_assert!(
                 0 < output.platform_output.num_completed_passes,
                 "Completed passes was lower than 0, was {}",
                 output.platform_output.num_completed_passes
             );
 
-            if !output.platform_output.requested_discard() {
-                break; // no need for another pass
-            }
-
-            if max_passes <= output.platform_output.num_completed_passes {
+            let last = if !output.platform_output.requested_discard() {
+                true // no need for another pass
+            } else if max_passes <= output.platform_output.num_completed_passes {
                 log::debug!(
                     "Ignoring call request_discard, because max_passes={max_passes}. Requested from {:?}",
                     output.platform_output.request_discard_reasons
                 );
+                true
+            } else {
+                false
+            };
 
+            if last {
+                output.textures_delta.append(textures_delta);
                 break;
             }
+            // The run's output reaches the renderer only after its last pass, but a viewport shown in the next pass
+            // is painted during it, by the renderer the textures share. The delta goes back to the texture manager,
+            // so the next take, that viewport's or the last pass's, carries it ahead of the changes made since.
+            self.tex_manager().write().restore(textures_delta);
         }
 
         self.write(|ctx| {
@@ -1189,6 +1241,16 @@ impl Context {
     /// idle time, ordinary empty preedit, or generic Enabled/Disabled as a substitute.
     pub fn request_ime_reset(&self, viewport_id: ViewportId) -> Option<crate::ImeResetId> {
         self.memory_mut(|memory| memory.request_ime_reset(viewport_id))
+    }
+
+    /// The reset request the next IME output of this viewport will carry: the latest
+    /// [`Self::request_ime_reset`] not yet published, if any.
+    ///
+    /// At the end of the pass it replaces the output's own [`crate::output::IMEOutput::reset_request`].
+    /// Code that writes or inspects the IME output after the app's ui ran (an end-of-pass hook)
+    /// reads the app's request here.
+    pub fn pending_ime_reset(&self, viewport_id: ViewportId) -> Option<crate::ImeResetId> {
+        self.memory(|memory| memory.pending_ime_reset(viewport_id))
     }
 
     /// Run app logic without showing any ui.
@@ -1282,6 +1344,12 @@ impl Context {
         plugins.on_input(self, &mut new_input);
 
         self.write(|ctx| ctx.begin_pass(new_input));
+        // Outside the lock: the gate reads the context.
+        if let Some((viewport, from, to)) = self.write(|ctx| ctx.pending_move_check.take())
+            && self.pointer_move_needs_pass(viewport, from, to)
+        {
+            self.request_repaint_of(viewport);
+        }
     }
 }
 
@@ -2076,6 +2144,22 @@ impl Context {
         self.send_cmd(crate::OutputCommand::CopyText(text));
     }
 
+    /// Sets the publisher that [`crate::TextEdit`] uses to publish a nonempty selection from a regular text field on Cut.
+    /// A failed publication keeps the selection. With `None`, [`crate::TextEdit`] sends a clipboard output command.
+    pub fn set_text_cut_publisher(&self, publisher: Option<TextCutPublisher>) {
+        self.write(|ctx| ctx.text_cut_publisher = publisher);
+    }
+
+    pub(crate) fn publish_text_cut(&self, text: &str) -> bool {
+        let publisher = self.read(|ctx| ctx.text_cut_publisher.clone());
+        if let Some(publisher) = publisher {
+            publisher(self.viewport_id(), text)
+        } else {
+            self.copy_text(text.to_owned());
+            true
+        }
+    }
+
     /// Copy the given image to the system clipboard.
     ///
     /// Note that in web applications, the clipboard is only accessible in secure contexts (e.g.,
@@ -2351,6 +2435,87 @@ impl Context {
     ) {
         let callback = Box::new(callback);
         self.write(|ctx| ctx.request_repaint_callback = Some(callback));
+    }
+
+    /// For integrations and apps: decides whether a pointer move with no button held needs a pass.
+    ///
+    /// An integration that supports it (egui-winit) asks [`Self::pointer_move_needs_pass`] for every such move and
+    /// requests no repaint when the gate answers `false`. The move is still part of the input, so the next pass sees
+    /// the latest position. The gate is called outside any lock of the context, with the viewport, the last position
+    /// and the new one in points.
+    ///
+    /// With no gate (the default) every move needs a pass, as before. `None` removes the gate.
+    pub fn set_pointer_move_gate(&self, gate: Option<PointerMoveGate>) {
+        self.write(|ctx| ctx.pointer_move_gate = gate);
+    }
+
+    /// For integrations and apps: whether a move of a window, with its size unchanged, needs a pass.
+    ///
+    /// An integration that supports it (egui-winit) requests no repaint for a window move when this is `false`. The
+    /// window's new place is still part of the input ([`crate::ViewportInfo::outer_rect`]), so the next pass sees it.
+    /// Turn it off when nothing the app shows depends on where its windows are between passes: a pass per move is
+    /// then wasted work, and on Windows it slows the system's move loop, so a dragged window trails the pointer.
+    ///
+    /// `true` by default, as before.
+    pub fn set_window_move_needs_pass(&self, needs_pass: bool) {
+        self.write(|ctx| ctx.window_move_skips_pass = !needs_pass);
+    }
+
+    /// Whether a move of a window needs a pass, as set with [`Self::set_window_move_needs_pass`].
+    pub fn window_move_needs_pass(&self) -> bool {
+        self.read(|ctx| !ctx.window_move_skips_pass)
+    }
+
+    /// Whether a pointer move from `from` to `to` in `viewport`, with no button held, needs a pass: the answer of the
+    /// gate set with [`Self::set_pointer_move_gate`], else `true`.
+    pub fn pointer_move_needs_pass(
+        &self,
+        viewport: ViewportId,
+        from: Option<Pos2>,
+        to: Pos2,
+    ) -> bool {
+        let gate = self.read(|ctx| ctx.pointer_move_gate.clone());
+        gate.is_none_or(|gate| gate(self, viewport, from, to))
+    }
+
+    /// The widgets at `pos` in `viewport`, as the last finished pass of the viewport placed them: the ids of every
+    /// widget that contains `pos` (back to front), and of the widget a click and a drag starting there would reach.
+    /// The same hit test a pass runs at the pointer. `None` before the viewport's first pass.
+    ///
+    /// A [pointer-move gate](Self::set_pointer_move_gate) can compare the answers for the last and the new position:
+    /// equal answers mean egui's hover state does not change.
+    pub fn widgets_at(
+        &self,
+        viewport: ViewportId,
+        pos: Pos2,
+    ) -> Option<(Vec<Id>, Option<Id>, Option<Id>)> {
+        self.read(|ctx| {
+            let state = ctx.viewports.get(&viewport)?;
+            let areas = ctx.memory.areas_of(viewport)?;
+            let mut layers: Vec<LayerId> = state
+                .prev_pass
+                .widgets
+                .layer_ids()
+                .filter(|layer_id| areas.is_interactable(*layer_id))
+                .collect();
+            layers.sort_by(|&a, &b| areas.compare_order(a, b));
+            let radius = ctx.memory.options.style().interaction.interact_radius;
+            let hits = crate::hit_test::hit_test(
+                &state.prev_pass.widgets,
+                &layers,
+                &ctx.memory.to_global,
+                pos,
+                radius,
+            );
+            Some((
+                hits.contains_pointer
+                    .iter()
+                    .map(|widget| widget.id)
+                    .collect(),
+                hits.click.map(|widget| widget.id),
+                hits.drag.map(|widget| widget.id),
+            ))
+        })
     }
 
     /// For integrations: this observer will be called for every repaint request,
@@ -3254,7 +3419,8 @@ impl ContextImpl {
 
         viewport.repaint.cumulative_pass_nr += 1;
 
-        self.memory.end_pass(&viewport.this_pass.used_ids);
+        self.memory
+            .end_pass(&viewport.this_pass.used_ids, &viewport.this_pass.widgets);
 
         if let Some(fonts) = self.fonts.as_mut() {
             let tex_mngr = &mut self.tex_manager.0.write();
@@ -4453,17 +4619,12 @@ impl Context {
                     let from = PassMark::at(&mark.shapes, layer);
                     Some((
                         layer,
-                        graphics
-                            .get(layer)?
-                            .all_entries()
-                            .skip(from)
-                            // An empty shape paints nothing: a slot no one filled, or an invisible painter's add.
-                            .filter(|shape| !matches!(shape.shape, epaint::Shape::Noop))
-                            .cloned()
-                            .collect(),
+                        crate::pass_records::collect_shapes(
+                            graphics.get(layer)?.all_entries().skip(from),
+                        ),
                     ))
                 })
-                .filter(|(_, shapes): &(LayerId, Vec<ClippedShape>)| !shapes.is_empty())
+                .filter(|(_, shapes)| !shapes.is_empty())
                 .collect();
             shapes.sort_by_key(|(layer, _)| by_layer(layer));
             let this_pass = &viewport.this_pass.widgets;
@@ -4489,22 +4650,16 @@ impl Context {
                         nodes.push((*id, node.clone()));
                     }
                 }
-                for id in widgets
-                    .iter()
-                    .map(|widget| widget.id)
-                    .chain(nodes.iter().map(|(id, _)| *id))
-                {
+                for id in core::iter::chain(
+                    widgets.iter().map(|widget| widget.id),
+                    nodes.iter().map(|(id, _)| *id),
+                ) {
                     if let Some(parent) = state.parent_map.get(&id) {
                         parents.push((id, *parent));
                     }
                 }
             }
-            crate::PassRecords {
-                shapes,
-                widgets,
-                nodes,
-                parents,
-            }
+            crate::PassRecords::new(shapes, widgets, nodes, parents)
         })
     }
 
@@ -4518,16 +4673,23 @@ impl Context {
             "a paint callback is replayed where it was made"
         );
         let same = shift.is_none();
+        let retain_paint = same && !records.paints_callback();
         self.write(|ctx| {
             let viewport = ctx.viewport();
             for (layer, shapes) in &records.shapes {
                 let list = viewport.graphics.entry(*layer);
-                for shape in shapes {
-                    if same {
-                        list.add(shape.clip_rect, shape.shape.clone());
-                    } else {
-                        let moved = shift.shape(shape);
-                        list.add(moved.clip_rect, moved.shape);
+                if retain_paint {
+                    list.add(
+                        Rect::EVERYTHING,
+                        epaint::Shape::PaintChunk(Arc::clone(shapes)),
+                    );
+                } else {
+                    for shape in shapes.iter() {
+                        list.add_clipped(if same {
+                            shape.clone()
+                        } else {
+                            shift.shape(shape)
+                        });
                     }
                 }
             }
@@ -4990,23 +5152,36 @@ impl Context {
         &self,
         new_viewport_id: ViewportId,
         builder: ViewportBuilder,
-        mut viewport_ui_cb: impl FnMut(&mut Ui, ViewportClass) -> T,
+        viewport_ui_cb: impl FnMut(&mut Ui, ViewportClass) -> T,
     ) -> T {
+        self.try_show_viewport_immediate(new_viewport_id, builder, viewport_ui_cb)
+            .expect("egui backend is implemented incorrectly - the user callback was never called")
+    }
+
+    /// Like [`Self::show_viewport_immediate`], but returns `None` when the backend cannot
+    /// run the viewport callback, for example if native window or surface creation fails.
+    /// A native app that can recover from a failed document open should use this entry point.
+    pub fn try_show_viewport_immediate<T>(
+        &self,
+        new_viewport_id: ViewportId,
+        builder: ViewportBuilder,
+        mut viewport_ui_cb: impl FnMut(&mut Ui, ViewportClass) -> T,
+    ) -> Option<T> {
         profiling::function_scope!();
 
         if self.embed_viewports() {
-            return self.show_embedded_viewport(new_viewport_id, builder, |ui| {
+            return Some(self.show_embedded_viewport(new_viewport_id, builder, |ui| {
                 viewport_ui_cb(ui, ViewportClass::EmbeddedWindow)
-            });
+            }));
         }
 
         IMMEDIATE_VIEWPORT_RENDERER.with(|immediate_viewport_renderer| {
             let immediate_viewport_renderer = immediate_viewport_renderer.borrow();
             let Some(immediate_viewport_renderer) = immediate_viewport_renderer.as_ref() else {
                 // This egui backend does not support multiple viewports.
-                return self.show_embedded_viewport(new_viewport_id, builder, |ui| {
+                return Some(self.show_embedded_viewport(new_viewport_id, builder, |ui| {
                     viewport_ui_cb(ui, ViewportClass::EmbeddedWindow)
-                });
+                }));
             };
 
             let ids = self.write(|ctx| {
@@ -5038,9 +5213,7 @@ impl Context {
                 immediate_viewport_renderer(self, viewport);
             }
 
-            out.expect(
-                "egui backend is implemented incorrectly - the user callback was never called",
-            )
+            out
         })
     }
 
@@ -6070,5 +6243,95 @@ mod test {
             );
             output.drop_without_applying_deltas();
         }
+    }
+}
+
+#[cfg(test)]
+mod pointer_move_gate_tests {
+    use super::{Arc, Context, Pos2, ViewportId};
+    use crate::pos2;
+
+    #[test]
+    fn a_move_needs_a_pass_unless_the_gate_says_otherwise() {
+        let ctx = Context::default();
+        let (from, to) = (Some(pos2(1.0, 1.0)), pos2(2.0, 1.0));
+        assert!(
+            ctx.pointer_move_needs_pass(ViewportId::ROOT, from, to),
+            "without a gate every move needs a pass"
+        );
+
+        // A gate that lets only moves past x = 10 through.
+        ctx.set_pointer_move_gate(Some(Arc::new(
+            |_: &Context, _: ViewportId, _: Option<Pos2>, to: Pos2| to.x > 10.0,
+        )));
+        assert!(
+            !ctx.pointer_move_needs_pass(ViewportId::ROOT, from, to),
+            "the gate holds a move back"
+        );
+        assert!(
+            ctx.pointer_move_needs_pass(ViewportId::ROOT, from, pos2(11.0, 1.0)),
+            "the gate lets a move through"
+        );
+
+        ctx.set_pointer_move_gate(None);
+        assert!(
+            ctx.pointer_move_needs_pass(ViewportId::ROOT, from, to),
+            "a removed gate leaves every move a pass"
+        );
+    }
+
+    #[test]
+    fn widgets_at_answers_from_the_last_pass() {
+        let ctx = Context::default();
+        let mut button = None;
+        let mut output = ctx.run_ui(crate::RawInput::default(), |ui| {
+            button = Some(ui.button("Press").rect);
+        });
+        output.textures_delta.clear();
+        let rect = button.expect("the button was shown");
+        let on = ctx
+            .widgets_at(ViewportId::ROOT, rect.center())
+            .expect("the pass ran");
+        assert!(on.1.is_some(), "a click on the button reaches a widget");
+        assert!(!on.0.is_empty(), "the button contains the point");
+        let off = ctx
+            .widgets_at(
+                ViewportId::ROOT,
+                rect.right_bottom() + crate::vec2(200.0, 200.0),
+            )
+            .expect("the pass ran");
+        assert_ne!(on, off, "a point off the button has other widgets under it");
+    }
+
+    #[test]
+    fn a_pass_of_pointer_moves_asks_the_gate_for_its_follow_up() {
+        let follow_up = |gate_says: bool| {
+            let ctx = Context::default();
+            ctx.set_pointer_move_gate(Some(Arc::new(
+                move |_: &Context, _: ViewportId, _: Option<Pos2>, _: Pos2| gate_says,
+            )));
+            let pass = |at: Pos2| {
+                let input = crate::RawInput {
+                    events: vec![crate::Event::PointerMoved(at)],
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |_| {});
+                output.textures_delta.clear();
+            };
+            for _ in 0..4 {
+                let mut output = ctx.run_ui(crate::RawInput::default(), |_| {});
+                output.textures_delta.clear();
+            }
+            pass(pos2(10.0, 10.0));
+            pass(pos2(20.0, 10.0));
+            let causes = ctx.repaint_causes();
+            (ctx.has_requested_repaint(), causes)
+        };
+        let (held, causes) = follow_up(false);
+        assert!(
+            !held,
+            "moves the gate holds back ask for no follow-up pass: {causes:?}"
+        );
+        assert!(follow_up(true).0, "moves the gate lets through ask for one");
     }
 }

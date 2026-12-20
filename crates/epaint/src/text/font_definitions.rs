@@ -6,9 +6,9 @@ use crate::text::{FontData, FontFamily, font_provider::FontProvider};
 use crate::text::FontTweak;
 
 #[cfg(feature = "default_fonts")]
-use epaint_default_fonts::{EGUI_ICONS, HACK_REGULAR, UBUNTU_LIGHT};
+use epaint_default_fonts::{egui_icons, hack_regular, ubuntu_light};
 #[cfg(feature = "monochrome_emoji_fonts")]
-use epaint_default_fonts::{EMOJI_ICON, NOTO_EMOJI_REGULAR};
+use epaint_default_fonts::{emoji_icon, noto_emoji_regular};
 
 /// Describes a set of pre-configured fonts.
 ///
@@ -126,18 +126,18 @@ impl Default for FontDefinitions {
 
         font_data.insert(
             "Hack".to_owned(),
-            Arc::new(FontData::from_static(HACK_REGULAR)),
+            Arc::new(FontData::from_static(hack_regular())),
         );
 
         font_data.insert(
             "Ubuntu-Light".to_owned(),
-            Arc::new(FontData::from_static(UBUNTU_LIGHT)),
+            Arc::new(FontData::from_static(ubuntu_light())),
         );
 
         // The handful of icons in `egui::special_emojis`, which no platform font has:
         font_data.insert(
             "egui-icons".to_owned(),
-            Arc::new(FontData::from_static(EGUI_ICONS).tweak(FontTweak {
+            Arc::new(FontData::from_static(egui_icons()).tweak(FontTweak {
                 scale: 0.90, // Make smaller
                 ..Default::default()
             })),
@@ -148,16 +148,18 @@ impl Default for FontDefinitions {
             // Some good looking emojis:
             font_data.insert(
                 "NotoEmoji-Regular".to_owned(),
-                Arc::new(FontData::from_static(NOTO_EMOJI_REGULAR).tweak(FontTweak {
-                    scale: 0.81, // Make smaller
-                    ..Default::default()
-                })),
+                Arc::new(
+                    FontData::from_static(noto_emoji_regular()).tweak(FontTweak {
+                        scale: 0.81, // Make smaller
+                        ..Default::default()
+                    }),
+                ),
             );
 
             // Bigger emojis, and more. <http://jslegers.github.io/emoji-icon-font/>:
             font_data.insert(
                 "emoji-icon-font".to_owned(),
-                Arc::new(FontData::from_static(EMOJI_ICON).tweak(FontTweak {
+                Arc::new(FontData::from_static(emoji_icon()).tweak(FontTweak {
                     scale: 0.90, // Make smaller
                     ..Default::default()
                 })),

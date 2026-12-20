@@ -1,10 +1,11 @@
 //! Records of one part of a pass ([`crate::Context::pass_records_since`]), which a later pass adds again in place of
 //! running that part ([`crate::Context::replay_pass_records`]).
 
+use alloc::sync::Arc;
 use core::fmt;
 
 use crate::{Id, LayerId, WidgetRect};
-use emath::{Pos2, Rect, Vec2};
+use emath::{Pos2, Rect, TSTransform, Vec2};
 use epaint::{ClippedShape, Shape};
 
 /// Where the current pass's shapes, widget rects and AccessKit nodes stand ([`crate::Context::pass_mark`]). It is
@@ -12,6 +13,7 @@ use epaint::{ClippedShape, Shape};
 #[derive(Clone, Debug, Default)]
 pub struct PassMark {
     pub(crate) shapes: Vec<(LayerId, usize)>,
+
     /// How many widget placements the pass had made ([`crate::WidgetRects::placed_since`]).
     pub(crate) widgets: u64,
     pub(crate) nodes: usize,
@@ -30,14 +32,34 @@ impl PassMark {
 /// The shapes, widget rects and AccessKit nodes one part of a pass added, each as it stood at the end of that part.
 #[derive(Clone, Default)]
 pub struct PassRecords {
-    pub(crate) shapes: Vec<(LayerId, Vec<ClippedShape>)>,
+    pub(crate) shapes: Vec<(LayerId, Arc<[ClippedShape]>)>,
     pub(crate) widgets: Vec<WidgetRect>,
     pub(crate) nodes: Vec<(Id, accesskit::Node)>,
+
     /// The AccessKit parent of each widget and node that has one.
     pub(crate) parents: Vec<(Id, Id)>,
+    callbacks: bool,
 }
 
 impl PassRecords {
+    pub(crate) fn new(
+        shapes: Vec<(LayerId, Arc<[ClippedShape]>)>,
+        widgets: Vec<WidgetRect>,
+        nodes: Vec<(Id, accesskit::Node)>,
+        parents: Vec<(Id, Id)>,
+    ) -> Self {
+        let callbacks = shapes
+            .iter()
+            .any(|(_, shapes)| shapes.iter().any(|clipped| has_callback(&clipped.shape)));
+        Self {
+            shapes,
+            widgets,
+            nodes,
+            parents,
+            callbacks,
+        }
+    }
+
     /// The records as a replay at the place `shift` names adds them ([`crate::Context::replay_pass_records`]).
     #[must_use]
     pub fn shifted(&self, shift: &RecordShift) -> Self {
@@ -66,15 +88,16 @@ impl PassRecords {
                 .map(|(id, node)| (*id, shift.node(node)))
                 .collect(),
             parents: self.parents.clone(),
+            callbacks: self.callbacks,
         }
     }
 
     /// The layers the part painted on or placed widgets on.
     pub fn layers(&self) -> impl Iterator<Item = LayerId> + '_ {
-        self.shapes
-            .iter()
-            .map(|(layer, _)| *layer)
-            .chain(self.widgets.iter().map(|widget| widget.layer_id))
+        core::iter::chain(
+            self.shapes.iter().map(|(layer, _)| *layer),
+            self.widgets.iter().map(|widget| widget.layer_id),
+        )
     }
 
     /// The widget rects, in the order they were added.
@@ -86,9 +109,7 @@ impl PassRecords {
     /// ([`Self::first_difference`]), and it may paint at the place it was made for, so a replay adds it there only
     /// ([`RecordShift`]).
     pub fn paints_callback(&self) -> bool {
-        self.shapes
-            .iter()
-            .any(|(_, shapes)| shapes.iter().any(|shape| has_callback(&shape.shape)))
+        self.callbacks
     }
 
     /// The first record in which `self` and `other` differ, in the order shapes (layer by layer), widget rects,
@@ -126,7 +147,7 @@ impl PassRecords {
                 right: right.map(|(layer, _)| *layer),
             });
         }
-        for ((layer, left), (_, right)) in self.shapes.iter().zip(&other.shapes) {
+        for ((layer, left), (_, right)) in core::iter::zip(&self.shapes, &other.shapes) {
             if let Some((index, left, right)) = first_unequal(left, right, |a, b| {
                 near::clipped_shape(a, b, tolerance) == *b
             }) {
@@ -225,7 +246,14 @@ impl RecordShift {
         let mut moved = shape.clone();
         moved.clip_rect = self.clip(shape.clip_rect);
         if self.offset != Vec2::ZERO {
-            moved.shape.translate(self.offset);
+            if moved.transform_after_tessellation == TSTransform::IDENTITY {
+                moved.shape.translate(self.offset);
+            } else {
+                // A move is in screen space, after the retained shape's pixel
+                // rounding and transform, not scaled in its local coordinates.
+                moved.transform_after_tessellation =
+                    TSTransform::from_translation(self.offset) * moved.transform_after_tessellation;
+            }
         }
         moved
     }
@@ -356,9 +384,7 @@ fn first_unequal<'a, T>(
     right: &'a [T],
     same: impl Fn(&T, &T) -> bool,
 ) -> Option<(usize, Option<&'a T>, Option<&'a T>)> {
-    let index = left
-        .iter()
-        .zip(right)
+    let index = core::iter::zip(left, right)
         .position(|(a, b)| !same(a, b))
         .or_else(|| (left.len() != right.len()).then(|| left.len().min(right.len())))?;
     Some((index, left.get(index), right.get(index)))
@@ -369,8 +395,48 @@ fn has_callback(shape: &Shape) -> bool {
     match shape {
         Shape::Callback(_) => true,
         Shape::Vec(shapes) => shapes.iter().any(has_callback),
+        Shape::PaintChunk(shapes) => shapes.iter().any(|clipped| has_callback(&clipped.shape)),
         _ => false,
     }
+}
+
+/// Canonical flat records let a parent capture a mixture of real paint and child
+/// replays without nesting chunks or changing the replay audit's shape indices.
+pub(crate) fn collect_shapes<'a>(
+    shapes: impl Iterator<Item = &'a ClippedShape>,
+) -> Arc<[ClippedShape]> {
+    fn append(
+        clipped: &ClippedShape,
+        clip: Rect,
+        transform: TSTransform,
+        out: &mut Vec<ClippedShape>,
+    ) {
+        let clip = clip.intersect(transform * clipped.clip_rect);
+        let transform = transform * clipped.transform_after_tessellation;
+        match &clipped.shape {
+            Shape::Noop => {}
+            Shape::PaintChunk(children) => {
+                for child in children.iter() {
+                    append(child, clip, transform, out);
+                }
+            }
+            shape => out.push(ClippedShape {
+                clip_rect: clip,
+                shape: shape.clone(),
+                transform_after_tessellation: transform,
+            }),
+        }
+    }
+    let mut records = Vec::new();
+    for clipped in shapes {
+        append(
+            clipped,
+            Rect::EVERYTHING,
+            TSTransform::IDENTITY,
+            &mut records,
+        );
+    }
+    records.into()
 }
 
 /// Records with their geometry taken from another record where the two lie within a tolerance: a record that `==`
@@ -404,7 +470,7 @@ mod near {
     /// `a`, each item taken from `b`'s item by `near`, when both hold as many.
     fn list<T: Clone>(a: &[T], b: &[T], near: impl Fn(&T, &T) -> T) -> Vec<T> {
         if a.len() == b.len() {
-            a.iter().zip(b).map(|(a, b)| near(a, b)).collect()
+            core::iter::zip(a, b).map(|(a, b)| near(a, b)).collect()
         } else {
             a.to_vec()
         }
@@ -425,6 +491,9 @@ mod near {
     fn shape(a: &Shape, b: &Shape, tolerance: f32) -> Shape {
         let t = tolerance;
         match (a, b) {
+            (Shape::PaintChunk(a), Shape::PaintChunk(b)) => {
+                Shape::PaintChunk(list(a, b, |a, b| clipped_shape(a, b, t)).into())
+            }
             (Shape::Vec(a), Shape::Vec(b)) => Shape::Vec(list(a, b, |a, b| shape(a, b, t))),
             (Shape::Circle(a), Shape::Circle(b)) => {
                 let mut near = *a;

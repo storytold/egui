@@ -14,6 +14,12 @@ pub fn adjust_colors(
     match shape {
         Shape::Noop => {}
 
+        Shape::PaintChunk(shapes) => {
+            for clipped in Arc::make_mut(shapes) {
+                adjust_colors(&mut clipped.shape, adjust_color);
+            }
+        }
+
         Shape::Vec(shapes) => {
             for shape in shapes {
                 adjust_colors(shape, adjust_color);

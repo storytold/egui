@@ -180,10 +180,14 @@ pub struct Popup<'a> {
     /// Default width passed to the Area
     width: Option<f32>,
     sizing_pass: bool,
+    max_height_from_constrain: bool,
     sense: Sense,
     interactable: bool,
     swallow_outside_press: bool,
     layout: Layout,
+
+    /// `layout` is the right-aligned one from [`Self::menu_layout`], not one the caller set.
+    right_to_left_menu: bool,
     frame: Option<Frame>,
     style: StyleModifier,
     anchor_widget: Option<Id>,
@@ -213,10 +217,12 @@ impl<'a> Popup<'a> {
             gap: 0.0,
             width: None,
             sizing_pass: false,
+            max_height_from_constrain: false,
             sense: Sense::CLICK,
             interactable: true,
             swallow_outside_press: false,
             layout: Layout::default(),
+            right_to_left_menu: false,
             frame: None,
             style: StyleModifier::default(),
             anchor_widget: None,
@@ -248,17 +254,20 @@ impl<'a> Popup<'a> {
     }
 
     /// Show a popup when the widget was clicked.
-    /// Sets the layout to `Layout::top_down_justified(Align::Min)`.
+    /// Sets the layout to `Layout::top_down_justified(Align::Min)`,
+    /// or `Align::Max` with [`crate::Style::right_to_left`].
     pub fn menu(button_response: &Response) -> Self {
+        let right_to_left = button_response.ctx.global_style().right_to_left;
         Self::from_toggle_button_response(button_response)
             .kind(PopupKind::Menu)
-            .layout(Layout::top_down_justified(Align::Min))
+            .menu_layout(right_to_left)
             .style(menu_style)
             .gap(0.0)
     }
 
     /// Show a context menu when the widget was secondary clicked.
-    /// Sets the layout to `Layout::top_down_justified(Align::Min)`.
+    /// Sets the layout to `Layout::top_down_justified(Align::Min)`,
+    /// or `Align::Max` with [`crate::Style::right_to_left`].
     /// In contrast to [`Self::menu`], this will open at the pointer position.
     pub fn context_menu(response: &Response) -> Self {
         Self::menu(response)
@@ -447,6 +456,21 @@ impl<'a> Popup<'a> {
     #[inline]
     pub fn layout(mut self, layout: Layout) -> Self {
         self.layout = layout;
+        self.right_to_left_menu = false;
+        self
+    }
+
+    /// Lay out a menu's items one under the other, filling its width and starting at its start
+    /// edge: the right one with [`crate::Style::right_to_left`].
+    #[inline]
+    pub(crate) fn menu_layout(mut self, right_to_left: bool) -> Self {
+        let align = if right_to_left {
+            Align::Max
+        } else {
+            Align::Min
+        };
+        self.layout = Layout::top_down_justified(align);
+        self.right_to_left_menu = right_to_left;
         self
     }
 
@@ -467,6 +491,21 @@ impl<'a> Popup<'a> {
     #[inline]
     pub fn sizing_pass(mut self, sizing_pass: bool) -> Self {
         self.sizing_pass = sizing_pass;
+        self
+    }
+
+    /// Offer the contents the height the screen leaves on the popup's side on every pass, so
+    /// contents that shrank grow back while the popup stays open
+    /// (see [`Area::max_height_from_constrain`]).
+    ///
+    /// The popup then keeps the side it opened on while it stays open: the side where it fits,
+    /// else the one with more room. Otherwise a popup that shrinks and grows again would move
+    /// from one side of its anchor to the other.
+    ///
+    /// Default: `false`.
+    #[inline]
+    pub fn max_height_from_constrain(mut self, max_height_from_constrain: bool) -> Self {
+        self.max_height_from_constrain = max_height_from_constrain;
         self
     }
 
@@ -570,6 +609,32 @@ impl<'a> Popup<'a> {
         .unwrap_or_default()
     }
 
+    /// The side a [`Self::max_height_from_constrain`] popup keeps while it stays open, chosen on
+    /// the first pass after the popup was measured.
+    fn kept_align(&self, sizing_pass: bool) -> RectAlign {
+        let key = self.id.with("kept_align");
+        if sizing_pass {
+            self.ctx.data_mut(|d| d.remove::<RectAlign>(key));
+            return self.get_best_align();
+        }
+        if let Some(align) = self.ctx.data(|d| d.get_temp::<RectAlign>(key)) {
+            return align;
+        }
+        let mut align = self.get_best_align();
+        if let (Some(size), Some(anchor)) = (self.get_expected_size(), self.get_anchor_rect()) {
+            let screen = self.ctx.content_rect();
+            let shown = |align: RectAlign| {
+                let rect = align.align_rect(&anchor, size, self.gap);
+                rect.intersect(screen).height()
+            };
+            if shown(align.flipped_y()) > shown(align) {
+                align = align.flipped_y();
+            }
+        }
+        self.ctx.data_mut(|d| d.insert_temp(key, align));
+        align
+    }
+
     /// Show the popup.
     ///
     /// Returns `None` if the popup is not open or anchor is `PopupAnchor::Pointer` and there is
@@ -610,7 +675,11 @@ impl<'a> Popup<'a> {
             return None;
         }
 
-        let best_align = self.get_best_align();
+        let best_align = if self.max_height_from_constrain {
+            self.kept_align(self.sizing_pass || !was_open_last_frame)
+        } else {
+            self.get_best_align()
+        };
 
         let Popup {
             id,
@@ -626,10 +695,12 @@ impl<'a> Popup<'a> {
             gap,
             width,
             sizing_pass,
+            max_height_from_constrain,
             sense,
             interactable,
             swallow_outside_press,
             layout,
+            right_to_left_menu,
             frame,
             style,
             anchor_widget,
@@ -650,6 +721,16 @@ impl<'a> Popup<'a> {
 
         let (pivot, anchor) = best_align.pivot_pos(&anchor_rect, gap);
 
+        // Measure a right-to-left menu from the left: aligned to the right, its contents would start
+        // at the far side of the default-width area, and a left-aligned child (`Ui::vertical`, a
+        // grid, a scroll area) would stretch the measured size over all of it.
+        let sizing_pass = sizing_pass || !was_open_last_frame;
+        let layout = if sizing_pass && right_to_left_menu {
+            layout.with_cross_align(Align::Min)
+        } else {
+            layout
+        };
+
         let mut area = Area::new(id)
             .order(kind.order())
             .pivot(pivot)
@@ -657,7 +738,8 @@ impl<'a> Popup<'a> {
             .sense(sense)
             .interactable(interactable)
             .layout(layout)
-            .sizing_pass(sizing_pass || !was_open_last_frame)
+            .sizing_pass(sizing_pass)
+            .max_height_from_constrain(max_height_from_constrain)
             .info(info.unwrap_or_else(|| {
                 UiStackInfo::new(kind.into()).with_tag_value(
                     MenuConfig::MENU_CONFIG_TAG,
