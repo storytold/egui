@@ -358,6 +358,8 @@ impl<'a> Button<'a> {
             classes,
         } = self;
 
+        let text = layout.text().map(String::from);
+
         // Right-to-left: the shortcut and the grow before it move from after the contents to
         // before them, as `[shortcut, grow]`. The left and right text keep their sides.
         if let Some((start, len)) = shortcut
@@ -377,8 +379,6 @@ impl<'a> Button<'a> {
                 }
             });
         }
-
-        let text = layout.text().map(String::from);
 
         let id = ui.next_auto_id();
         let ButtonStyle {
