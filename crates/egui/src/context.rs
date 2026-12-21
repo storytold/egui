@@ -546,51 +546,23 @@ impl ContextImpl {
 
             let interact_radius = self.memory.options.style().interaction.interact_radius;
             let has_qualified = !viewport.prev_pass.widgets.primary_modifiers.is_empty();
-            let hit_test_at =
-                |pos, press: Option<(crate::PointerButton, crate::Modifiers)>, qualify: bool| {
-                    if !qualify || !has_qualified {
-                        crate::hit_test::hit_test(
-                            &viewport.prev_pass.widgets,
-                            &layers,
-                            &self.memory.to_global,
-                            pos,
-                            interact_radius,
-                        )
-                    } else {
-                        crate::hit_test::hit_test_filtered(
-                            &viewport.prev_pass.widgets,
-                            &layers,
-                            &self.memory.to_global,
-                            pos,
-                            interact_radius,
-                            |widget| {
-                                viewport
-                                    .prev_pass
-                                    .widgets
-                                    .primary_modifiers
-                                    .get(&widget.id)
-                                    .is_none_or(|required| match press {
-                                        Some((button, modifiers)) => {
-                                            button == crate::PointerButton::Primary
-                                                && required.accepts(modifiers)
-                                        }
-                                        None => required.accepts(viewport.input.modifiers),
-                                    })
-                            },
-                        )
-                    }
-                };
+            let hit_test_at = |pos, button, modifiers| {
+                crate::hit_test::hit_test_for_pointer(
+                    &viewport.prev_pass.widgets,
+                    &layers,
+                    &self.memory.to_global,
+                    pos,
+                    interact_radius,
+                    button,
+                    modifiers,
+                )
+            };
 
             let interact_pos = viewport.input.pointer.interact_pos();
+            let held = viewport.input.modifiers;
             viewport.hits = interact_pos
-                .map(|pos| hit_test_at(pos, None, true))
+                .map(|pos| hit_test_at(pos, crate::PointerButton::Primary, held))
                 .unwrap_or_default();
-            // Qualification controls new owners/hover, not the geometry of an already captured gesture.
-            let captured_hits = has_qualified.then(|| {
-                interact_pos
-                    .map(|pos| hit_test_at(pos, None, false))
-                    .unwrap_or_default()
-            });
 
             // The pointer may have moved on after a press in the same pass
             // (a quick drag, or a slow frame), so each press goes to the widgets
@@ -613,10 +585,9 @@ impl ContextImpl {
                         position,
                         button,
                         modifiers,
-                    } if has_qualified || Some(*position) != interact_pos => Some((
-                        event_index,
-                        hit_test_at(*position, Some((*button, *modifiers)), true),
-                    )),
+                    } if has_qualified || Some(*position) != interact_pos => {
+                        Some((event_index, hit_test_at(*position, *button, *modifiers)))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -625,10 +596,22 @@ impl ContextImpl {
                 &viewport.interact_widgets,
                 &viewport.prev_pass.widgets,
                 &viewport.hits,
-                captured_hits.as_ref().unwrap_or(&viewport.hits),
+                |button, modifiers| {
+                    // Reuse hover hits unless the pending owner's press admitted different widgets.
+                    if has_qualified
+                        && (button != crate::PointerButton::Primary || modifiers != held)
+                    {
+                        interact_pos.map(|pos| hit_test_at(pos, button, modifiers))
+                    } else {
+                        None
+                    }
+                },
                 &press_hits,
                 &viewport.input,
-                self.memory.interaction_mut(),
+                self.memory
+                    .interactions
+                    .entry(self.memory.viewport_id)
+                    .or_default(),
             );
         }
 
@@ -1845,6 +1828,19 @@ impl Context {
         .map(|widget_rect| self.get_response(widget_rect))
     }
 
+    /// Extend the registration used by `read_response`, even before this pass places it again.
+    pub(crate) fn widget_primary_modifiers(&self, id: Id) -> Option<crate::PrimaryModifiers> {
+        self.write(|ctx| {
+            let viewport = ctx.viewport();
+            let widgets = if viewport.this_pass.widgets.contains(id) {
+                &viewport.this_pass.widgets
+            } else {
+                &viewport.prev_pass.widgets
+            };
+            widgets.primary_modifiers.get(&id).copied()
+        })
+    }
+
     /// Rectangles that could receive pointer input in the last completed pass.
     ///
     /// This exposes the same widget rectangles egui uses for hit-testing, after
@@ -2536,7 +2532,8 @@ impl Context {
 
     /// The widgets at `pos` in `viewport`, as the last finished pass of the viewport placed them: the ids of every
     /// widget that contains `pos` (back to front), and of the widget a click and a drag starting there would reach.
-    /// The same hit test a pass runs at the pointer. `None` before the viewport's first pass.
+    /// Uses the primary pointer and the last pass's held modifiers, just like hover.
+    /// Returns `None` before the viewport's first pass.
     ///
     /// A [pointer-move gate](Self::set_pointer_move_gate) can compare the answers for the last and the new position:
     /// equal answers mean egui's hover state does not change.
@@ -2556,12 +2553,14 @@ impl Context {
                 .collect();
             layers.sort_by(|&a, &b| areas.compare_order(a, b));
             let radius = ctx.memory.options.style().interaction.interact_radius;
-            let hits = crate::hit_test::hit_test(
+            let hits = crate::hit_test::hit_test_for_pointer(
                 &state.prev_pass.widgets,
                 &layers,
                 &ctx.memory.to_global,
                 pos,
                 radius,
+                crate::PointerButton::Primary,
+                state.input.modifiers,
             );
             Some((
                 hits.contains_pointer

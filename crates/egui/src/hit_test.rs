@@ -56,7 +56,37 @@ pub fn hit_test(
     )
 }
 
-pub(crate) fn hit_test_filtered(
+/// Apply the pointer policy before distance selection and layer occlusion.
+pub(crate) fn hit_test_for_pointer(
+    widgets: &WidgetRects,
+    layer_order: &[LayerId],
+    layer_to_global: &HashMap<LayerId, TSTransform>,
+    pos: Pos2,
+    search_radius: f32,
+    button: crate::PointerButton,
+    modifiers: crate::Modifiers,
+) -> WidgetHits {
+    if widgets.primary_modifiers.is_empty() {
+        return hit_test(widgets, layer_order, layer_to_global, pos, search_radius);
+    }
+    hit_test_filtered(
+        widgets,
+        layer_order,
+        layer_to_global,
+        pos,
+        search_radius,
+        |widget| {
+            widgets
+                .primary_modifiers
+                .get(&widget.id)
+                .is_none_or(|required| {
+                    button == crate::PointerButton::Primary && required.accepts(modifiers)
+                })
+        },
+    )
+}
+
+fn hit_test_filtered(
     widgets: &WidgetRects,
     layer_order: &[LayerId],
     layer_to_global: &HashMap<LayerId, TSTransform>,

@@ -33,6 +33,7 @@ fn frame(ctx: &Context, events: Vec<Event>, held: Modifiers, qualified: bool) ->
         qualified.then(|| PrimaryModifiers::exact(Modifiers::ALT)),
     )
 }
+
 fn frame_with_policy(
     ctx: &Context,
     mut events: Vec<Event>,
@@ -66,11 +67,13 @@ fn frame_with_policy(
     output.drop_without_applying_deltas();
     seen
 }
+
 fn context() -> Context {
     let ctx = Context::default();
     ctx.set_fonts(FontDefinitions::empty());
     ctx
 }
+
 fn button(pressed: bool, modifiers: Modifiers) -> Event {
     Event::PointerButton {
         pos: pos2(50.0, 50.0),
@@ -351,9 +354,9 @@ fn a_secondary_press_at_the_same_position_uses_its_own_candidate_set() {
         let primary = vec![button(true, Modifiers::ALT), button(false, Modifiers::ALT)];
         let second = vec![secondary(true), secondary(false)];
         let events = if last_primary {
-            second.into_iter().chain(primary).collect()
+            core::iter::chain(second, primary).collect()
         } else {
-            primary.into_iter().chain(second).collect()
+            core::iter::chain(primary, second).collect()
         };
         let seen = frame(&ctx, events, Modifiers::ALT, true);
         if last_primary {
@@ -371,19 +374,27 @@ fn replayed_shifted_records_keep_the_policy_even_in_a_fresh_context() {
     producer
         .run_ui(RawInput::default(), |ui| {
             let mark = ui.ctx().pass_mark();
-            overlay(ui, rect, Modifiers::ALT.into());
+            overlay(ui, rect, PrimaryModifiers::exact(Modifiers::ALT));
             captured = Some(ui.ctx().pass_records_since(&mark));
         })
         .drop_without_applying_deltas();
     let records = captured.unwrap();
     let mut different = records.clone();
-    different
-        .primary_modifiers
-        .insert(Id::unique("qualified overlay"), Modifiers::CTRL.into());
+    different.primary_modifiers.insert(
+        Id::unique("qualified overlay"),
+        PrimaryModifiers::exact(Modifiers::CTRL),
+    );
     assert!(matches!(
         records.first_difference(&different, 0.0),
         Some(crate::PassRecordsDiff::Widget { .. })
     ));
+    assert!(
+        records
+            .first_difference(&different, 0.0)
+            .unwrap()
+            .to_string()
+            .contains("primary modifiers")
+    );
     assert!(records.first_difference(&records.clone(), 0.0).is_none());
     for offset in [vec2(0.0, 0.0), vec2(20.0, 10.0)] {
         let shifted = records.shifted(&crate::RecordShift {
@@ -450,13 +461,13 @@ fn repeated_widget_registration_unions_admission_and_unrestricted_calls_stay_unr
         widget.layer_id,
         widget,
         InteractOptions::default(),
-        Some(Modifiers::ALT.into()),
+        Some(PrimaryModifiers::exact(Modifiers::ALT)),
     );
     rects.insert_with_primary_modifiers(
         widget.layer_id,
         widget,
         InteractOptions::default(),
-        Some(Modifiers::CTRL.into()),
+        Some(PrimaryModifiers::exact(Modifiers::CTRL)),
     );
     let allowed = rects.primary_modifiers[&widget.id];
     assert!(
@@ -475,7 +486,105 @@ fn repeated_widget_registration_unions_admission_and_unrestricted_calls_stay_unr
         widget.layer_id,
         widget,
         InteractOptions::default(),
-        Some(Modifiers::ALT.into()),
+        Some(PrimaryModifiers::exact(Modifiers::ALT)),
     );
     assert!(!rects.primary_modifiers.contains_key(&widget.id));
+}
+
+fn layered_frame(ctx: &Context, events: Vec<Event>, extend: bool) -> Seen {
+    let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(100.0, 80.0));
+    let mut seen = Seen::default();
+    ctx.run_ui(
+        RawInput {
+            events,
+            ..Default::default()
+        },
+        |ui| {
+            let raw = ui.interact(rect, Id::unique("raw control"), Sense::click_and_drag());
+            seen.raw = raw.clicked();
+            seen.raw_drag = raw.dragged();
+            seen.secondary = raw.secondary_clicked();
+            let layer = crate::LayerId::new(crate::Order::Foreground, Id::unique("foreground"));
+            let front = ui.new_child(crate::UiBuilder::new().layer_id(layer));
+            let mut over = front.interact_opt_with_primary_modifiers(
+                rect,
+                Id::unique("qualified overlay"),
+                if extend {
+                    Sense::click()
+                } else {
+                    Sense::click_and_drag()
+                },
+                InteractOptions::default(),
+                PrimaryModifiers::exact(Modifiers::ALT),
+            );
+            if extend {
+                over = over.interact(Sense::drag());
+            }
+            seen.over = over.clicked();
+            seen.over_drag = over.dragged();
+        },
+    )
+    .drop_without_applying_deltas();
+    seen
+}
+
+#[test]
+fn foreground_overlay_does_not_turn_a_plain_press_into_a_drag() {
+    for key in [PointerButton::Primary, PointerButton::Secondary] {
+        let ctx = context();
+        let at = pos2(50.0, 50.0);
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button: key,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        layered_frame(&ctx, vec![Event::PointerMoved(at)], false);
+        let down = layered_frame(&ctx, vec![press(true)], false);
+        assert!(!down.raw_drag && !down.over_drag, "{down:?}");
+        let held = layered_frame(&ctx, vec![Event::ModifiersChanged(Modifiers::ALT)], false);
+        assert!(!held.raw_drag && !held.over_drag, "{held:?}");
+        let up = layered_frame(&ctx, vec![press(false)], false);
+        assert!(
+            if key == PointerButton::Primary {
+                up.raw
+            } else {
+                up.secondary
+            },
+            "{up:?}"
+        );
+    }
+}
+
+#[test]
+fn extending_the_response_preserves_primary_admission() {
+    for modifiers in [Modifiers::NONE, Modifiers::ALT] {
+        let ctx = context();
+        layered_frame(&ctx, vec![Event::PointerMoved(pos2(50.0, 50.0))], true);
+        let up = layered_frame(
+            &ctx,
+            vec![button(true, modifiers), button(false, modifiers)],
+            true,
+        );
+        assert_eq!(
+            (up.raw, up.over),
+            (modifiers == Modifiers::NONE, modifiers == Modifiers::ALT),
+            "{up:?}"
+        );
+    }
+}
+
+#[test]
+fn widgets_at_uses_the_current_hover_modifiers() {
+    let ctx = context();
+    let pos = pos2(50.0, 50.0);
+    for (mods, target) in [
+        (Modifiers::NONE, "raw control"),
+        (Modifiers::ALT, "qualified overlay"),
+    ] {
+        frame(&ctx, vec![Event::PointerMoved(pos)], mods, true);
+        let (_, click, drag) = ctx.widgets_at(crate::ViewportId::ROOT, pos).unwrap();
+        assert_eq!(click, Some(Id::unique(target)));
+        assert_eq!(drag, click);
+    }
 }

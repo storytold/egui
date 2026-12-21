@@ -14,24 +14,27 @@ pub struct PrimaryModifiers(u32);
 impl PrimaryModifiers {
     /// Admit no primary presses or hover.
     pub const NONE: Self = Self(0);
+
     /// Admit every raw modifier combination, but not a secondary/middle press.
     pub const ALL: Self = Self(u32::MAX);
+
     /// Admit exactly these five raw egui modifier flags.
+    ///
+    /// Match what the backend reports. For example, on Windows and Linux, egui-winit
+    /// reports Ctrl as both `ctrl` and `command`, so use
+    /// `PrimaryModifiers::exact(Modifiers::CTRL | Modifiers::COMMAND)` there.
     pub const fn exact(modifiers: crate::Modifiers) -> Self {
         Self(modifier_bit(modifiers))
     }
+
     /// Explicit union; no Ctrl/Command equivalence is introduced.
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
+
     /// Whether this exact raw combination is admitted.
     pub const fn accepts(self, modifiers: crate::Modifiers) -> bool {
         self.0 & modifier_bit(modifiers) != 0
-    }
-}
-impl From<crate::Modifiers> for PrimaryModifiers {
-    fn from(modifiers: crate::Modifiers) -> Self {
-        Self::exact(modifiers)
     }
 }
 const fn modifier_bit(m: crate::Modifiers) -> u32 {
@@ -284,9 +287,7 @@ impl WidgetRects {
                 // A pre-existing unrestricted registration must remain unrestricted.
                 self.primary_modifiers
                     .get(&widget_rect.id)
-                    .copied()
-                    .zip(incoming)
-                    .map(|(a, b)| a.union(b))
+                    .and_then(|a| incoming.map(|b| a.union(b)))
             };
             if let Some(combined) = combined {
                 self.primary_modifiers.insert(widget_rect.id, combined);

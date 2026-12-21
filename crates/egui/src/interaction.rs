@@ -110,7 +110,7 @@ pub(crate) fn interact(
     prev_snapshot: &InteractionSnapshot,
     widgets: &WidgetRects,
     hits: &WidgetHits,
-    captured_hits: &WidgetHits,
+    capture_hits: impl FnOnce(crate::PointerButton, crate::Modifiers) -> Option<WidgetHits>,
     press_hits: &[(usize, WidgetHits)],
     input: &InputState,
     interaction: &mut InteractionState,
@@ -161,7 +161,9 @@ pub(crate) fn interact(
         match pointer_event {
             PointerEvent::Moved(_) => {}
 
-            PointerEvent::Pressed { .. } => {
+            PointerEvent::Pressed {
+                button, modifiers, ..
+            } => {
                 // The press goes to the widgets under the press, which is not where
                 // the pointer is now if it moved on later in the same frame.
                 let hits = press_hits
@@ -177,6 +179,7 @@ pub(crate) fn interact(
                 // Maybe new drag?
                 if interaction.potential_drag_id.is_none() {
                     interaction.potential_drag_id = hits.drag.map(|w| w.id);
+                    interaction.drag_press = hits.drag.map(|_| (*button, *modifiers));
                 }
             }
 
@@ -215,17 +218,23 @@ pub(crate) fn interact(
                 // `max_click_dist`) doesn't spend the decision window as neither
                 // hovered nor dragged, which would make its highlight blink out.
                 // The hit-test picks up widgets within `interact_radius`, so
-                // `hits.click` can name such a handle even when the pointer is a
+                // `owner_hits.click` can name such a handle even when the pointer is a
                 // few points outside it.
                 //
                 // A widget on top might "steal" the click hit, but then the pointer is still inside
                 // us, and pressing that button must not start a drag. So we check both.
-                let pointer_is_inside = captured_hits
+                // Reuse the owner's press admission at the current position. An excluded
+                // foreground overlay must not hide the owner when modifiers change.
+                let captured = interaction
+                    .drag_press
+                    .and_then(|(button, modifiers)| capture_hits(button, modifiers));
+                let owner_hits = captured.as_ref().unwrap_or(hits);
+                let pointer_is_inside = owner_hits
                     .contains_pointer
                     .iter()
                     .any(|w| w.id == widget.id);
                 let could_still_be_clicked =
-                    pointer_is_inside || captured_hits.click.is_some_and(|hit| hit.id == widget.id);
+                    pointer_is_inside || owner_hits.click.is_some_and(|hit| hit.id == widget.id);
                 input.pointer.is_decidedly_dragging() || !could_still_be_clicked
             } else {
                 // This widget is just sensitive to drags, so we can mark it as dragged right away:
@@ -245,6 +254,10 @@ pub(crate) fn interact(
     if !input.pointer.any_down() || input.pointer.latest_pos().is_none() {
         interaction.potential_click_id = None;
         interaction.potential_drag_id = None;
+    }
+
+    if interaction.potential_drag_id.is_none() {
+        interaction.drag_press = None;
     }
 
     // ------------------------------------------------------------------------

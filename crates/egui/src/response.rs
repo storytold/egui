@@ -891,7 +891,8 @@ impl Response {
         // call. But that would break calling `interact` on a response from `Context::read_response`
         // or `Ui::response`. (See https://github.com/emilk/egui/pull/7713 for more details.)
 
-        self.ctx.create_widget(
+        let required = self.ctx.widget_primary_modifiers(self.id);
+        self.ctx.create_widget_with_primary_modifiers(
             WidgetRect {
                 layer_id: self.layer_id,
                 id: self.id,
@@ -904,6 +905,7 @@ impl Response {
             },
             true,
             Default::default(),
+            required,
         )
     }
 

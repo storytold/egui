@@ -362,6 +362,9 @@ impl fmt::Display for PassRecordsDiff {
                     rects(right)
                 )
             }
+            Self::Widget { index, left, right } if left == right => {
+                write!(f, "widget {index}: primary modifiers differ")
+            }
             Self::Widget { index, left, right } => write!(
                 f,
                 "widget rect {index}: {:?} / {:?}",

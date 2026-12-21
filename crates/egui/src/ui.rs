@@ -984,16 +984,18 @@ impl Ui {
     /// Hover uses currently held modifiers. A started gesture keeps its owner when modifiers change.
     /// Other buttons pass through when starting a new gesture; keyboard activation is unchanged.
     /// Register it before the input frame, like ordinary egui hit targets. Repeated registrations
-    /// of the same id union admissions; any unrestricted registration keeps that id unrestricted.
+    /// of the same id union admissions. An unrestricted registration admits every press.
+    /// A visible registration replaces an earlier invisible sizing pass, including its policy.
+    /// Adding a sense with [`Response::interact`] preserves the policy.
     pub fn interact_opt_with_primary_modifiers(
         &self,
         rect: Rect,
         id: Id,
         sense: Sense,
         options: crate::InteractOptions,
-        required: impl Into<crate::PrimaryModifiers>,
+        required: crate::PrimaryModifiers,
     ) -> Response {
-        self.interact_opt_impl(rect, id, sense, options, Some(required.into()))
+        self.interact_opt_impl(rect, id, sense, options, Some(required))
     }
 
     fn interact_opt_impl(
