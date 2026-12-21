@@ -188,6 +188,7 @@ pub struct Popup<'a> {
 
     /// `layout` is the right-aligned one from [`Self::menu_layout`], not one the caller set.
     right_to_left_menu: bool,
+    menu_direction: Option<bool>,
     frame: Option<Frame>,
     style: StyleModifier,
     anchor_widget: Option<Id>,
@@ -223,6 +224,7 @@ impl<'a> Popup<'a> {
             swallow_outside_press: false,
             layout: Layout::default(),
             right_to_left_menu: false,
+            menu_direction: None,
             frame: None,
             style: StyleModifier::default(),
             anchor_widget: None,
@@ -257,9 +259,14 @@ impl<'a> Popup<'a> {
     /// Sets the layout to `Layout::top_down_justified(Align::Min)`,
     /// or `Align::Max` with [`crate::Style::right_to_left`].
     pub fn menu(button_response: &Response) -> Self {
-        let right_to_left = button_response.ctx.global_style().right_to_left;
+        let right_to_left = button_response.ui_direction();
         Self::from_toggle_button_response(button_response)
             .kind(PopupKind::Menu)
+            .align(if right_to_left {
+                RectAlign::BOTTOM_END
+            } else {
+                RectAlign::BOTTOM_START
+            })
             .menu_layout(right_to_left)
             .style(menu_style)
             .gap(0.0)
@@ -471,6 +478,7 @@ impl<'a> Popup<'a> {
         };
         self.layout = Layout::top_down_justified(align);
         self.right_to_left_menu = right_to_left;
+        self.menu_direction = Some(right_to_left);
         self
     }
 
@@ -701,6 +709,7 @@ impl<'a> Popup<'a> {
             swallow_outside_press,
             layout,
             right_to_left_menu,
+            menu_direction,
             frame,
             style,
             anchor_widget,
@@ -769,6 +778,9 @@ impl<'a> Popup<'a> {
         }
 
         let mut response = area.show(&ctx, |ui| {
+            if let Some(right_to_left) = menu_direction {
+                ui.style_mut().right_to_left = right_to_left;
+            }
             style.apply(ui.style_mut());
             let frame = frame.unwrap_or_else(|| Frame::popup(ui.style()));
             let inner = frame.show(ui, content).inner;

@@ -428,6 +428,64 @@ fn menu_items_start_at_the_right_right_to_left() {
     assert!(short.left() - menu.left() > 40.0, "{menu:?} {short:?}");
 }
 
+#[test]
+fn popup_menu_follows_the_opening_ui_direction() {
+    for right_to_left in [false, true] {
+        let ctx = context(!right_to_left);
+        let menu = Cell::new(Rect::NOTHING);
+        let button = Cell::new(Rect::NOTHING);
+        let menu_direction = Cell::new(None);
+        let shapes = run_frames(&ctx, |ui| {
+            ui.add_space(100.0);
+            ui.horizontal(|ui| {
+                ui.add_space(300.0);
+                ui.style_mut().right_to_left = right_to_left;
+                let response = ui.button("Menu");
+                button.set(response.rect);
+                if let Some(inner) = Popup::menu(&response).open(true).show(|ui| {
+                    menu_direction.set(Some(ui.style().right_to_left));
+                    ui.button("A much longer item").clicked();
+                    ui.button("Short").clicked();
+                }) {
+                    menu.set(inner.response.rect);
+                }
+            });
+        });
+        let (menu, button, short) = (menu.get(), button.get(), text_rect(&shapes, "Short"));
+        assert_eq!(menu_direction.get(), Some(right_to_left));
+        if right_to_left {
+            assert!((menu.right() - button.right()).abs() < 2.0);
+            assert!(menu.right() - short.right() < 20.0);
+        } else {
+            assert!((menu.left() - button.left()).abs() < 2.0);
+            assert!(short.left() - menu.left() < 20.0);
+        }
+    }
+}
+
+#[test]
+fn menu_shortcut_follows_label_in_the_accessible_name() {
+    for right_to_left in [false, true] {
+        let ctx = context(right_to_left);
+        ctx.enable_accesskit();
+        let button = Cell::new(Id::NULL);
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            button.set(ui.add(Button::new("Save").shortcut_text("Ctrl+S")).id);
+        });
+        output.textures_delta.clear();
+        let update = output
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree");
+        let (_, node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == button.get().accesskit_id())
+            .expect("accessible button");
+        assert_eq!(node.label(), Some("Save Ctrl+S"));
+    }
+}
+
 /// Hovers a submenu's button, and returns the submenu's rect and the rect of a short item's text.
 fn submenu_items(right_to_left: bool) -> (Rect, Rect) {
     let ctx = context(right_to_left);

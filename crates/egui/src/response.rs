@@ -152,10 +152,30 @@ bitflags::bitflags! {
         /// Was the widget visible?
         /// If `false`, it is not exposed to accessibility.
         const VISIBLE = 1<<13;
+
+        /// The widget's opening UI used right-to-left chrome.
+        const RIGHT_TO_LEFT = 1<<14;
+
+        /// The response carries a direction from its UI.
+        const HAS_UI_DIRECTION = 1<<15;
     }
 }
 
 impl Response {
+    pub(crate) fn with_ui_direction(mut self, right_to_left: bool) -> Self {
+        self.flags.insert(Flags::HAS_UI_DIRECTION);
+        self.flags.set(Flags::RIGHT_TO_LEFT, right_to_left);
+        self
+    }
+
+    pub(crate) fn ui_direction(&self) -> bool {
+        if self.flags.contains(Flags::HAS_UI_DIRECTION) {
+            self.flags.contains(Flags::RIGHT_TO_LEFT)
+        } else {
+            self.ctx.global_style().right_to_left
+        }
+    }
+
     /// The [`crate::Ui::unique_id`] of the parent [`crate::Ui`] that hosts this widget.
     ///
     /// Looks up the [`WidgetRect`] from the current (or previous) pass.
@@ -1231,7 +1251,9 @@ impl Response {
             rect: self.rect.union(other.rect),
             interact_rect: self.interact_rect.union(other.interact_rect),
             sense: self.sense.union(other.sense),
-            flags: self.flags | other.flags,
+            flags: (self.flags | other.flags)
+                .difference(Flags::HAS_UI_DIRECTION | Flags::RIGHT_TO_LEFT)
+                | (self.flags & (Flags::HAS_UI_DIRECTION | Flags::RIGHT_TO_LEFT)),
             interact_pointer_pos_or_nan: self
                 .interact_pointer_pos()
                 .unwrap_or(other.interact_pointer_pos_or_nan),
