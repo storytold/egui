@@ -201,7 +201,7 @@ impl WindowFramer {
 
 #[cfg(test)]
 mod tests {
-    use super::FrameUniform;
+    use super::{FrameUniform, WindowFramer};
     use egui::{Color32, CornerRadius, Rect, Shadow, WindowFrame, pos2};
 
     fn frame(shadow: Shadow) -> WindowFrame {
@@ -239,5 +239,219 @@ mod tests {
             ..Shadow::NONE
         };
         assert!(FrameUniform::new(&frame(sharp), 1.0).shadow_fade[0] >= 1.0);
+    }
+
+    /// The finished pixels of a window drawn offscreen: its content (`content`: opaque red inside `content_rect`,
+    /// transparent elsewhere, as a transparent window clears and paints it), then `frame` if any, read back as RGBA.
+    struct Offscreen {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    }
+
+    const SIZE: [u32; 2] = [128, 96];
+    const RED: [u8; 4] = [255, 0, 0, 255];
+
+    impl Offscreen {
+        fn new() -> Self {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::all() - wgpu::Backends::BROWSER_WEBGPU,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    ..Default::default()
+                }))
+                .expect("a wgpu adapter for the offscreen window frame test");
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                    .expect("a wgpu device");
+            Self { device, queue }
+        }
+
+        fn draw(
+            &self,
+            format: wgpu::TextureFormat,
+            content_rect: egui::Rect,
+            frame: Option<&WindowFrame>,
+        ) -> Vec<[u8; 4]> {
+            use wgpu::util::DeviceExt as _;
+            let [width, height] = SIZE;
+            let content: Vec<u8> = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .flat_map(|(x, y)| {
+                    if content_rect.contains(pos2(x as f32 + 0.5, y as f32 + 0.5)) {
+                        RED
+                    } else {
+                        [0; 4]
+                    }
+                })
+                .collect();
+            let texture = self.device.create_texture_with_data(
+                &self.queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("window_frame_test"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &content,
+            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            if let Some(frame) = frame {
+                let framer =
+                    WindowFramer::new(&self.device, format, &crate::RendererOptions::default());
+                let mut pass = encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("window_frame_test"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    })
+                    .forget_lifetime();
+                framer.draw(&self.queue, &mut pass, SIZE, frame, 1.0);
+            }
+            let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("window_frame_test_readback"),
+                size: u64::from(row * height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.queue.submit([encoder.finish()]);
+            buffer.slice(..).map_async(wgpu::MapMode::Read, |result| {
+                result.expect("map the readback");
+            });
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("wait for the readback");
+            let data = buffer
+                .slice(..)
+                .get_mapped_range()
+                .expect("read the mapped readback");
+            (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let at = (y * row + x * 4) as usize;
+                    [data[at], data[at + 1], data[at + 2], data[at + 3]]
+                })
+                .collect()
+        }
+    }
+
+    fn pixel(pixels: &[[u8; 4]], x: u32, y: u32) -> [u8; 4] {
+        pixels[(y * SIZE[0] + x) as usize]
+    }
+
+    #[test]
+    fn a_framed_window_has_transparent_corners_and_a_shadow_and_is_square_again_without_its_frame()
+    {
+        let offscreen = Offscreen::new();
+        let rect = Rect::from_min_max(pos2(24.0, 20.0), pos2(104.0, 70.0));
+        let framed = WindowFrame {
+            rect,
+            corner_radius: CornerRadius::same(10),
+            shadow: Shadow {
+                offset: [0, 4],
+                blur: 12,
+                spread: 0,
+                color: Color32::from_black_alpha(120),
+            },
+        };
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            // Floating: the content stops at the rectangle, the band around it is transparent.
+            let with_frame = offscreen.draw(format, rect, Some(&framed));
+            let center = pixel(&with_frame, 64, 45);
+            assert_eq!(
+                center, RED,
+                "{format:?}: the window's inside keeps its content"
+            );
+            for (x, y) in [(24, 20), (103, 20), (24, 69), (103, 69)] {
+                let corner = pixel(&with_frame, x, y);
+                assert!(
+                    corner[0] < 40 && corner[3] < center[3],
+                    "{format:?}: the content is cut away at the corner ({x}, {y}): {corner:?}"
+                );
+            }
+            // Along an edge, away from the corners, the window stays square and opaque.
+            assert_eq!(
+                pixel(&with_frame, 64, 20),
+                RED,
+                "{format:?}: the top edge between the corners"
+            );
+            let below = pixel(&with_frame, 64, 74);
+            assert!(
+                below[3] > 0 && below[0] == 0,
+                "{format:?}: the shadow shows outside the window: {below:?}"
+            );
+            let far = pixel(&with_frame, 1, 1);
+            assert_eq!(
+                far[3], 0,
+                "{format:?}: past the shadow the band stays transparent: {far:?}"
+            );
+
+            // The frame cleared (maximized: the content fills the window): opaque to the square corners, no shadow.
+            let whole =
+                Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(SIZE[0] as f32, SIZE[1] as f32));
+            let cleared = offscreen.draw(format, whole, None);
+            assert!(
+                cleared.iter().all(|p| *p == RED),
+                "{format:?}: without a frame every pixel is the window's own"
+            );
+            // And a frame that is only a rectangle (no radius, no shadow) changes nothing inside it.
+            let square = WindowFrame {
+                rect: whole,
+                corner_radius: CornerRadius::ZERO,
+                shadow: Shadow::NONE,
+            };
+            let squared = offscreen.draw(format, whole, Some(&square));
+            assert!(
+                squared.iter().all(|p| *p == RED),
+                "{format:?}: a square frame without a shadow leaves the window as it is"
+            );
+        }
     }
 }
