@@ -426,27 +426,24 @@ impl EpiIntegration {
         logic_output
     }
 
-    /// Prepend any input we couldn't give to egui earlier, set the time, and run the app hook.
+    /// Set the time, run the hooks on the new input, and prepend any input we couldn't give to egui
+    /// earlier.
     fn prepare_raw_input(
         &mut self,
         app: &mut dyn epi::App,
-        new_input: egui::RawInput,
-        mut key_tokens: Vec<crate::NativeKeyToken>,
+        mut new_input: egui::RawInput,
+        key_tokens: Vec<crate::NativeKeyToken>,
     ) -> egui::RawInput {
-        let mut raw_input = core::mem::take(&mut self.pending_raw_input);
-        for token in &mut key_tokens {
-            token.event_index += raw_input.events.len();
-        }
-        raw_input.append(new_input); // The new input wins where they overlap
+        let pending = core::mem::take(&mut self.pending_raw_input);
+        new_input.time = Some(self.beginning.elapsed().as_secs_f64());
 
-        raw_input.time = Some(self.beginning.elapsed().as_secs_f64());
-
-        super::viewport_hooks::with(|hooks| {
-            hooks.raw_input_with_key_tokens(&self.egui_ctx, &mut raw_input, &key_tokens);
-        });
-        app.raw_input_hook(&self.egui_ctx, &mut raw_input);
-
-        raw_input
+        let egui_ctx = &self.egui_ctx;
+        hook_new_input(pending, new_input, move |raw_input| {
+            super::viewport_hooks::with(|hooks| {
+                hooks.raw_input_with_key_tokens(egui_ctx, raw_input, &key_tokens);
+            });
+            app.raw_input_hook(egui_ctx, raw_input);
+        })
     }
 
     fn handle_close_request(&mut self, canceled: bool) {
@@ -533,6 +530,20 @@ fn load_default_egui_icon() -> egui::IconData {
     crate::icon_data::from_png_bytes(&include_bytes!("../../data/icon.png")[..]).unwrap()
 }
 
+/// Runs `hook` on `new_input` only, then puts `pending` in front of it.
+///
+/// `pending` is the input of logic-only passes, which the hook has already seen: running it again
+/// would give it each of those events twice.
+fn hook_new_input(
+    mut pending: egui::RawInput,
+    mut new_input: egui::RawInput,
+    hook: impl FnOnce(&mut egui::RawInput),
+) -> egui::RawInput {
+    hook(&mut new_input);
+    pending.append(new_input); // The new input wins where they overlap
+    pending
+}
+
 #[cfg(feature = "persistence")]
 const STORAGE_EGUI_MEMORY_KEY: &str = "egui";
 
@@ -557,4 +568,39 @@ pub fn load_egui_memory(_storage: Option<&dyn epi::Storage>) -> Option<egui::Mem
     }
     #[cfg(not(feature = "persistence"))]
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hook_new_input;
+
+    fn text(input: &egui::RawInput) -> Vec<String> {
+        input
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn typed(text: &str) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![egui::Event::Text(text.to_owned())],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn input_kept_from_a_logic_only_pass_is_not_hooked_again() {
+        let mut seen = Vec::new();
+        let kept = hook_new_input(Default::default(), typed("a"), |input| {
+            seen.extend(text(input));
+        });
+        let next = hook_new_input(kept, typed("b"), |input| seen.extend(text(input)));
+
+        assert_eq!(seen, ["a", "b"], "each event goes through the hook once");
+        assert_eq!(text(&next), ["a", "b"], "the kept input still comes first");
+    }
 }

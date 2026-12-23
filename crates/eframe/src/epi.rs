@@ -310,6 +310,9 @@ pub trait App {
     /// # Note
     ///
     /// This function does not return a value. Any changes to the input should be made directly to `_raw_input`.
+    ///
+    /// Each event reaches this hook once. When a window's redraw is late, eframe runs only
+    /// [`Self::logic`] and keeps that pass's input, as this hook left it, for the next pass.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, _raw_input: &mut egui::RawInput) {}
 }
 
