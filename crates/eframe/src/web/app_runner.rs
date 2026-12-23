@@ -13,8 +13,10 @@ pub struct AppRunner {
     egui_ctx: egui::Context,
     painter: Box<dyn WebPainter>,
     pub(crate) input: super::WebInput,
+
     /// The input of logic-only passes (hidden tab), already hooked, for the next pass.
     kept_input: egui::RawInput,
+
     app: Box<dyn epi::App>,
     pub(crate) needs_repaint: Arc<NeedRepaint>,
     last_save_time: f64,
