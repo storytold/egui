@@ -310,6 +310,9 @@ pub trait App {
     /// # Note
     ///
     /// This function does not return a value. Any changes to the input should be made directly to `_raw_input`.
+    ///
+    /// Each event reaches this hook once. When a window's redraw is late, eframe runs only
+    /// [`Self::logic`] and keeps that pass's input, as this hook left it, for the next pass.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, _raw_input: &mut egui::RawInput) {}
 }
 
@@ -1289,5 +1292,64 @@ mod owned_display_handle_tests {
     fn a_headless_creation_context_has_no_display_handle() {
         let cc = CreationContext::_new_kittest(egui::Context::default());
         assert!(cc.owned_display_handle().is_none());
+    }
+}
+
+/// Runs `hook` on `new_input` only, then puts `kept` in front of it.
+///
+/// `kept` is the input of logic-only passes, which the hook has already seen: running it again
+/// would give it each of those events twice.
+#[cfg(any(
+    target_arch = "wasm32",
+    feature = "glow",
+    feature = "wgpu_no_default_features"
+))]
+pub(crate) fn hook_new_input(
+    mut kept: egui::RawInput,
+    mut new_input: egui::RawInput,
+    hook: impl FnOnce(&mut egui::RawInput),
+) -> egui::RawInput {
+    hook(&mut new_input);
+    kept.append(new_input); // The new input wins where they overlap
+    kept
+}
+
+#[cfg(any(
+    target_arch = "wasm32",
+    feature = "glow",
+    feature = "wgpu_no_default_features"
+))]
+#[cfg(test)]
+mod hook_tests {
+    use super::hook_new_input;
+
+    fn text(input: &egui::RawInput) -> Vec<String> {
+        input
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn typed(text: &str) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![egui::Event::Text(text.to_owned())],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn input_kept_from_a_logic_only_pass_is_not_hooked_again() {
+        let mut seen = Vec::new();
+        let kept = hook_new_input(Default::default(), typed("a"), |input| {
+            seen.extend(text(input));
+        });
+        let next = hook_new_input(kept, typed("b"), |input| seen.extend(text(input)));
+
+        assert_eq!(seen, ["a", "b"], "each event goes through the hook once");
+        assert_eq!(text(&next), ["a", "b"], "the kept input still comes first");
     }
 }

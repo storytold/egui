@@ -426,27 +426,24 @@ impl EpiIntegration {
         logic_output
     }
 
-    /// Prepend any input we couldn't give to egui earlier, set the time, and run the app hook.
+    /// Set the time, run the hooks on the new input, and prepend any input we couldn't give to egui
+    /// earlier.
     fn prepare_raw_input(
         &mut self,
         app: &mut dyn epi::App,
-        new_input: egui::RawInput,
-        mut key_tokens: Vec<crate::NativeKeyToken>,
+        mut new_input: egui::RawInput,
+        key_tokens: Vec<crate::NativeKeyToken>,
     ) -> egui::RawInput {
-        let mut raw_input = core::mem::take(&mut self.pending_raw_input);
-        for token in &mut key_tokens {
-            token.event_index += raw_input.events.len();
-        }
-        raw_input.append(new_input); // The new input wins where they overlap
+        let pending = core::mem::take(&mut self.pending_raw_input);
+        new_input.time = Some(self.beginning.elapsed().as_secs_f64());
 
-        raw_input.time = Some(self.beginning.elapsed().as_secs_f64());
-
-        super::viewport_hooks::with(|hooks| {
-            hooks.raw_input_with_key_tokens(&self.egui_ctx, &mut raw_input, &key_tokens);
-        });
-        app.raw_input_hook(&self.egui_ctx, &mut raw_input);
-
-        raw_input
+        let egui_ctx = &self.egui_ctx;
+        epi::hook_new_input(pending, new_input, move |raw_input| {
+            super::viewport_hooks::with(|hooks| {
+                hooks.raw_input_with_key_tokens(egui_ctx, raw_input, &key_tokens);
+            });
+            app.raw_input_hook(egui_ctx, raw_input);
+        })
     }
 
     fn handle_close_request(&mut self, canceled: bool) {

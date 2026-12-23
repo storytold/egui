@@ -13,6 +13,10 @@ pub struct AppRunner {
     egui_ctx: egui::Context,
     painter: Box<dyn WebPainter>,
     pub(crate) input: super::WebInput,
+
+    /// The input of logic-only passes (hidden tab), already hooked, for the next pass.
+    kept_input: egui::RawInput,
+
     app: Box<dyn epi::App>,
     pub(crate) needs_repaint: Arc<NeedRepaint>,
     last_save_time: f64,
@@ -164,6 +168,7 @@ impl AppRunner {
             egui_ctx,
             painter,
             input: Default::default(),
+            kept_input: Default::default(),
             app,
             needs_repaint,
             last_save_time: now_sec(),
@@ -278,7 +283,7 @@ impl AppRunner {
         self.update_focus();
 
         let canvas_size = super::canvas_size_in_points(self.canvas(), self.egui_ctx());
-        let mut raw_input = self.input.new_frame(canvas_size);
+        let new_input = self.input.new_frame(canvas_size);
 
         if super::DEBUG_RESIZE {
             log::info!(
@@ -292,7 +297,10 @@ impl AppRunner {
             );
         }
 
-        self.app.raw_input_hook(&self.egui_ctx, &mut raw_input);
+        let kept = core::mem::take(&mut self.kept_input);
+        let raw_input = epi::hook_new_input(kept, new_input, |raw_input| {
+            self.app.raw_input_hook(&self.egui_ctx, raw_input);
+        });
 
         let is_visible = raw_input
             .viewports
@@ -338,7 +346,7 @@ impl AppRunner {
             });
 
             // No pass consumed the input, so save it for the next one:
-            self.input.raw.append(raw_input);
+            self.kept_input = raw_input;
 
             self.handle_viewport_commands(viewport_commands.into_values().flatten());
             self.handle_platform_output(platform_output);
@@ -737,6 +745,7 @@ mod ime_reset_browser_tests {
                 egui_ctx,
                 painter: Box::new(NoopPainter(canvas.clone(), Rc::clone(&paint_lifecycle))),
                 input: Default::default(),
+                kept_input: Default::default(),
                 app: Box::new(ProbeApp(Rc::clone(&model))),
                 needs_repaint: Arc::new(NeedRepaint::new(None)),
                 last_save_time: super::super::now_sec(),
