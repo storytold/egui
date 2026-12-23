@@ -255,6 +255,15 @@ impl Viewport {
             state,
             &mut self.actions_requested,
         );
+        if super::winit_integration::run_clipboard_actions(
+            &mut self.actions_requested,
+            state,
+            window,
+        ) {
+            egui_ctx.request_repaint_of(super::winit_integration::clipboard_repaint_target(
+                self.ids, self.class,
+            ));
+        }
     }
 }
 
@@ -1274,26 +1283,28 @@ impl GlowWinitRunning<'_> {
             );
 
             {
+                if super::winit_integration::run_clipboard_actions(
+                    &mut viewport.actions_requested,
+                    egui_winit,
+                    &window,
+                ) {
+                    integration.egui_ctx.request_repaint_of(
+                        super::winit_integration::clipboard_repaint_target(
+                            viewport.ids,
+                            viewport.class,
+                        ),
+                    );
+                }
                 let mut screenshot_callbacks = Vec::new();
                 for action in viewport.actions_requested.drain(..) {
                     match action {
                         ActionRequested::Screenshot(callback) => {
                             screenshot_callbacks.push(callback);
                         }
-                        ActionRequested::PaintWhileHidden => {
-                            // Painting this frame is all it asked for.
-                        }
-                        ActionRequested::Cut => {
-                            egui_winit.request_cut(&window);
-                        }
-                        ActionRequested::Copy => {
-                            egui_winit.request_copy(&window);
-                        }
-                        ActionRequested::Paste => {
-                            // On Wayland this starts the bounded asynchronous paste bridge
-                            // instead of a blocking `clipboard_text()`/image read.
-                            egui_winit.request_paste(&window);
-                        }
+                        ActionRequested::PaintWhileHidden
+                        | ActionRequested::Cut
+                        | ActionRequested::Copy
+                        | ActionRequested::Paste => {}
                     }
                 }
 

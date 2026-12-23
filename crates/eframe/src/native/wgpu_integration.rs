@@ -1338,23 +1338,15 @@ impl WgpuWinitRunning<'_> {
                 )
                 .unwrap_or_default();
 
-            for action in viewport.actions_requested.drain(..) {
-                match action {
-                    ActionRequested::Screenshot { .. } | ActionRequested::PaintWhileHidden => {
-                        // Taken by `take_paint_requests` above.
-                    }
-                    ActionRequested::Cut => {
-                        egui_winit.request_cut(window);
-                    }
-                    ActionRequested::Copy => {
-                        egui_winit.request_copy(window);
-                    }
-                    ActionRequested::Paste => {
-                        // On Wayland this starts the bounded asynchronous paste bridge
-                        // instead of a blocking `clipboard_text()`/image read.
-                        egui_winit.request_paste(window);
-                    }
-                }
+            if super::winit_integration::run_clipboard_actions(
+                &mut viewport.actions_requested,
+                egui_winit,
+                window,
+            ) {
+                egui_ctx.request_repaint_of(super::winit_integration::clipboard_repaint_target(
+                    viewport.ids,
+                    viewport.class,
+                ));
             }
             keep_unanswered(&mut viewport.actions_requested, screenshot_callbacks);
 
@@ -1711,6 +1703,15 @@ impl Viewport {
             state,
             &mut self.actions_requested,
         );
+        if super::winit_integration::run_clipboard_actions(
+            &mut self.actions_requested,
+            state,
+            window,
+        ) {
+            egui_ctx.request_repaint_of(super::winit_integration::clipboard_repaint_target(
+                self.ids, self.class,
+            ));
+        }
     }
 
     /// Runs [`Self::process_commands`], and returns whether the commands asked for a painted
