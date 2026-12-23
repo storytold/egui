@@ -27,6 +27,79 @@ pub fn paints_immediate_viewport(info: &egui::ViewportInfo, show_after_first_pai
     show_after_first_paint || info.visible() != Some(false)
 }
 
+fn is_clipboard_action(action: &egui_winit::ActionRequested) -> bool {
+    match action {
+        egui_winit::ActionRequested::Cut
+        | egui_winit::ActionRequested::Copy
+        | egui_winit::ActionRequested::Paste => true,
+        egui_winit::ActionRequested::Screenshot(_)
+        | egui_winit::ActionRequested::PaintWhileHidden => false,
+    }
+}
+
+/// Takes the clipboard requests (`Cut`, `Copy`, `Paste`) out of `actions` in order,
+/// leaving paint requests (`Screenshot`, `PaintWhileHidden`) untouched.
+pub(crate) fn take_clipboard_actions(
+    actions: &mut Vec<egui_winit::ActionRequested>,
+) -> Vec<egui_winit::ActionRequested> {
+    if !actions.iter().any(is_clipboard_action) {
+        return Vec::new();
+    }
+    let mut clipboard = Vec::new();
+    let mut remaining = Vec::with_capacity(actions.len());
+    for action in actions.drain(..) {
+        if is_clipboard_action(&action) {
+            clipboard.push(action);
+        } else {
+            remaining.push(action);
+        }
+    }
+    *actions = remaining;
+    clipboard
+}
+
+/// Which viewport to repaint so a queued clipboard event is delivered on the next pass: an
+/// immediate viewport has no redraw loop of its own and is rendered by its parent.
+pub(crate) fn clipboard_repaint_target(
+    ids: egui::ViewportIdPair,
+    class: egui::ViewportClass,
+) -> ViewportId {
+    if class == egui::ViewportClass::Immediate {
+        ids.parent
+    } else {
+        ids.this
+    }
+}
+
+/// Dispatches every clipboard request (`Cut`, `Copy`, `Paste`) in `actions` to `egui_winit`
+/// and leaves paint requests (`Screenshot`, `PaintWhileHidden`) in `actions`.
+///
+/// Returns whether any clipboard request was dispatched.
+pub(crate) fn run_clipboard_actions(
+    actions: &mut Vec<egui_winit::ActionRequested>,
+    egui_winit: &mut egui_winit::State,
+    window: &Window,
+) -> bool {
+    let clipboard = take_clipboard_actions(actions);
+    if clipboard.is_empty() {
+        return false;
+    }
+    for action in clipboard {
+        match action {
+            egui_winit::ActionRequested::Cut => egui_winit.request_cut(window),
+            egui_winit::ActionRequested::Copy => egui_winit.request_copy(window),
+            egui_winit::ActionRequested::Paste => {
+                // On Wayland this starts the bounded asynchronous paste bridge
+                // instead of a blocking `clipboard_text()`/image read.
+                egui_winit.request_paste(window);
+            }
+            egui_winit::ActionRequested::Screenshot(_)
+            | egui_winit::ActionRequested::PaintWhileHidden => {}
+        }
+    }
+    true
+}
+
 /// Whether any viewport names an owner (`owners` gives each viewport's), on Windows, the only
 /// platform with owned windows. Otherwise no window is orphaned and the order in which windows
 /// are created doesn't matter.
@@ -543,6 +616,62 @@ mod owner_tests {
         } else {
             owner_of(id)
         }));
+    }
+
+    #[test]
+    fn clipboard_actions_are_taken_in_order_leaving_paint_requests() {
+        let shot = egui::ScreenshotCallback::new(|_| {});
+        let mut actions = vec![
+            egui_winit::ActionRequested::Screenshot(shot.clone()),
+            egui_winit::ActionRequested::Cut,
+            egui_winit::ActionRequested::PaintWhileHidden,
+            egui_winit::ActionRequested::Copy,
+            egui_winit::ActionRequested::Paste,
+        ];
+
+        let clipboard = take_clipboard_actions(&mut actions);
+        assert!(
+            matches!(
+                clipboard.as_slice(),
+                [
+                    egui_winit::ActionRequested::Cut,
+                    egui_winit::ActionRequested::Copy,
+                    egui_winit::ActionRequested::Paste,
+                ]
+            ),
+            "clipboard actions kept their order: {clipboard:?}"
+        );
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [
+                    egui_winit::ActionRequested::Screenshot(cb),
+                    egui_winit::ActionRequested::PaintWhileHidden,
+                ] if cb == &shot
+            ),
+            "paint requests stayed untouched: {actions:?}"
+        );
+        assert!(take_clipboard_actions(&mut actions).is_empty());
+    }
+
+    #[test]
+    fn clipboard_repaint_targets_parent_for_immediate_viewports() {
+        let parent = ViewportId::from_hash_of("parent");
+        let child = ViewportId::from_hash_of("child");
+        let ids = egui::ViewportIdPair::from_self_and_parent(child, parent);
+
+        assert_eq!(
+            clipboard_repaint_target(ids, egui::ViewportClass::Immediate),
+            parent
+        );
+        assert_eq!(
+            clipboard_repaint_target(ids, egui::ViewportClass::Deferred),
+            child
+        );
+        assert_eq!(
+            clipboard_repaint_target(egui::ViewportIdPair::ROOT, egui::ViewportClass::Root),
+            ViewportId::ROOT
+        );
     }
 }
 
