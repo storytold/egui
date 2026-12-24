@@ -16,6 +16,7 @@ pub use painter::{CallbackFn, Painter, PainterError};
 mod misc_util;
 mod shader_version;
 mod vao;
+mod window_frame;
 
 pub use shader_version::ShaderVersion;
 
