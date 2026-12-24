@@ -118,7 +118,8 @@ pub struct RenderState {
     /// Wgpu adapter used for rendering.
     pub adapter: wgpu::Adapter,
 
-    /// All the available adapters.
+    /// Retained adapters (contains the selected adapter only, so unselected GPUs such as a
+    /// discrete GPU on hybrid-graphics laptops are not kept awake for the lifetime of the app).
     ///
     /// This is not available on web.
     /// On web, we always select WebGPU is available, then fall back to WebGL if not.
@@ -152,11 +153,11 @@ async fn request_adapter(
     instance: &wgpu::Instance,
     power_preference: wgpu::PowerPreference,
     compatible_surface: Option<&wgpu::Surface<'_>>,
-    available_adapters: &[wgpu::Adapter],
+    backends: wgpu::Backends,
 ) -> Result<wgpu::Adapter, WgpuError> {
     profiling::function_scope!();
 
-    let adapter = instance
+    match instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference,
             compatible_surface,
@@ -168,44 +169,44 @@ async fn request_adapter(
             apply_limit_buckets: false,
         })
         .await
-        .inspect_err(|_err| {
-            if cfg!(target_arch = "wasm32") {
-                // Nothing to add here
-            } else if available_adapters.is_empty() {
-                if std::env::var("DYLD_LIBRARY_PATH").is_ok() {
-                    // DYLD_LIBRARY_PATH can sometimes lead to loading dylibs that cause
-                    // us to find zero adapters. Very strange.
-                    // I don't want to debug this again.
-                    // See https://github.com/rerun-io/rerun/issues/11351 for more
-                    log::warn!(
-                        "No wgpu adapter found. This could be because DYLD_LIBRARY_PATH causes dylibs to be loaded that interfere with Metal device creation. Try restarting with DYLD_LIBRARY_PATH=''"
+    {
+        Ok(adapter) => Ok(adapter),
+        Err(err) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                // Only enumerate all adapters on failure so diagnostic logs stay informative
+                // without waking unselected GPUs on the normal path.
+                let available_adapters = instance.enumerate_adapters(backends).await;
+                if available_adapters.is_empty() {
+                    if std::env::var("DYLD_LIBRARY_PATH").is_ok() {
+                        // DYLD_LIBRARY_PATH can sometimes lead to loading dylibs that cause
+                        // us to find zero adapters. Very strange.
+                        // I don't want to debug this again.
+                        // See https://github.com/rerun-io/rerun/issues/11351 for more
+                        log::warn!(
+                            "No wgpu adapter found. This could be because DYLD_LIBRARY_PATH causes dylibs to be loaded that interfere with Metal device creation. Try restarting with DYLD_LIBRARY_PATH=''"
+                        );
+                    } else {
+                        log::info!("No wgpu adapter found");
+                    }
+                } else if available_adapters.len() == 1 {
+                    log::info!(
+                        "The only available wgpu adapter was not suitable: {}",
+                        adapter_info_summary(&available_adapters[0].get_info())
                     );
                 } else {
-                    log::info!("No wgpu adapter found");
+                    log::info!(
+                        "No suitable wgpu adapter found out of the {} available ones: {}",
+                        available_adapters.len(),
+                        describe_adapters(&available_adapters)
+                    );
                 }
-            } else if available_adapters.len() == 1 {
-                log::info!(
-                    "The only available wgpu adapter was not suitable: {}",
-                    adapter_info_summary(&available_adapters[0].get_info())
-                );
-            } else {
-                log::info!(
-                    "No suitable wgpu adapter found out of the {} available ones: {}",
-                    available_adapters.len(),
-                    describe_adapters(available_adapters)
-                );
             }
-        })?;
-
-    if 1 < available_adapters.len() {
-        log::info!(
-            "There are {} available wgpu adapters: {}",
-            available_adapters.len(),
-            describe_adapters(available_adapters)
-        );
+            #[cfg(target_arch = "wasm32")]
+            let _ = backends;
+            Err(err.into())
+        }
     }
-
-    Ok(adapter)
 }
 
 impl RenderState {
@@ -253,21 +254,14 @@ impl RenderState {
     ) -> Result<Self, WgpuError> {
         profiling::scope!("RenderState::create"); // async yield give bad names using `profile_function`
 
-        // This is always an empty list on web.
-        #[cfg(not(target_arch = "wasm32"))]
-        let available_adapters = {
-            let backends = if let WgpuSetup::CreateNew(create_new) = &config.wgpu_setup {
-                create_new.instance_descriptor.backends
-            } else {
-                wgpu::Backends::all()
-            };
-
-            instance.enumerate_adapters(backends).await
-        };
-
+        // Avoid enumerating all adapters (and retaining handles to unselected GPUs in RenderState):
+        // on Windows Optimus / hybrid-GPU laptops, `enumerate_adapters` initializes and keeps a
+        // live DX12/DXGI handle to the discrete GPU (waking it to P0 / ~20 W at idle) even when
+        // the integrated GPU is chosen. Only enumerate when a custom `native_adapter_selector`
+        // actually needs the full list, and drop unselected adapters immediately afterward.
         let (instance, adapter, device, queue) = match config.wgpu_setup.clone() {
             WgpuSetup::CreateNew(WgpuSetupCreateNew {
-                instance_descriptor: _,
+                instance_descriptor,
                 display_handle: _,
                 power_preference,
                 native_adapter_selector: _native_adapter_selector,
@@ -276,10 +270,18 @@ impl RenderState {
                 let adapter = {
                     #[cfg(target_arch = "wasm32")]
                     {
-                        request_adapter(instance, power_preference, compatible_surface, &[]).await
+                        request_adapter(
+                            instance,
+                            power_preference,
+                            compatible_surface,
+                            instance_descriptor.backends,
+                        )
+                        .await
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some(native_adapter_selector) = _native_adapter_selector {
+                        let available_adapters =
+                            instance.enumerate_adapters(instance_descriptor.backends).await;
                         native_adapter_selector(&available_adapters, compatible_surface)
                             .map_err(WgpuError::CustomNativeAdapterSelectionError)
                     } else {
@@ -287,7 +289,7 @@ impl RenderState {
                             instance,
                             power_preference,
                             compatible_surface,
-                            &available_adapters,
+                            instance_descriptor.backends,
                         )
                         .await
                     }
@@ -339,9 +341,9 @@ impl RenderState {
         #[allow(clippy::allow_attributes, clippy::arc_with_non_send_sync)] // For wasm
         let render_state = Self {
             instance,
-            adapter,
             #[cfg(not(target_arch = "wasm32"))]
-            available_adapters,
+            available_adapters: vec![adapter.clone()],
+            adapter,
             device,
             queue,
             target_format,
