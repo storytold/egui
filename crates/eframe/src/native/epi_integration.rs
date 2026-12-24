@@ -468,6 +468,18 @@ impl EpiIntegration {
             if let Some(window_settings) = &self.restored_window_settings {
                 window_settings.before_first_show(window);
             }
+            // Windows often paints the title bar once as the window appears, and keeps those colors.
+            // The first pass's `SetTheme` is handled only after this, so give the window its theme now.
+            #[cfg(target_os = "windows")]
+            if let Some(theme) = self.egui_ctx.options(|o| {
+                o.sync_window_theme.then_some(match o.theme_preference {
+                    egui::ThemePreference::System => None,
+                    egui::ThemePreference::Dark => Some(winit::window::Theme::Dark),
+                    egui::ThemePreference::Light => Some(winit::window::Theme::Light),
+                })
+            }) {
+                window.set_theme(theme);
+            }
             // We keep hidden until we've painted something. See https://github.com/emilk/egui/pull/2279
             window.set_visible(true);
             if let Some(window_settings) = &self.restored_window_settings {
