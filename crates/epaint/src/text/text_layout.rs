@@ -18,6 +18,7 @@ use crate::{
     },
 };
 
+use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::{
@@ -1887,9 +1888,11 @@ impl RowBreakCandidates {
 /// per byte of `text`, or `None` for text without right-to-left characters),
 /// so each run is shaped in one direction.
 ///
-/// NOTE: Segmentation is by font face and direction, not by Unicode script.
-/// A run may mix scripts (e.g. Latin + Cyrillic) when they share the same
-/// font, which is acceptable for scripts with similar shaping rules.
+/// Nor does it cross a change of Unicode script (see [`cluster_script`]), because the shaper
+/// takes the script of the whole run from its first letter: a label with Latin before Devanagari
+/// would get no conjuncts, and its vowel signs would be in the wrong place.
+/// Clusters without a script of their own (spaces, digits, punctuation) stay in the run they
+/// follow, or join the one they start.
 ///
 /// Results are appended to `out` (which is cleared first) to allow
 /// the caller to reuse the allocation across calls.
@@ -1901,6 +1904,12 @@ fn segment_into_runs(
     out: &mut Vec<TextRun>,
 ) {
     out.clear();
+
+    // ASCII is all Latin or without a script, so the common case needs no script lookups.
+    let has_scripts = !text.is_ascii();
+
+    // The script of the last run, once a cluster in it has one.
+    let mut run_script = None;
 
     for (byte_offset, grapheme_str) in text.grapheme_indices(true) {
         let bidi_level = levels.map_or(0, |levels| levels[byte_offset]);
@@ -1943,14 +1952,23 @@ fn segment_into_runs(
             continue;
         }
 
+        let script = if has_scripts {
+            cluster_script(grapheme_str)
+        } else {
+            None
+        };
+
         if let Some(last_run) = out.last_mut()
             && last_run.raster.is_none()
             && last_run.font_key == font_key
             && last_run.bidi_level == bidi_level
+            && (script.is_none() || run_script.is_none() || script == run_script)
         {
             last_run.byte_range.end = byte_end;
+            run_script = run_script.or(script);
             continue;
         }
+        run_script = script;
         out.push(TextRun {
             font_key,
             byte_range: byte_offset..byte_end,
@@ -1958,6 +1976,18 @@ fn segment_into_runs(
             raster: None,
         });
     }
+}
+
+/// The script that decides how a grapheme cluster is shaped: that of its first character with one.
+///
+/// `None` if every character is shared between scripts (spaces, digits, punctuation, joiners, …).
+fn cluster_script(cluster: &str) -> Option<Script> {
+    cluster.chars().find_map(|c| match c.script() {
+        Script::Common | Script::Inherited | Script::Unknown => None,
+        // Japanese mixes the two freely, and OpenType has one script tag (`kana`) for both.
+        Script::Katakana => Some(Script::Hiragana),
+        script => Some(script),
+    })
 }
 
 /// The result of the bidi algorithm (UAX #9) on the text of a job, up to rule I2.
@@ -4842,6 +4872,126 @@ mod tests {
         assert_eq!(plain.rows[0].row.glyphs, none.rows[0].row.glyphs);
         assert_eq!(plain.rect, none.rect);
         assert_eq!(none.rows[0].row.glyphs, missing.rows[0].row.glyphs);
+    }
+
+    /// One font that covers both Latin and Devanagari.
+    fn latin_and_devanagari_fonts() -> FontsImpl {
+        let mut definitions = FontDefinitions::empty();
+        definitions.font_data.insert(
+            "NotoSansDevanagari-Mixed".to_owned(),
+            Arc::new(FontData::from_static(include_bytes!(
+                "../../tests/fonts/NotoSansDevanagari-Mixed.ttf"
+            ))),
+        );
+        definitions.families.insert(
+            FontFamily::Proportional,
+            vec!["NotoSansDevanagari-Mixed".to_owned()],
+        );
+        FontsImpl::new(TextOptions::default(), definitions)
+    }
+
+    /// The runs of `text` in a font that covers both Latin and Devanagari.
+    fn script_runs(fonts: &mut FontsImpl, text: &str) -> Vec<TextRun> {
+        let format = TextFormat::default();
+        let family = fonts.family_key(&FontFamily::Proportional);
+        let ctx = ShapingContext {
+            family,
+            pixels_per_point: 1.0,
+            font_size: 20.0,
+            line_height: 20.0,
+            extra_letter_spacing: 0.0,
+            section_index: 0,
+            font_metrics: fonts.family_metrics(family, 1.0, 20.0, &format.coords),
+            is_first_glyph_in_section: true,
+            bidi_level: 0,
+        };
+        let bidi = BidiLevels::new(text, TextDirection::Auto);
+        let mut runs = Vec::new();
+        segment_into_runs(fonts, &ctx, text, bidi.levels.as_deref(), &mut runs);
+        runs
+    }
+
+    fn run_texts(text: &str) -> Vec<&str> {
+        script_runs(&mut latin_and_devanagari_fonts(), text)
+            .into_iter()
+            .map(|run| &text[run.byte_range.as_usize()])
+            .collect()
+    }
+
+    /// The glyph id, advance and offset of every glyph the shaper makes of `text`.
+    fn shaped_glyphs(text: &str) -> Vec<(u32, i32, i32, i32)> {
+        let mut fonts = latin_and_devanagari_fonts();
+        let mut glyphs = Vec::new();
+        for run in script_runs(&mut fonts, text) {
+            let shaped = shape_text(
+                fonts.face(run.font_key).unwrap(),
+                &text[run.byte_range.as_usize()],
+                run.bidi_level % 2 == 1,
+                &VariationCoords::default(),
+                &FontFeatures::default(),
+                harfrust::UnicodeBuffer::new(),
+                harfrust::BufferFlags::empty(),
+            );
+            glyphs.extend(
+                core::iter::zip(shaped.glyph_infos(), shaped.glyph_positions())
+                    .map(|(info, pos)| (info.glyph_id, pos.x_advance, pos.x_offset, pos.y_offset)),
+            );
+        }
+        glyphs
+    }
+
+    /// The shaper takes a run's script from its first letter, so Latin before Devanagari in the
+    /// same font used to turn off conjuncts and the reordering of vowel signs.
+    #[test]
+    fn indic_text_after_latin_is_shaped_like_on_its_own() {
+        for (latin, indic) in [
+            ("AI ", "से दृश्य में ब्लेंड करें"),
+            ("CSS ", "कॉपी करें"),
+            ("CPU (", "क्षि)"),
+        ] {
+            let alone = shaped_glyphs(indic);
+            assert!(
+                alone.len() < indic.chars().count(),
+                "{indic:?} should have a conjunct or a mark that the font composes"
+            );
+            let mut expected = shaped_glyphs(latin);
+            expected.extend(&alone);
+            assert_eq!(shaped_glyphs(&format!("{latin}{indic}")), expected);
+
+            let mut expected = alone;
+            expected.extend(shaped_glyphs(" CSS"));
+            assert_eq!(shaped_glyphs(&format!("{indic} CSS")), expected);
+        }
+    }
+
+    #[test]
+    fn runs_split_where_the_script_changes() {
+        assert_eq!(run_texts("AI से CSS"), ["AI ", "से ", "CSS"]);
+        assert_eq!(run_texts("Aसे"), ["A", "से"]);
+        assert_eq!(run_texts("漢字かなカナー"), ["漢字", "かなカナー"]);
+        // Same script on both sides of characters that have none:
+        assert_eq!(run_texts("से 12 (से)"), ["से 12 (से)"]);
+        // Characters without a script join the run they start, or the one they follow:
+        assert_eq!(run_texts("12 (से)"), ["12 (से)"]);
+        assert_eq!(run_texts("AI 12% से।"), ["AI 12% ", "से।"]);
+    }
+
+    #[test]
+    fn runs_do_not_split_without_a_script_change() {
+        for text in [
+            "",
+            "CSS 12 (AI)…",
+            "“Ünï” – cafe\u{301} №5 → 100 €",
+            "12 → 34 …",
+            "क्\u{200D}ष क्\u{200C}ष",
+            // An icon in the private use area:
+            "A \u{E001} B",
+        ] {
+            let expected: &[&str] = if text.is_empty() { &[] } else { &[text] };
+            assert_eq!(run_texts(text), expected);
+        }
+        // Only the direction splits right-to-left text with digits:
+        assert_eq!(run_texts("שלום 12 שלום"), ["שלום ", "12", " שלום"]);
     }
 
     #[test]
