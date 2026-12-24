@@ -763,6 +763,31 @@ mod tests {
         assert_eq!(x(&galley, downstream(7)), space2.pos.x);
     }
 
+    /// A grapheme cluster of several chars drawn as one glyph (here a letter with a mark, drawn
+    /// without a font; a ligature such as Arabic لله is the same): at the end of right-to-left
+    /// text the cursor after the cluster is at its left edge, not its right.
+    #[test]
+    fn cursor_after_a_multi_char_cluster_in_rtl_text_is_at_its_left_end() {
+        let galley = auto("\u{628}\u{64E}");
+        let row = &galley.rows[0];
+        assert_eq!(row.glyphs.len(), 2, "one glyph per char");
+        let letter = row.glyphs[0];
+        assert!(
+            0.0 < letter.advance_width,
+            "the first char carries the cluster"
+        );
+        assert_eq!(
+            x(&galley, CCursor::new(2)),
+            letter.pos.x,
+            "after the cluster: its left edge"
+        );
+        assert_eq!(
+            x(&galley, CCursor::new(0)),
+            letter.max_x(),
+            "before the cluster: its right edge"
+        );
+    }
+
     /// A click sticks the cursor to the char that was clicked.
     #[test]
     fn clicks_pick_the_affinity() {
