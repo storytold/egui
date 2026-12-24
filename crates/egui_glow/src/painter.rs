@@ -675,7 +675,7 @@ impl Painter {
                 glow::PixelPackData::Slice(Some(&mut pixels)),
             );
         }
-        let mut flipped = Vec::with_capacity((w * h * 4) as usize);
+        let mut flipped = Vec::with_capacity((w * h) as usize);
         for row in pixels.chunks_exact((w * 4) as usize).rev() {
             flipped.extend_from_slice(bytemuck::cast_slice(row));
         }
