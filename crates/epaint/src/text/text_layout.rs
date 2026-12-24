@@ -73,6 +73,9 @@ struct Paragraph {
 
     pub glyphs: Vec<Glyph>,
 
+    /// Marks the first character emitted for each shaping cluster.
+    pub cluster_starts: Vec<bool>,
+
     /// In case of an empty paragraph ("\n"), use this as height.
     pub empty_paragraph_height: f32,
 
@@ -86,6 +89,7 @@ impl Paragraph {
             cursor_x_px: 0.0,
             section_index_at_start,
             glyphs: vec![],
+            cluster_starts: vec![],
             empty_paragraph_height: 0.0,
             rtl: false,
         }
@@ -335,6 +339,8 @@ fn layout_shaped_run(
         }
 
         emit_continuation_glyphs(ctx, paragraph, run_text, byte_range, emitted, face_metrics);
+
+        mark_cluster_start(paragraph, first_glyph);
     }
 }
 
@@ -658,6 +664,7 @@ fn layout_raster_run(
     ctx.is_first_glyph_in_section = false;
 
     let face_metrics = ctx.font_metrics.clone();
+    let first_glyph = paragraph.glyphs.len();
     let glyph = raster_glyph(ctx, paragraph, chr, raster, &face_metrics);
     paragraph.glyphs.push(glyph);
     emit_continuation_glyphs(
@@ -668,6 +675,17 @@ fn layout_raster_run(
         1,
         &face_metrics,
     );
+    mark_cluster_start(paragraph, first_glyph);
+}
+
+/// Record the boundary for a cluster whose character glyphs were just emitted.
+fn mark_cluster_start(paragraph: &mut Paragraph, first_glyph: usize) {
+    paragraph
+        .cluster_starts
+        .resize(paragraph.glyphs.len(), false);
+    if first_glyph < paragraph.cluster_starts.len() {
+        paragraph.cluster_starts[first_glyph] = true;
+    }
 }
 
 /// Emit zero-width continuation glyphs when a cluster has more characters than
@@ -918,6 +936,7 @@ fn rows_from_paragraphs(
                 row: Arc::new(Row {
                     section_index_at_start: paragraph.section_index_at_start,
                     glyphs: vec![],
+                    cluster_starts: Some(vec![]),
                     rtl_paragraph: paragraph.rtl,
                     visual_order: Vec::new(),
                     visuals: Default::default(),
@@ -947,6 +966,7 @@ fn rows_from_paragraphs(
                     row: Arc::new(Row {
                         section_index_at_start: paragraph.section_index_at_start,
                         glyphs: paragraph.glyphs,
+                        cluster_starts: Some(paragraph.cluster_starts),
                         rtl_paragraph: paragraph.rtl,
                         visual_order: Vec::new(),
                         visuals: Default::default(),
@@ -1019,7 +1039,7 @@ fn break_opportunities(
 
 /// The glyphs `range` of `paragraph` as a row, moved left by `row_start_x`.
 fn row_of_glyphs(paragraph: &Paragraph, range: Range<usize>, row_start_x: f32) -> PlacedRow {
-    let glyphs: Vec<Glyph> = paragraph.glyphs[range]
+    let glyphs: Vec<Glyph> = paragraph.glyphs[range.clone()]
         .iter()
         .copied()
         .map(|mut glyph| {
@@ -1029,12 +1049,17 @@ fn row_of_glyphs(paragraph: &Paragraph, range: Range<usize>, row_start_x: f32) -
         .collect();
 
     let section_index_at_start = glyphs[0].section_index;
+    let mut cluster_starts = paragraph.cluster_starts[range.clone()].to_vec();
+    if let Some(first) = cluster_starts.first_mut() {
+        *first = true;
+    }
     let paragraph_max_x = glyphs.last().unwrap().max_x();
 
     PlacedRow {
         pos: pos2(0.0, f32::NAN),
         row: Arc::new(Row {
             section_index_at_start,
+            cluster_starts: Some(cluster_starts),
             glyphs,
             rtl_paragraph: paragraph.rtl,
             visual_order: Vec::new(),
@@ -1083,6 +1108,7 @@ fn line_break(
                     row: Arc::new(Row {
                         section_index_at_start: paragraph.section_index_at_start,
                         glyphs: vec![],
+                        cluster_starts: Some(vec![]),
                         rtl_paragraph: paragraph.rtl,
                         visual_order: Vec::new(),
                         visuals: Default::default(),
@@ -1142,11 +1168,16 @@ fn line_break(
                 .collect();
 
             let section_index_at_start = glyphs[0].section_index;
+            let mut cluster_starts = paragraph.cluster_starts[row_start_idx..].to_vec();
+            if let Some(first) = cluster_starts.first_mut() {
+                *first = true;
+            }
 
             out_rows.push(PlacedRow {
                 pos: pos2(paragraph_min_x, 0.0),
                 row: Arc::new(Row {
                     section_index_at_start,
+                    cluster_starts: Some(cluster_starts),
                     glyphs,
                     rtl_paragraph: paragraph.rtl,
                     visual_order: Vec::new(),
@@ -1274,11 +1305,15 @@ fn replace_last_glyph_with_overflow_character(
                 section_index,
                 first_vertex: 0, // filled in later
             });
+            row.cluster_starts.get_or_insert_with(Vec::new).push(true);
             return;
         }
 
         // We didn't fit - pop the last glyph and try again.
         if let Some(last_glyph) = row.glyphs.pop() {
+            if let Some(cluster_starts) = &mut row.cluster_starts {
+                cluster_starts.pop();
+            }
             section_index = last_glyph.section_index;
         } else {
             section_index = row.section_index_at_start;
@@ -3574,6 +3609,91 @@ mod tests {
             let back = galley.cursor_from_pos(rect.center().to_vec2());
             assert_eq!(back.index.0, i, "cursor round-trip at {i}");
         }
+    }
+
+    #[test]
+    fn rtl_ligature_continuations_keep_the_end_caret_at_the_cluster_left_edge() {
+        let galley = layout_without_fonts("abcd", MissingGlyphPolicy::Tofu);
+        let mut row = (*galley.rows[0].row).clone();
+
+        row.glyphs[0].pos.x = 30.0;
+        row.glyphs[0].advance_width = 10.0;
+        row.glyphs[0].bidi_level = 0;
+        row.glyphs[1].pos.x = 0.0;
+        row.glyphs[1].advance_width = 10.0;
+        row.glyphs[1].bidi_level = 1;
+        for glyph in &mut row.glyphs[2..] {
+            glyph.pos.x = 10.0;
+            glyph.advance_width = 0.0;
+            glyph.bidi_level = 1;
+        }
+        row.cluster_starts = Some(vec![true, true, false, false]);
+
+        assert_eq!(row.x_offset(CharIndex(4)), 0.0);
+        assert_eq!(row.x_offset(CharIndex(usize::MAX)), 0.0);
+
+        // The last run is now entirely zero-width. Even another odd level ends the search.
+        row.glyphs[1].bidi_level = 3;
+        row.cluster_starts = Some(vec![true, true, true, false]);
+        assert_eq!(row.x_offset(CharIndex(4)), 10.0);
+    }
+
+    #[test]
+    #[cfg(feature = "default_fonts")]
+    fn shaped_rtl_ligature_places_upstream_caret_at_its_left_edge() {
+        let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
+        let mut fonts = fonts.with_pixels_per_point(1.0);
+
+        // The RTL override makes Ubuntu Light's "ff" ligature use the RTL layout path.
+        let ligature = fonts.layout_no_wrap(
+            "a\u{202e}ff".to_owned(),
+            FontId::proportional(24.0),
+            Color32::WHITE,
+        );
+        let row = &ligature.rows[0];
+        let [base, continuation] = [row.glyphs[2], row.glyphs[3]];
+        assert!(base.is_rtl() && base.advance_width > 0.0);
+        assert_eq!(continuation.bidi_level, base.bidi_level);
+        assert_eq!(continuation.advance_width, 0.0);
+        assert!(continuation.uv_rect.is_nothing() && base.pos.x < continuation.pos.x);
+        for prefer_next_row in [false, true] {
+            assert_eq!(
+                ligature
+                    .pos_from_cursor(CCursor {
+                        index: CharIndex(4),
+                        prefer_next_row,
+                    })
+                    .min
+                    .x,
+                row.pos.x + base.pos.x
+            );
+        }
+
+        let mixed = fonts.layout_no_wrap(
+            "a\u{202e}ff\u{202c}1".to_owned(),
+            FontId::proportional(24.0),
+            Color32::WHITE,
+        );
+        let row = &mixed.rows[0];
+        let [base, continuation, pdf, digit] = [2, 3, 4, 5].map(|i| row.glyphs[i]);
+        assert!(base.pos.x < continuation.pos.x);
+        assert_eq!(continuation.advance_width, 0.0);
+        assert_eq!(pdf.advance_width, 0.0);
+        assert_eq!(pdf.bidi_level, continuation.bidi_level);
+
+        let x = |index, prefer_next_row| {
+            mixed
+                .pos_from_cursor(CCursor {
+                    index: CharIndex(index),
+                    prefer_next_row,
+                })
+                .min
+                .x
+        };
+        assert_eq!(x(4, false), row.pos.x + base.pos.x);
+        assert_eq!(x(4, true), row.pos.x + base.pos.x);
+        assert_eq!(x(5, false), row.pos.x + base.pos.x);
+        assert_eq!(x(5, true), row.pos.x + digit.pos.x);
     }
 
     /// Regression test for <https://github.com/emilk/egui/issues/8576>.

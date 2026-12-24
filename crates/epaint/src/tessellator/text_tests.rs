@@ -54,6 +54,7 @@ fn fixture(color: bool, invisible_color: bool) -> TextShape {
     }
     let bounds = mesh.calc_bounds();
     let row = Row {
+        cluster_starts: None,
         section_index_at_start: 0,
         // The invisible glyph shares its first vertex with the next visible glyph.
         // The trailing invisible glyph shares the decoration's first vertex.
