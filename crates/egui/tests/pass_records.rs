@@ -459,3 +459,122 @@ fn only_positions_compare_within_the_tolerance() {
         "an opacity differs"
     );
 }
+
+/// Replayed children must attach to a parent whose live node replaces its cached node.
+fn replayed_accesskit_parent(live_parent: Option<bool>) -> egui::accesskit::TreeUpdate {
+    let ctx = context();
+    let parent = Id::unique("replayed-parent");
+    let cached = [Id::unique("cached-first"), Id::unique("cached-second")];
+    let live = [Id::unique("live-first"), Id::unique("live-second")];
+    let mut saved = None;
+    let first = ctx.run_pass(Default::default(), |ctx| {
+        let mark = ctx.pass_mark();
+        ctx.accesskit_node_builder(parent, |node| node.set_role(Role::GenericContainer));
+        for child in cached {
+            ctx.register_accesskit_parent(child, parent);
+            ctx.accesskit_node_builder(child, |node| node.set_role(Role::Button));
+        }
+        saved = Some(ctx.pass_records_since(&mark));
+    });
+    first.drop_without_applying_deltas();
+    let second = ctx.run_pass(Default::default(), |ctx| {
+        if let Some(already_linked) = live_parent {
+            ctx.accesskit_node_builder(parent, |node| {
+                node.set_role(Role::Group);
+                node.set_label("live parent");
+            });
+            for child in live {
+                ctx.register_accesskit_parent(child, parent);
+                ctx.accesskit_node_builder(child, |node| node.set_role(Role::Button));
+            }
+            if already_linked {
+                ctx.accesskit_node_builder(parent, |node| {
+                    node.set_children(vec![
+                        live[0].accesskit_id(),
+                        cached[0].accesskit_id(),
+                        live[1].accesskit_id(),
+                        cached[1].accesskit_id(),
+                    ]);
+                });
+            }
+        }
+        ctx.replay_pass_records(
+            saved.as_ref().expect("recorded first pass"),
+            &RecordShift::none(Rect::EVERYTHING),
+        );
+    });
+    let update = second
+        .platform_output
+        .accesskit_update
+        .clone()
+        .expect("AccessKit enabled");
+    second.drop_without_applying_deltas();
+    update
+}
+
+fn assert_replayed_accesskit_children(live_parent: Option<bool>) {
+    let update = replayed_accesskit_parent(live_parent);
+    let nodes: std::collections::HashMap<_, _> = update.nodes.into_iter().collect();
+    let mut pending = vec![update.tree.expect("root tree").root];
+    let mut reached = std::collections::HashSet::new();
+    while let Some(id) = pending.pop() {
+        if reached.insert(id)
+            && let Some(node) = nodes.get(&id)
+        {
+            pending.extend(node.children());
+        }
+    }
+    let parent = Id::unique("replayed-parent").accesskit_id();
+    let cached = [
+        Id::unique("cached-first").accesskit_id(),
+        Id::unique("cached-second").accesskit_id(),
+    ];
+    let live = [
+        Id::unique("live-first").accesskit_id(),
+        Id::unique("live-second").accesskit_id(),
+    ];
+    for child in cached {
+        assert!(
+            reached.contains(&child),
+            "replayed child {child:?} is detached; parent={:?}",
+            nodes[&parent].children()
+        );
+    }
+    let expected = match live_parent {
+        None => cached.to_vec(),
+        Some(false) => vec![live[0], live[1], cached[0], cached[1]],
+        Some(true) => vec![live[0], cached[0], live[1], cached[1]],
+    };
+    assert_eq!(
+        nodes[&parent].children(),
+        expected,
+        "preserve live/cached child order without duplicating children"
+    );
+    if live_parent.is_some() {
+        assert_eq!(
+            nodes[&parent].label(),
+            Some("live parent"),
+            "the live parent remains authoritative"
+        );
+        assert_eq!(
+            nodes[&parent].role(),
+            Role::Group,
+            "replay must not replace the live parent role"
+        );
+    }
+}
+
+#[test]
+fn replay_attaches_children_to_a_parent_already_live() {
+    assert_replayed_accesskit_children(Some(false));
+}
+
+#[test]
+fn replay_keeps_an_absent_parents_cached_child_order() {
+    assert_replayed_accesskit_children(None);
+}
+
+#[test]
+fn replay_preserves_a_live_parents_existing_child_order_without_duplicates() {
+    assert_replayed_accesskit_children(Some(true));
+}
