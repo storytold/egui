@@ -1163,12 +1163,16 @@ pub enum ViewportCommand {
     /// Turn the window transparent or not.
     Transparent(bool),
 
-    /// Finish the window's own frame in the renderer, from the next frame on: round the corners of
-    /// [`WindowFrame::rect`] and draw [`WindowFrame::shadow`] behind the window. `None` paints the window as it is.
+    /// Finish the window's own frame in the renderer: round the corners of [`WindowFrame::rect`] and draw
+    /// [`WindowFrame::shadow`] behind the window. `None` paints the window as it is.
     ///
     /// For a transparent window ([`Self::Transparent`]) without decorations that draws its own frame, with room
     /// around [`WindowFrame::rect`] for the shadow: the frame then has the rounded corners and the shadow a
-    /// compositor gives the windows it decorates. eframe's renderers apply it; integrations without it ignore it.
+    /// compositor gives the windows it decorates. The window has to be cleared to fully transparent: eframe's default
+    /// `App::clear_color` isn't, so such an app returns `[0.0; 4]` from it.
+    ///
+    /// eframe's native renderers (wgpu and glow) apply it to the frame painted by the pass that sends it, so the
+    /// frame and the content always match. eframe on the web and integrations without it ignore it.
     WindowFrame(Option<WindowFrame>),
 
     /// Set the visibility of the window.

@@ -46,7 +46,9 @@ use crate::{
     ViewportOpenStage,
     native::{
         epi_integration::EpiIntegration,
-        winit_integration::{paints_immediate_viewport, sleep_if_invisible_or_minimized},
+        winit_integration::{
+            apply_window_frame_of_pass, paints_immediate_viewport, sleep_if_invisible_or_minimized,
+        },
     },
 };
 
@@ -240,8 +242,10 @@ impl Viewport {
         if let Some(transparent) = last_transparent_command(&commands) {
             self.transparent_hint = transparent;
         }
-        // The last `WindowFrame` is the one in effect. Commands are applied after the pass is
-        // painted, so a frame that changes asks for a paint, which finishes it.
+        // The last `WindowFrame` is the one in effect. The pass that paints this window takes its
+        // own frame before painting (`apply_window_frame_of_pass`), so here it is already in effect; a
+        // frame sent from another viewport's pass arrives only here, after that pass was painted,
+        // and asks for a paint that finishes it.
         let frame = self.frame;
         for command in &commands {
             if let egui::ViewportCommand::WindowFrame(frame) = command {
@@ -1277,6 +1281,7 @@ impl GlowWinitRunning<'_> {
                 &clipped_primitives,
                 pending_delta,
             );
+            apply_window_frame_of_pass(&viewport_output, viewport_id, &mut viewport.frame);
             if let Some(frame) = &viewport.frame {
                 painter.paint_window_frame(screen_size_in_pixels, pixels_per_point, frame);
             }
@@ -2665,6 +2670,7 @@ fn render_immediate_viewport(
             &clipped_primitives,
             pending_delta,
         );
+        apply_window_frame_of_pass(&viewport_output, viewport_id, &mut viewport.frame);
         if let Some(frame) = &viewport.frame {
             painter
                 .borrow_mut()

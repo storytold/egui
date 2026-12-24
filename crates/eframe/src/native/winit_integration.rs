@@ -252,6 +252,30 @@ impl AccessKitActivation {
     }
 }
 
+/// Sets `frame` to the one the pass of `viewport_id` sets for its own window, if it sends one: the
+/// last [`egui::ViewportCommand::WindowFrame`] in its output. The integrations call it before
+/// painting the pass, so the frame always matches the content it finishes; the command itself is
+/// still applied with the others afterwards.
+pub fn apply_window_frame_of_pass(
+    viewport_output: &egui::OrderedViewportIdMap<egui::ViewportOutput>,
+    viewport_id: ViewportId,
+    frame: &mut Option<egui::WindowFrame>,
+) {
+    let sent = viewport_output.get(&viewport_id).and_then(|output| {
+        output
+            .commands
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                egui::ViewportCommand::WindowFrame(frame) => Some(*frame),
+                _ => None,
+            })
+    });
+    if let Some(sent) = sent {
+        *frame = sent;
+    }
+}
+
 #[cfg(feature = "accesskit")]
 pub(crate) fn on_accesskit_window_event(
     egui_winit: &mut egui_winit::State,
@@ -316,5 +340,81 @@ mod tests {
         activation.activate(&ctx, child);
         activation.retain(&ctx, &core::iter::once(ViewportId::ROOT).collect());
         assert!(!builds_tree(&ctx), "the only active window is gone");
+    }
+}
+
+#[cfg(test)]
+mod window_frame_tests {
+    use super::apply_window_frame_of_pass;
+    use egui::{CornerRadius, Rect, Shadow, ViewportCommand, ViewportId, WindowFrame, pos2};
+
+    fn frame(width: f32) -> WindowFrame {
+        WindowFrame {
+            rect: Rect::from_min_max(pos2(10.0, 10.0), pos2(10.0 + width, 90.0)),
+            corner_radius: CornerRadius::same(8),
+            shadow: Shadow::NONE,
+        }
+    }
+
+    /// The output of a pass of `viewport` that sends `commands`.
+    fn output_of(
+        viewport: ViewportId,
+        commands: Vec<ViewportCommand>,
+    ) -> egui::OrderedViewportIdMap<egui::ViewportOutput> {
+        let mut output = egui::OrderedViewportIdMap::default();
+        output.insert(
+            viewport,
+            egui::ViewportOutput {
+                parent: ViewportId::ROOT,
+                class: egui::ViewportClass::Root,
+                builder: egui::ViewportBuilder::default(),
+                viewport_ui_cb: None,
+                commands,
+                repaint_delay: core::time::Duration::ZERO,
+            },
+        );
+        output
+    }
+
+    /// The frame in effect after the pass of `viewport` whose output is `output`, starting from `before`.
+    fn after(
+        output: &egui::OrderedViewportIdMap<egui::ViewportOutput>,
+        viewport: ViewportId,
+        before: Option<WindowFrame>,
+    ) -> Option<WindowFrame> {
+        let mut frame = before;
+        apply_window_frame_of_pass(output, viewport, &mut frame);
+        frame
+    }
+
+    #[test]
+    fn a_pass_that_changes_the_frame_is_painted_with_the_new_one() {
+        let root = ViewportId::ROOT;
+        let before = Some(frame(80.0));
+        // The window grew in this pass: its content and its frame are both the new size.
+        let grown = output_of(
+            root,
+            vec![
+                ViewportCommand::WindowFrame(Some(frame(100.0))),
+                ViewportCommand::Title("x".to_owned()),
+                ViewportCommand::WindowFrame(Some(frame(120.0))),
+            ],
+        );
+        assert_eq!(
+            after(&grown, root, before),
+            Some(frame(120.0)),
+            "the pass's last frame"
+        );
+        // Maximized in this pass: painted square, without the frame.
+        let maximized = output_of(root, vec![ViewportCommand::WindowFrame(None)]);
+        assert_eq!(after(&maximized, root, before), None);
+        // A pass that sends no frame keeps the one in effect; another window's frame isn't this one's.
+        assert_eq!(after(&output_of(root, vec![]), root, before), before);
+        let other = ViewportId::from_hash_of("other");
+        let others = output_of(
+            other,
+            vec![ViewportCommand::WindowFrame(Some(frame(120.0)))],
+        );
+        assert_eq!(after(&others, root, before), before);
     }
 }

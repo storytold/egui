@@ -33,7 +33,8 @@ use crate::{
     native::{
         epi_integration::EpiIntegration,
         winit_integration::{
-            EventResult, PassMode, paints_immediate_viewport, sleep_if_invisible_or_minimized,
+            EventResult, PassMode, apply_window_frame_of_pass, paints_immediate_viewport,
+            sleep_if_invisible_or_minimized,
         },
     },
 };
@@ -1309,6 +1310,7 @@ impl WgpuWinitRunning<'_> {
             let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
             let mut screenshot_callbacks = take_paint_requests(&mut viewport.actions_requested);
+            apply_window_frame_of_pass(&viewport_output, viewport_id, &mut viewport.frame);
             painter.set_viewport_frame(viewport_id, viewport.frame);
             let vsync_secs = painter
                 .paint_and_update_textures(
@@ -1665,8 +1667,10 @@ impl Viewport {
         {
             self.commanded_transparent = Some(transparent);
         }
-        // The last `WindowFrame` is the one in effect. Commands are applied after the pass is
-        // painted, so a frame that changes asks for a paint, which finishes it.
+        // The last `WindowFrame` is the one in effect. The pass that paints this window takes its
+        // own frame before painting (`apply_window_frame_of_pass`), so here it is already in effect; a
+        // frame sent from another viewport's pass arrives only here, after that pass was painted,
+        // and asks for a paint that finishes it.
         let frame = self.frame;
         for command in &self.deferred_commands {
             if let egui::ViewportCommand::WindowFrame(frame) = command {
@@ -2081,6 +2085,8 @@ fn render_immediate_viewport(
         }
     }
 
+    // This pass's own frame, before the paint fingerprint and the paint.
+    apply_window_frame_of_pass(&viewport_output, ids.this, &mut viewport.frame);
     let painting = LastPaint {
         shapes,
         pixels_per_point,
@@ -2530,9 +2536,7 @@ mod tests {
         )
     }
 
-    /// A pass that draws the same shapes as the last paint, none of them a paint callback or a user
-    /// texture, isn't painted again, and one that draws different shapes or is the window's first
-    /// paint is.
+    /// A frame that comes, changes or goes is painted even when the pass draws the same shapes.
     #[test]
     fn a_frame_that_comes_changes_or_goes_is_painted_over_the_same_shapes() {
         let frame = egui::WindowFrame {
@@ -2566,6 +2570,9 @@ mod tests {
         );
     }
 
+    /// A pass that draws the same shapes as the last paint, none of them a paint callback or a user
+    /// texture, isn't painted again, and one that draws different shapes or is the window's first
+    /// paint is.
     #[test]
     fn an_unchanged_pass_without_callbacks_is_not_painted() {
         let last = paint_of(vec![square()]);
