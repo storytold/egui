@@ -20,6 +20,13 @@ struct FrameUniform {
 
 impl FrameUniform {
     fn new(frame: &WindowFrame, pixels_per_point: f32) -> Self {
+        use egui::emath::GuiRounding as _;
+        // On the pixel grid, as egui rounds the window's content: the edges between the corners are whole pixels,
+        // which the clip leaves as they are.
+        let frame = &WindowFrame {
+            rect: frame.rect.round_to_pixels(pixels_per_point),
+            ..*frame
+        };
         let px = |points: f32| points * pixels_per_point;
         let rect = |r: egui::Rect| [px(r.min.x), px(r.min.y), px(r.max.x), px(r.max.y)];
         let radii = |r: epaint::CornerRadiusF32| [px(r.nw), px(r.ne), px(r.sw), px(r.se)];
@@ -136,7 +143,10 @@ impl WindowFramer {
                 cache: None,
             })
         };
-        // Keep `coverage` (the fragment's alpha) of the color and alpha already there.
+        // Keep `coverage` (the fragment's alpha) of the color and alpha already there. On an sRGB target the blend
+        // runs on linear values, so an anti-aliased pixel along an arc keeps `coverage` of its linear color, which is
+        // a little brighter than `coverage` of its gamma color; egui's own anti-aliased edges blend the same way on
+        // such a target.
         let clip = pipeline(
             "egui_window_frame_clip",
             "fs_clip",
@@ -241,8 +251,9 @@ mod tests {
         assert!(FrameUniform::new(&frame(sharp), 1.0).shadow_fade[0] >= 1.0);
     }
 
-    /// The finished pixels of a window drawn offscreen: its content (`content`: opaque red inside `content_rect`,
-    /// transparent elsewhere, as a transparent window clears and paints it), then `frame` if any, read back as RGBA.
+    /// The finished pixels of a window drawn offscreen: its content (opaque red inside `content_rect`, in physical
+    /// pixels, transparent elsewhere, as a transparent window clears and paints it), then `frame` if any at
+    /// `pixels_per_point`, read back as RGBA.
     struct Offscreen {
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -257,12 +268,18 @@ mod tests {
                 backends: wgpu::Backends::all() - wgpu::Backends::BROWSER_WEBGPU,
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
             });
-            let adapter =
+            // As egui_kittest's GPU tests: a software adapter if there is one, else any; without an adapter the test
+            // fails, it isn't skipped.
+            let request = |force_fallback_adapter| {
                 pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::LowPower,
+                    force_fallback_adapter,
                     ..Default::default()
                 }))
-                .expect("a wgpu adapter for the offscreen window frame test");
+            };
+            let adapter = request(true).or_else(|_| request(false)).expect(
+                "the window frame pixel test needs a wgpu adapter: a GPU, or a software one such as lavapipe",
+            );
             let (device, queue) =
                 pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                     .expect("a wgpu device");
@@ -274,6 +291,7 @@ mod tests {
             format: wgpu::TextureFormat,
             content_rect: egui::Rect,
             frame: Option<&WindowFrame>,
+            pixels_per_point: f32,
         ) -> Vec<[u8; 4]> {
             use wgpu::util::DeviceExt as _;
             let [width, height] = SIZE;
@@ -333,7 +351,7 @@ mod tests {
                         multiview_mask: None,
                     })
                     .forget_lifetime();
-                framer.draw(&self.queue, &mut pass, SIZE, frame, 1.0);
+                framer.draw(&self.queue, &mut pass, SIZE, frame, pixels_per_point);
             }
             let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -403,7 +421,7 @@ mod tests {
             wgpu::TextureFormat::Rgba8UnormSrgb,
         ] {
             // Floating: the content stops at the rectangle, the band around it is transparent.
-            let with_frame = offscreen.draw(format, rect, Some(&framed));
+            let with_frame = offscreen.draw(format, rect, Some(&framed), 1.0);
             let center = pixel(&with_frame, 64, 45);
             assert_eq!(
                 center, RED,
@@ -436,7 +454,7 @@ mod tests {
             // The frame cleared (maximized: the content fills the window): opaque to the square corners, no shadow.
             let whole =
                 Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(SIZE[0] as f32, SIZE[1] as f32));
-            let cleared = offscreen.draw(format, whole, None);
+            let cleared = offscreen.draw(format, whole, None, 1.0);
             assert!(
                 cleared.iter().all(|p| *p == RED),
                 "{format:?}: without a frame every pixel is the window's own"
@@ -447,10 +465,57 @@ mod tests {
                 corner_radius: CornerRadius::ZERO,
                 shadow: Shadow::NONE,
             };
-            let squared = offscreen.draw(format, whole, Some(&square));
+            let squared = offscreen.draw(format, whole, Some(&square), 1.0);
             assert!(
                 squared.iter().all(|p| *p == RED),
                 "{format:?}: a square frame without a shadow leaves the window as it is"
+            );
+        }
+    }
+
+    #[test]
+    fn at_a_fractional_scale_the_edges_stay_opaque_and_the_shadow_meets_them() {
+        let offscreen = Offscreen::new();
+        let pixels_per_point = 1.25;
+        // Edges at .4 and .6 of a physical pixel: egui paints the content to the nearest whole pixels.
+        let rect = Rect::from_min_max(pos2(24.32, 20.32), pos2(83.68, 56.48));
+        let content = Rect::from_min_max(pos2(30.0, 25.0), pos2(105.0, 71.0));
+        let framed = WindowFrame {
+            rect,
+            corner_radius: CornerRadius::same(8),
+            shadow: Shadow {
+                offset: [0, 4],
+                blur: 12,
+                spread: 0,
+                color: Color32::from_black_alpha(120),
+            },
+        };
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let pixels = offscreen.draw(format, content, Some(&framed), pixels_per_point);
+            for (x, y, edge) in [
+                (30, 48, "left"),
+                (104, 48, "right"),
+                (67, 25, "top"),
+                (67, 70, "bottom"),
+            ] {
+                assert_eq!(
+                    pixel(&pixels, x, y),
+                    RED,
+                    "{format:?}: the {edge} edge's outermost pixel keeps the content"
+                );
+            }
+            let corner = pixel(&pixels, 104, 70);
+            assert!(
+                corner[0] < 40,
+                "{format:?}: the corner is still cut away: {corner:?}"
+            );
+            let below = pixel(&pixels, 67, 71);
+            assert!(
+                below[3] > 0 && below[0] == 0,
+                "{format:?}: the shadow starts at the edge, no gap: {below:?}"
             );
         }
     }

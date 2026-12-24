@@ -285,7 +285,8 @@ impl Painter {
         }
     }
 
-    /// Finishes the frame `viewport_id` draws itself from its next paint on ([`egui::ViewportCommand::WindowFrame`]):
+    /// Finishes the frame `viewport_id` draws itself from its next paint on ([`egui::ViewportCommand::WindowFrame`]; eframe
+    /// sets it before painting the pass that sends the command):
     /// rounds the corners of [`egui::WindowFrame::rect`] and draws its shadow behind the window; `None` paints the
     /// window as it is. For a window with a transparent backbuffer ([`Self::set_viewport_transparent`]), cleared to
     /// transparent.

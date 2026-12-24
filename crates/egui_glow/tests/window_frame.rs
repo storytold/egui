@@ -1,6 +1,7 @@
 //! The finished pixels of a window's own frame ([`egui::ViewportCommand::WindowFrame`]) with the glow painter,
 //! drawn offscreen in a headless EGL context (Linux): the corners are cut away, the shadow shows outside the window,
-//! and without the frame the window is opaque and square again.
+//! and without the frame the window is opaque and square again. Without an EGL device (a GPU driver, or Mesa's
+//! software one) the test fails, it isn't skipped, as `egui_kittest`'s GPU tests fail without a wgpu adapter.
 
 #![cfg(target_os = "linux")]
 #![expect(unsafe_code)] // OpenGL and EGL calls
@@ -27,9 +28,9 @@ struct Offscreen {
 impl Offscreen {
     fn new() -> Self {
         let device = Device::query_devices()
-            .expect("EGL devices (EGL_EXT_device_enumeration)")
+            .expect("the window frame pixel test needs EGL devices (EGL_EXT_device_enumeration)")
             .next()
-            .expect("an EGL device");
+            .expect("the window frame pixel test needs an EGL device: a GPU driver, or Mesa's software one");
         // SAFETY: no raw display handle is passed.
         let display =
             unsafe { Display::with_device(&device, None) }.expect("an EGL display on the device");
@@ -65,9 +66,15 @@ impl Offscreen {
         }
     }
 
-    /// A window's content (opaque red inside `content_rect`, transparent elsewhere, as a transparent window clears
-    /// and paints it), finished with `frame` if any, read back as RGBA rows from the top.
-    fn draw(&mut self, content_rect: Rect, frame: Option<&WindowFrame>) -> Vec<[u8; 4]> {
+    /// A window's content (opaque red inside `content_rect`, in physical pixels, transparent elsewhere, as a
+    /// transparent window clears and paints it), finished with `frame` if any at `pixels_per_point`, read back as
+    /// RGBA rows from the top.
+    fn draw(
+        &mut self,
+        content_rect: Rect,
+        frame: Option<&WindowFrame>,
+        pixels_per_point: f32,
+    ) -> Vec<[u8; 4]> {
         let [width, height] = SIZE;
         // GL rows count from the bottom.
         let content: Vec<u8> = (0..height)
@@ -114,7 +121,8 @@ impl Offscreen {
             (framebuffer, texture)
         };
         if let Some(frame) = frame {
-            self.painter.paint_window_frame(SIZE, 1.0, frame);
+            self.painter
+                .paint_window_frame(SIZE, pixels_per_point, frame);
         }
         let mut pixels = vec![0_u8; (width * height * 4) as usize];
         // SAFETY: `pixels` holds the whole framebuffer.
@@ -161,7 +169,7 @@ fn a_framed_window_has_transparent_corners_and_a_shadow_and_is_square_again_with
     };
 
     // Floating: the content stops at the rectangle, the band around it is transparent.
-    let with_frame = offscreen.draw(rect, Some(&framed));
+    let with_frame = offscreen.draw(rect, Some(&framed), 1.0);
     let center = pixel(&with_frame, 64, 45);
     assert_eq!(center, RED, "the window's inside keeps its content");
     for (x, y) in [(24, 20), (103, 20), (24, 69), (103, 69)] {
@@ -189,7 +197,7 @@ fn a_framed_window_has_transparent_corners_and_a_shadow_and_is_square_again_with
 
     // The frame cleared (maximized: the content fills the window): opaque to the square corners, no shadow.
     let whole = Rect::from_min_size(pos2(0.0, 0.0), vec2(SIZE[0] as f32, SIZE[1] as f32));
-    let cleared = offscreen.draw(whole, None);
+    let cleared = offscreen.draw(whole, None, 1.0);
     assert!(
         cleared.iter().all(|p| *p == RED),
         "without a frame every pixel is the window's own"
@@ -199,11 +207,51 @@ fn a_framed_window_has_transparent_corners_and_a_shadow_and_is_square_again_with
         corner_radius: CornerRadius::ZERO,
         shadow: Shadow::NONE,
     };
-    let squared = offscreen.draw(whole, Some(&square));
+    let squared = offscreen.draw(whole, Some(&square), 1.0);
     assert!(
         squared.iter().all(|p| *p == RED),
         "a square frame without a shadow leaves the window as it is"
     );
 
+    offscreen.painter.destroy();
+}
+
+#[test]
+fn at_a_fractional_scale_the_edges_stay_opaque_and_the_shadow_meets_them() {
+    let mut offscreen = Offscreen::new();
+    let pixels_per_point = 1.25;
+    // Edges at .4 and .6 of a physical pixel: egui paints the content to the nearest whole pixels.
+    let rect = Rect::from_min_max(pos2(24.32, 20.32), pos2(83.68, 56.48));
+    let content = Rect::from_min_max(pos2(30.0, 25.0), pos2(105.0, 71.0));
+    let framed = WindowFrame {
+        rect,
+        corner_radius: CornerRadius::same(8),
+        shadow: Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(120),
+        },
+    };
+    let pixels = offscreen.draw(content, Some(&framed), pixels_per_point);
+    for (x, y, edge) in [
+        (30, 48, "left"),
+        (104, 48, "right"),
+        (67, 25, "top"),
+        (67, 70, "bottom"),
+    ] {
+        assert_eq!(
+            pixel(&pixels, x, y),
+            RED,
+            "the {edge} edge's outermost pixel keeps the content"
+        );
+    }
+    let corner = pixel(&pixels, 104, 70);
+    assert!(corner[0] < 40, "the corner is still cut away: {corner:?}");
+    let below = pixel(&pixels, 67, 71);
+    assert!(
+        below[3] > 0 && below[0] == 0,
+        "the shadow starts at the edge, no gap: {below:?}"
+    );
     offscreen.painter.destroy();
 }

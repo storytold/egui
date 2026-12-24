@@ -107,8 +107,8 @@ pub struct Painter {
     /// The shaders' GLSL version, for programs made later.
     shader_version: ShaderVersion,
 
-    /// Draws [`Self::paint_window_frame`]; made the first time it is asked for.
-    window_frame: Option<crate::window_frame::WindowFrame>,
+    /// Draws [`Self::paint_window_frame`]: made the first time it is asked for, and not tried again if that failed.
+    window_frame: Option<Result<crate::window_frame::WindowFrame, ()>>,
 }
 
 /// A callback function that can be used to compose an [`egui::PaintCallback`] for custom rendering
@@ -360,7 +360,8 @@ impl Painter {
     /// `screen_size_px`: rounds the corners of [`egui::WindowFrame::rect`] and draws its shadow behind the window.
     /// Call it after painting a frame, for a window with a transparent framebuffer cleared to transparent.
     ///
-    /// The blend function, viewport, program and vertex array are changed, and the scissor test is disabled.
+    /// Blending is enabled, and the blend function, viewport, program and vertex array are changed; the scissor test
+    /// is disabled. If the frame's shaders don't build, it warns once and paints nothing from then on.
     pub fn paint_window_frame(
         &mut self,
         screen_size_px: [u32; 2],
@@ -368,16 +369,12 @@ impl Painter {
         frame: &egui::WindowFrame,
     ) {
         self.assert_not_destroyed();
-        if self.window_frame.is_none() {
-            match crate::window_frame::WindowFrame::new(&self.gl, self.shader_version) {
-                Ok(window_frame) => self.window_frame = Some(window_frame),
-                Err(err) => {
-                    log::warn!("Cannot draw the window's frame: {err}");
-                    return;
-                }
-            }
-        }
-        if let Some(window_frame) = &self.window_frame {
+        let window_frame = self.window_frame.get_or_insert_with(|| {
+            crate::window_frame::WindowFrame::new(&self.gl, self.shader_version).map_err(|err| {
+                log::warn!("Cannot draw the window's frame: {err}");
+            })
+        });
+        if let Ok(window_frame) = window_frame {
             window_frame.draw(&self.gl, screen_size_px, pixels_per_point, frame);
             check_for_gl_error!(&self.gl, "window frame");
         }
@@ -747,7 +744,7 @@ impl Painter {
                 self.gl.delete_texture(*t);
             }
         }
-        if let Some(window_frame) = &self.window_frame {
+        if let Some(Ok(window_frame)) = &self.window_frame {
             window_frame.destroy(&self.gl);
         }
     }

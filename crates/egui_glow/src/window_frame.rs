@@ -5,7 +5,6 @@
 
 use glow::HasContext as _;
 
-use crate::misc_util::{compile_shader, link_program};
 use crate::shader_version::ShaderVersion;
 
 const VERT_SRC: &str = r"
@@ -95,6 +94,7 @@ pub(crate) struct WindowFrame {
 }
 
 impl WindowFrame {
+    /// Compiles and links the program and makes the triangle. On an error, every GL object made so far is deleted.
     pub(crate) fn new(gl: &glow::Context, shader_version: ShaderVersion) -> Result<Self, String> {
         let header = format!(
             "{}\n#define NEW_SHADER_INTERFACE {}\n",
@@ -102,13 +102,41 @@ impl WindowFrame {
             i32::from(shader_version.is_new_shader_interface())
         );
         unsafe {
-            let vert = compile_shader(gl, glow::VERTEX_SHADER, &format!("{header}{VERT_SRC}"))?;
-            let frag = compile_shader(gl, glow::FRAGMENT_SHADER, &format!("{header}{FRAG_SRC}"))?;
-            let program = link_program(gl, [vert, frag].iter())?;
-            gl.detach_shader(program, vert);
-            gl.detach_shader(program, frag);
+            let vert = compile(gl, glow::VERTEX_SHADER, &format!("{header}{VERT_SRC}"))?;
+            let frag = match compile(gl, glow::FRAGMENT_SHADER, &format!("{header}{FRAG_SRC}")) {
+                Ok(frag) => frag,
+                Err(err) => {
+                    gl.delete_shader(vert);
+                    return Err(err);
+                }
+            };
+            let linked = link(gl, vert, frag);
             gl.delete_shader(vert);
             gl.delete_shader(frag);
+            let program = linked?;
+            let vbo = match gl.create_buffer() {
+                Ok(vbo) => vbo,
+                Err(err) => {
+                    gl.delete_program(program);
+                    return Err(err);
+                }
+            };
+            let made = Self::with_program(gl, program, vbo);
+            if made.is_err() {
+                gl.delete_buffer(vbo);
+                gl.delete_program(program);
+            }
+            made
+        }
+    }
+
+    /// The rest of [`Self::new`], with the linked `program` and an empty `vbo`, which the caller deletes on an error.
+    unsafe fn with_program(
+        gl: &glow::Context,
+        program: glow::Program,
+        vbo: glow::Buffer,
+    ) -> Result<Self, String> {
+        unsafe {
             let uniform = |name: &str| {
                 gl.get_uniform_location(program, name)
                     .ok_or_else(|| format!("window frame: no uniform {name}"))
@@ -121,16 +149,15 @@ impl WindowFrame {
             let u_shadow_fade = uniform("u_shadow_fade")?;
             let u_height = uniform("u_height")?;
             let u_shadow = uniform("u_shadow")?;
+            let a_pos = gl
+                .get_attrib_location(program, "a_pos")
+                .ok_or_else(|| "window frame: no attribute a_pos".to_owned())?;
             // One triangle that covers the whole framebuffer.
-            let vbo = gl.create_buffer()?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             let corners: [f32; 6] = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
             let bytes: Vec<u8> = corners.iter().flat_map(|v| v.to_ne_bytes()).collect();
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STATIC_DRAW);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            let a_pos = gl
-                .get_attrib_location(program, "a_pos")
-                .ok_or_else(|| "window frame: no attribute a_pos".to_owned())?;
             let vao = crate::vao::VertexArrayObject::new(
                 gl,
                 vbo,
@@ -169,6 +196,9 @@ impl WindowFrame {
     ) {
         let [width, height] = screen_size_px;
         let px = |points: f32| points * pixels_per_point;
+        // On the pixel grid, as egui rounds the window's content (`GuiRounding`): the edges between the corners are
+        // whole pixels, which the clip leaves as they are.
+        let frame = &snapped(frame, pixels_per_point);
         let (shadow_rect, shadow_radii, fade) = frame.shadow_fade();
         let [r, g, b, a] = frame.shadow.color.to_array().map(|c| f32::from(c) / 255.0);
         unsafe {
@@ -224,6 +254,54 @@ impl WindowFrame {
         unsafe {
             gl.delete_program(self.program);
             gl.delete_buffer(self.vbo);
+        }
+    }
+}
+
+/// `frame` with its rectangle rounded to physical pixels, as egui rounds rectangles (`GuiRounding::round_to_pixels`).
+fn snapped(frame: &egui::WindowFrame, pixels_per_point: f32) -> egui::WindowFrame {
+    use egui::emath::GuiRounding as _;
+    egui::WindowFrame {
+        rect: frame.rect.round_to_pixels(pixels_per_point),
+        ..*frame
+    }
+}
+
+/// `misc_util::compile_shader`, deleting the shader when it doesn't compile.
+unsafe fn compile(gl: &glow::Context, kind: u32, source: &str) -> Result<glow::Shader, String> {
+    unsafe {
+        let shader = gl.create_shader(kind)?;
+        gl.shader_source(shader, source);
+        gl.compile_shader(shader);
+        if gl.get_shader_compile_status(shader) {
+            Ok(shader)
+        } else {
+            let log = gl.get_shader_info_log(shader);
+            gl.delete_shader(shader);
+            Err(log)
+        }
+    }
+}
+
+/// `misc_util::link_program` of `vert` and `frag`, detaching them, and deleting the program when it doesn't link.
+unsafe fn link(
+    gl: &glow::Context,
+    vert: glow::Shader,
+    frag: glow::Shader,
+) -> Result<glow::Program, String> {
+    unsafe {
+        let program = gl.create_program()?;
+        gl.attach_shader(program, vert);
+        gl.attach_shader(program, frag);
+        gl.link_program(program);
+        gl.detach_shader(program, vert);
+        gl.detach_shader(program, frag);
+        if gl.get_program_link_status(program) {
+            Ok(program)
+        } else {
+            let log = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            Err(log)
         }
     }
 }
