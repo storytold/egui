@@ -159,7 +159,8 @@ impl TextCursorState {
             self.set_char_range(Some(ccursor_range));
             true
         } else if response.sense.senses_drag() {
-            if response.hovered() && ui.input(|i| i.pointer.any_pressed()) {
+            // Context-menu presses must preserve the selection they act on.
+            if response.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
                 // The start of a drag (or a click).
                 // Clicks are counted on release, but for double-click-and-drag
                 // we need to select the word (or line) already on the second (or third) press:
@@ -201,7 +202,9 @@ impl TextCursorState {
                     self.begin_granular_drag(granularity, text, cursor_at_pointer);
                 }
                 true
-            } else if is_being_dragged {
+            } else if is_being_dragged
+                && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
+            {
                 // Drag to select text:
                 if let Some(granular) = self.granular_drag {
                     // Extend the selection by whole words or lines:

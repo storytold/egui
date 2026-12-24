@@ -214,7 +214,7 @@ fn delayed_context_menu_command_uses_the_opening_selection() {
 }
 
 #[test]
-fn secondary_click_inside_the_field_places_the_caret_and_keeps_focus() {
+fn secondary_click_inside_the_selection_keeps_it_copyable_and_keeps_focus() {
     for policy in [
         egui::SurrenderFocusOn::Presses,
         egui::SurrenderFocusOn::Clicks,
@@ -231,9 +231,64 @@ fn secondary_click_inside_the_field_places_the_caret_and_keeps_focus() {
             .unwrap();
         assert_eq!(
             range.as_sorted_char_range(),
-            egui::text::CharIndex(2)..egui::text::CharIndex(2)
+            egui::text::CharIndex(0)..egui::text::CharIndex(5)
+        );
+        assert_eq!(fixture.frame(vec![Event::Copy]).copied_text, ["alpha"]);
+    }
+}
+
+#[test]
+fn secondary_click_without_a_selection_places_the_caret_and_keeps_focus() {
+    for policy in [
+        egui::SurrenderFocusOn::Presses,
+        egui::SurrenderFocusOn::Clicks,
+    ] {
+        let mut fixture = Fixture::new(policy);
+        let mut state = TextEdit::load_state(&fixture.ctx, fixture.field).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(0))));
+        state.store(&fixture.ctx, fixture.field);
+        let pos = fixture.selection_pos;
+        fixture.frame(Fixture::pointer_at(pos, PointerButton::Secondary, true));
+        fixture.frame(Fixture::pointer_at(pos, PointerButton::Secondary, false));
+        assert!(fixture.ctx.memory(|memory| memory.has_focus(fixture.field)));
+        let range = TextEdit::load_state(&fixture.ctx, fixture.field)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap();
+        assert_eq!(
+            range.as_sorted_char_range(),
+            egui::text::CharIndex(2)..egui::text::CharIndex(2),
+            "{policy:?}"
         );
     }
+}
+
+#[test]
+fn secondary_drag_without_a_selection_keeps_the_original_caret() {
+    let mut fixture = Fixture::new(egui::SurrenderFocusOn::Clicks);
+    let mut state = TextEdit::load_state(&fixture.ctx, fixture.field).unwrap();
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::one(CCursor::new(0))));
+    state.store(&fixture.ctx, fixture.field);
+    let start = fixture.selection_pos;
+    let end = start + vec2(20.0, 0.0);
+    assert!(fixture.field_rect.contains(end));
+    fixture.frame(Fixture::pointer_at(start, PointerButton::Secondary, true));
+    fixture.frame(vec![Event::PointerMoved(end)]);
+    fixture.frame(Fixture::pointer_at(end, PointerButton::Secondary, false));
+    let range = TextEdit::load_state(&fixture.ctx, fixture.field)
+        .unwrap()
+        .cursor
+        .char_range()
+        .unwrap();
+    assert_eq!(
+        range.as_sorted_char_range(),
+        egui::text::CharIndex(0)..egui::text::CharIndex(0)
+    );
 }
 
 #[test]
