@@ -46,6 +46,54 @@ pub fn hit_test(
     pos: Pos2,
     search_radius: f32,
 ) -> WidgetHits {
+    hit_test_filtered(
+        widgets,
+        layer_order,
+        layer_to_global,
+        pos,
+        search_radius,
+        |_| true,
+    )
+}
+
+/// Apply the pointer policy before distance selection and layer occlusion.
+pub(crate) fn hit_test_for_pointer(
+    widgets: &WidgetRects,
+    layer_order: &[LayerId],
+    layer_to_global: &HashMap<LayerId, TSTransform>,
+    pos: Pos2,
+    search_radius: f32,
+    button: crate::PointerButton,
+    modifiers: crate::Modifiers,
+) -> WidgetHits {
+    if widgets.primary_modifiers.is_empty() {
+        return hit_test(widgets, layer_order, layer_to_global, pos, search_radius);
+    }
+    hit_test_filtered(
+        widgets,
+        layer_order,
+        layer_to_global,
+        pos,
+        search_radius,
+        |widget| {
+            widgets
+                .primary_modifiers
+                .get(&widget.id)
+                .is_none_or(|required| {
+                    button == crate::PointerButton::Primary && required.accepts(modifiers)
+                })
+        },
+    )
+}
+
+fn hit_test_filtered(
+    widgets: &WidgetRects,
+    layer_order: &[LayerId],
+    layer_to_global: &HashMap<LayerId, TSTransform>,
+    pos: Pos2,
+    search_radius: f32,
+    include: impl Fn(&WidgetRect) -> bool,
+) -> WidgetHits {
     profiling::function_scope!();
 
     let search_radius_sq = search_radius * search_radius;
@@ -64,6 +112,7 @@ pub fn hit_test(
         .iter()
         .filter(|layer| layer.order.allow_interaction())
         .flat_map(|&layer_id| widgets.get_layer(layer_id))
+        .filter(|w| include(w))
         .filter(|&w| {
             if w.interact_rect.is_negative() || w.rect.any_nan() || w.interact_rect.any_nan() {
                 return false;

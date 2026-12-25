@@ -536,6 +536,9 @@ pub(crate) struct InteractionState {
     /// as that can only happen after the mouse has moved a bit
     /// (at least if the widget is interesated in both clicks and drags).
     pub potential_drag_id: Option<Id>,
+
+    /// The button and raw modifiers that selected this pending drag owner.
+    pub drag_press: Option<(crate::PointerButton, crate::Modifiers)>,
 }
 
 /// Keeps tracks of what widget has keyboard focus

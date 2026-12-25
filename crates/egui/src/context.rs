@@ -545,35 +545,48 @@ impl ContextImpl {
             layers.sort_by(|&a, &b| self.memory.areas().compare_order(a, b));
 
             let interact_radius = self.memory.options.style().interaction.interact_radius;
-            let hit_test_at = |pos| {
-                crate::hit_test::hit_test(
+            let has_qualified = !viewport.prev_pass.widgets.primary_modifiers.is_empty();
+            let hit_test_at = |pos, button, modifiers| {
+                crate::hit_test::hit_test_for_pointer(
                     &viewport.prev_pass.widgets,
                     &layers,
                     &self.memory.to_global,
                     pos,
                     interact_radius,
+                    button,
+                    modifiers,
                 )
             };
 
             let interact_pos = viewport.input.pointer.interact_pos();
-            viewport.hits = interact_pos.map(hit_test_at).unwrap_or_default();
+            let held = viewport.input.modifiers;
+            viewport.hits = interact_pos
+                .map(|pos| hit_test_at(pos, crate::PointerButton::Primary, held))
+                .unwrap_or_default();
 
             // The pointer may have moved on after a press in the same pass
             // (a quick drag, or a slow frame), so each press goes to the widgets
-            // under its own position:
-            let press_hits: Vec<(Pos2, WidgetHits)> = viewport
+            // under its own position. Qualified presses must also be recomputed at interact_pos:
+            // their captured modifiers can differ from the final held state. Key by event ordinal,
+            // since presses at one position can have different buttons and modifier snapshots.
+            let press_hits: Vec<(usize, WidgetHits)> = viewport
                 .input
                 .pointer
                 .pointer_events
                 .iter()
-                .filter_map(|event| match event {
-                    PointerEvent::Pressed { position, button }
-                        if self.memory.press_is_swallowed(*position, *button) =>
-                    {
-                        Some((*position, WidgetHits::default()))
+                .enumerate()
+                .filter_map(|(event_index, event)| match event {
+                    PointerEvent::Pressed {
+                        position, button, ..
+                    } if self.memory.press_is_swallowed(*position, *button) => {
+                        Some((event_index, WidgetHits::default()))
                     }
-                    PointerEvent::Pressed { position, .. } if Some(*position) != interact_pos => {
-                        Some((*position, hit_test_at(*position)))
+                    PointerEvent::Pressed {
+                        position,
+                        button,
+                        modifiers,
+                    } if has_qualified || Some(*position) != interact_pos => {
+                        Some((event_index, hit_test_at(*position, *button, *modifiers)))
                     }
                     _ => None,
                 })
@@ -583,9 +596,22 @@ impl ContextImpl {
                 &viewport.interact_widgets,
                 &viewport.prev_pass.widgets,
                 &viewport.hits,
+                |button, modifiers| {
+                    // Reuse hover hits unless the pending owner's press admitted different widgets.
+                    if has_qualified
+                        && (button != crate::PointerButton::Primary || modifiers != held)
+                    {
+                        interact_pos.map(|pos| hit_test_at(pos, button, modifiers))
+                    } else {
+                        None
+                    }
+                },
                 &press_hits,
                 &viewport.input,
-                self.memory.interaction_mut(),
+                self.memory
+                    .interactions
+                    .entry(self.memory.viewport_id)
+                    .or_default(),
             );
         }
 
@@ -1643,6 +1669,16 @@ impl Context {
         allow_focus: bool,
         options: crate::InteractOptions,
     ) -> Response {
+        self.create_widget_with_primary_modifiers(w, allow_focus, options, None)
+    }
+
+    pub(crate) fn create_widget_with_primary_modifiers(
+        &self,
+        w: WidgetRect,
+        allow_focus: bool,
+        options: crate::InteractOptions,
+        required: Option<crate::PrimaryModifiers>,
+    ) -> Response {
         debug_assert!(!w.rect.any_nan(), "widget rect is NaN: {:?}", w.rect);
 
         let interested_in_focus = w.enabled
@@ -1656,7 +1692,10 @@ impl Context {
             // We add all widgets here, even non-interactive ones,
             // because we need this list not only for checking for blocking widgets,
             // but also to know when we have reached the widget we are checking for cover.
-            viewport.this_pass.widgets.insert(w.layer_id, w, options);
+            viewport
+                .this_pass
+                .widgets
+                .insert_with_primary_modifiers(w.layer_id, w, options, required);
 
             if allow_focus && interested_in_focus {
                 ctx.memory.interested_in_focus(w.id, w.layer_id);
@@ -1787,6 +1826,19 @@ impl Context {
             })
         })
         .map(|widget_rect| self.get_response(widget_rect))
+    }
+
+    /// Extend the registration used by `read_response`, even before this pass places it again.
+    pub(crate) fn widget_primary_modifiers(&self, id: Id) -> Option<crate::PrimaryModifiers> {
+        self.write(|ctx| {
+            let viewport = ctx.viewport();
+            let widgets = if viewport.this_pass.widgets.contains(id) {
+                &viewport.this_pass.widgets
+            } else {
+                &viewport.prev_pass.widgets
+            };
+            widgets.primary_modifiers.get(&id).copied()
+        })
     }
 
     /// Rectangles that could receive pointer input in the last completed pass.
@@ -2480,7 +2532,8 @@ impl Context {
 
     /// The widgets at `pos` in `viewport`, as the last finished pass of the viewport placed them: the ids of every
     /// widget that contains `pos` (back to front), and of the widget a click and a drag starting there would reach.
-    /// The same hit test a pass runs at the pointer. `None` before the viewport's first pass.
+    /// Uses the primary pointer and the last pass's held modifiers, just like hover.
+    /// Returns `None` before the viewport's first pass.
     ///
     /// A [pointer-move gate](Self::set_pointer_move_gate) can compare the answers for the last and the new position:
     /// equal answers mean egui's hover state does not change.
@@ -2500,12 +2553,14 @@ impl Context {
                 .collect();
             layers.sort_by(|&a, &b| areas.compare_order(a, b));
             let radius = ctx.memory.options.style().interaction.interact_radius;
-            let hits = crate::hit_test::hit_test(
+            let hits = crate::hit_test::hit_test_for_pointer(
                 &state.prev_pass.widgets,
                 &layers,
                 &ctx.memory.to_global,
                 pos,
                 radius,
+                crate::PointerButton::Primary,
+                state.input.modifiers,
             );
             Some((
                 hits.contains_pointer
@@ -4659,7 +4714,18 @@ impl Context {
                     }
                 }
             }
-            crate::PassRecords::new(shapes, widgets, nodes, parents)
+            let primary_modifiers = widgets
+                .iter()
+                .filter_map(|widget| {
+                    this_pass
+                        .primary_modifiers
+                        .get(&widget.id)
+                        .map(|required| (widget.id, *required))
+                })
+                .collect();
+            let mut records = crate::PassRecords::new(shapes, widgets, nodes, parents);
+            records.primary_modifiers = primary_modifiers;
+            records
         })
     }
 
@@ -4697,10 +4763,11 @@ impl Context {
                 let widget = if same { *widget } else { shift.widget(widget) };
                 // A replayed widget is used this pass: one that holds focus keeps it (`Focus::end_pass`).
                 viewport.this_pass.used_ids.insert(widget.id, widget.rect);
-                viewport.this_pass.widgets.insert(
+                viewport.this_pass.widgets.insert_with_primary_modifiers(
                     widget.layer_id,
                     widget,
                     crate::InteractOptions::default(),
+                    records.primary_modifiers.get(&widget.id).copied(),
                 );
             }
             let Some(state) = viewport.this_pass.accesskit_state.as_mut() else {

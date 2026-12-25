@@ -985,6 +985,8 @@ pub(crate) enum PointerEvent {
     Pressed {
         position: Pos2,
         button: PointerButton,
+        #[cfg_attr(feature = "serde", serde(default))]
+        modifiers: Modifiers,
     },
     Released {
         click: Option<Click>,
@@ -1199,6 +1201,7 @@ impl PointerState {
                         self.pointer_events.push(PointerEvent::Pressed {
                             position: pos,
                             button,
+                            modifiers,
                         });
                     } else {
                         // Released
