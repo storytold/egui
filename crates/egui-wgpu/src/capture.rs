@@ -1,7 +1,15 @@
 use egui::ScreenshotCallback;
+#[cfg(feature = "winit")]
+use egui::mutex::Mutex;
 use epaint::ColorImage;
 use std::sync::Arc;
 use wgpu::{BindGroupLayout, MultisampleState, StoreOp};
+
+#[cfg(feature = "winit")]
+pub(crate) struct CapturedScreenshot {
+    pub image: Arc<ColorImage>,
+    pub callbacks: Vec<ScreenshotCallback>,
+}
 
 /// A texture and a buffer for reading the rendered frame back to the cpu.
 ///
@@ -186,11 +194,44 @@ impl CaptureState {
         buffer
     }
 
-    /// Handles copying from the [`CaptureState`] texture to the surface texture and the cpu
-    /// This function is non-blocking and will send the data to the given sender when it's ready.
+    /// Reads the copied texture data back to the CPU without blocking and calls the callbacks
+    /// when it is ready. wgpu can run these callbacks during a later poll or queue submission.
     /// Pass in the buffer returned from [`CaptureState::copy_textures`].
     /// Make sure to call this after the encoder has been submitted.
     pub fn read_screen_rgba(&self, buffer: wgpu::Buffer, callbacks: Vec<ScreenshotCallback>) {
+        self.read_screen_rgba_with_callback(buffer, move |image| {
+            for callback in callbacks {
+                callback.complete(Arc::clone(&image));
+            }
+        });
+    }
+
+    /// Queues the image and its callbacks when the readback finishes, for completion outside
+    /// wgpu's poll and submission calls. Requests a repaint after queuing to wake the app.
+    /// `running` is held until the readback finishes or fails, or wgpu drops it.
+    #[cfg(feature = "winit")]
+    pub(crate) fn read_screen_rgba_queued(
+        &self,
+        buffer: wgpu::Buffer,
+        callbacks: Vec<ScreenshotCallback>,
+        completed: Arc<Mutex<Vec<CapturedScreenshot>>>,
+        context: egui::Context,
+        running: Arc<()>,
+    ) {
+        self.read_screen_rgba_with_callback(buffer, move |image| {
+            completed
+                .lock()
+                .push(CapturedScreenshot { image, callbacks });
+            context.request_repaint();
+            drop(running);
+        });
+    }
+
+    fn read_screen_rgba_with_callback(
+        &self,
+        buffer: wgpu::Buffer,
+        on_ready: impl FnOnce(Arc<ColorImage>) + Send + 'static,
+    ) {
         #[allow(clippy::allow_attributes, clippy::arc_with_non_send_sync)] // For wasm
         let buffer = Arc::new(buffer);
         let buffer_clone = Arc::clone(&buffer);
@@ -241,9 +282,7 @@ impl CaptureState {
                 [tex_extent.width as usize, tex_extent.height as usize],
                 pixels,
             ));
-            for callback in callbacks {
-                callback.complete(Arc::clone(&image));
-            }
+            on_ready(image);
         });
     }
 }

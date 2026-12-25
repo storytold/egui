@@ -346,7 +346,11 @@ pub struct Style {
     /// collapsed collapsing-header triangles point left,
     /// and window title bars put the close button on the left and the collapse button on the right.
     ///
-    /// This does not change how [`crate::Ui`] lays out widgets; use a right-to-left [`crate::Layout`] for that.
+    /// Menus ([`crate::Popup::menu`], submenus, context menus and combo box lists) align their items
+    /// to the right, and [`crate::Ui::horizontal`] rows directly in them run right to left.
+    /// Buttons with a [`crate::Button::shortcut_text`] show it on the left.
+    ///
+    /// Apart from that, this does not change how [`crate::Ui`] lays out widgets; use a right-to-left [`crate::Layout`] for that.
     ///
     /// Default: `false`.
     pub right_to_left: bool,

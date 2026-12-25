@@ -44,7 +44,10 @@ use crate::epaint::textures::TexturesDelta;
 use crate::{
     App, AppCreator, CreationContext, NativeOptions, Result, RootViewportMode, Storage,
     ViewportOpenStage,
-    native::{epi_integration::EpiIntegration, winit_integration::sleep_if_invisible_or_minimized},
+    native::{
+        epi_integration::EpiIntegration,
+        winit_integration::{paints_immediate_viewport, sleep_if_invisible_or_minimized},
+    },
 };
 
 // ----------------------------------------------------------------------------
@@ -166,6 +169,11 @@ struct Viewport {
     /// Declared before `window` so that dropping the viewport reports the detach first.
     window_attachment: Option<super::viewport_hooks::WindowAttachment>,
 
+    /// The owner this window was created with, which a modal window keeps disabled
+    /// ([`egui::ViewportBuilder::with_modal`]). Declared before `window` so that dropping the
+    /// viewport enables the owner before the window is destroyed.
+    ownership: super::winit_integration::WindowOwnership,
+
     // These three live and die together.
     // TODO(emilk): clump them together into one struct!
     gl_surface: Option<glutin::surface::Surface<glutin::surface::WindowSurface>>,
@@ -230,6 +238,11 @@ impl Viewport {
             None,
             &self.deferred_commands,
         );
+        // Before the commands run, so a hidden modal window's owner is enabled first.
+        if !self.show_after_first_paint {
+            let shown = self.requested_visible.or(self.builder.visible) != Some(false);
+            self.ownership.set_shown(&self.builder, shown);
+        }
         let commands = core::mem::take(&mut self.deferred_commands);
         if let Some(transparent) = last_transparent_command(&commands) {
             self.transparent_hint = transparent;
@@ -358,15 +371,19 @@ fn create_window_for_viewport(
     event_loop: &ActiveEventLoop,
     startup_notify: bool,
     restore_geometry: Option<egui_winit::RecreatedWindowBounds>,
+    owner: Option<egui_winit::OwnerHandle>,
 ) -> Result<(Arc<Window>, ViewportInfo)> {
-    let window_attributes = egui_winit::apply_monitor_to_window_attributes(
-        egui_winit::create_winit_window_attributes_with_startup_notify(
-            egui_ctx,
-            builder.clone(),
-            startup_notify,
+    let window_attributes = egui_winit::apply_owner_to_window_attributes(
+        egui_winit::apply_monitor_to_window_attributes(
+            egui_winit::create_winit_window_attributes_with_startup_notify(
+                egui_ctx,
+                builder.clone(),
+                startup_notify,
+            ),
+            builder,
+            event_loop,
         ),
-        builder,
-        event_loop,
+        owner,
     );
     let window_attributes = if let Some(geometry) = restore_geometry {
         geometry.apply_to_window_attributes(window_attributes, event_loop)
@@ -458,7 +475,7 @@ impl<'app> GlowWinitApp<'app> {
 
         if !logical_root {
             // Creates the window - must come before we create our glow context.
-            glutin_window_context.initialize_window(ViewportId::ROOT, event_loop)?;
+            glutin_window_context.initialize_window(ViewportId::ROOT, event_loop, &[])?;
             let viewport = &glutin_window_context.viewports[&ViewportId::ROOT];
             let window = viewport.window.as_ref().unwrap();
             epi_integration::apply_window_settings(window, window_settings);
@@ -598,6 +615,7 @@ impl<'app> GlowWinitApp<'app> {
                 } else {
                     event_loop.display_handle().map(|h| h.as_raw())
                 },
+                owned_display_handle: Some(event_loop.owned_display_handle()),
                 raw_window_handle: window
                     .as_ref()
                     .ok_or(raw_window_handle::HandleError::NotSupported)
@@ -1324,6 +1342,7 @@ impl GlowWinitRunning<'_> {
                                 .flat_map(|output| &output.commands),
                         ),
                     ) != Some(false);
+                    viewport.ownership.set_shown(&viewport.builder, visible);
                     window.set_visible(visible);
                     viewport.requested_visible = Some(visible);
                 }
@@ -1461,6 +1480,13 @@ impl GlowWinitRunning<'_> {
                     && let Some(viewport) = glutin.viewports.get_mut(&viewport_id)
                 {
                     viewport.info.occluded = Some(*is_occluded);
+
+                    // `update_viewport_info` doesn't read `minimized` on macOS once the window
+                    // exists, so nothing clears it when the window is restored from the Dock;
+                    // only `Occluded(false)` arrives then.
+                    if cfg!(target_os = "macos") && !*is_occluded {
+                        viewport.info.minimized = Some(false);
+                    }
                 }
             }
 
@@ -1766,6 +1792,7 @@ impl GlutinWindowContext {
                 actions_requested: Default::default(),
                 viewport_ui_cb: None,
                 window_attachment: None,
+                ownership: Default::default(),
                 gl_surface: None,
                 window: window.map(Arc::new),
                 egui_winit: None,
@@ -1809,7 +1836,7 @@ impl GlutinWindowContext {
         if logical_root {
             slf.make_controller_current()?;
         } else {
-            slf.initialize_window(ViewportId::ROOT, event_loop)?;
+            slf.initialize_window(ViewportId::ROOT, event_loop, &[])?;
         }
 
         Ok(slf)
@@ -1883,12 +1910,23 @@ impl GlutinWindowContext {
     fn initialize_all_windows(&mut self, event_loop: &ActiveEventLoop) {
         profiling::function_scope!();
 
-        let viewports: Vec<ViewportId> = self.viewports.keys().copied().collect();
+        // The orphans are dropped, and their owners come first.
+        let mut viewports: Vec<ViewportId> = self.viewports.keys().copied().collect();
+        if super::winit_integration::has_owned_windows(
+            self.viewports
+                .values()
+                .map(|viewport| viewport.builder.owner),
+        ) {
+            self.drop_orphaned_windows(None);
+            super::winit_integration::sort_owners_first(&mut viewports, |id| {
+                self.viewports.get(&id)?.builder.owner
+            });
+        }
 
         for viewport_id in viewports {
             if self.failed_opens.is_some() {
                 if self.viewports[&viewport_id].class == ViewportClass::Deferred {
-                    self.initialize_document(viewport_id, event_loop);
+                    self.initialize_document(viewport_id, event_loop, &[]);
                     if let Some(window) = self.window_opt(viewport_id)
                         && self.viewports[&viewport_id].show_after_first_paint
                     {
@@ -1897,15 +1935,23 @@ impl GlutinWindowContext {
                 }
                 continue;
             }
-            if let Err(err) = self.initialize_window(viewport_id, event_loop) {
+            if let Err(err) = self.initialize_window(viewport_id, event_loop, &[]) {
                 log::error!("Failed to initialize a window for viewport {viewport_id:?}: {err}");
             }
         }
     }
 
     /// Attach a document without publishing a partial window or dropping the live GL context.
+    ///
+    /// An owner in `orphans` counts as windowless (see [`Self::drop_orphaned_windows`]).
     #[expect(unsafe_code)]
-    fn initialize_document(&mut self, id: ViewportId, event_loop: &ActiveEventLoop) {
+    fn initialize_document(
+        &mut self,
+        id: ViewportId,
+        event_loop: &ActiveEventLoop,
+        orphans: &[ViewportId],
+    ) {
+        let owner = self.resolve_owner(id, orphans);
         let Some(viewport) = self.viewports.get_mut(&id) else {
             return;
         };
@@ -1928,6 +1974,7 @@ impl GlutinWindowContext {
                         event_loop,
                         false,
                         restore_geometry,
+                        owner.window(),
                     )
                     .map_err(|error| (ViewportOpenStage::Window, error))
                 },
@@ -1983,6 +2030,7 @@ impl GlutinWindowContext {
             viewport.restore_geometry = pending_geometry;
             egui_winit::update_viewport_info(&mut info, &self.egui_ctx, &window, true);
         }
+        viewport.ownership = super::winit_integration::WindowOwnership::new(owner);
         let mut state = egui_winit::State::new(
             self.egui_ctx.clone(),
             id,
@@ -2020,15 +2068,85 @@ impl GlutinWindowContext {
         );
     }
 
+    /// The owner to create the window of viewport `id` with
+    /// ([`egui::ViewportBuilder::with_owner`]).
+    /// Counts the owners in `orphans` as windowless.
+    fn resolve_owner(
+        &self,
+        id: ViewportId,
+        orphans: &[ViewportId],
+    ) -> super::winit_integration::CreatedOwner<egui_winit::OwnerHandle> {
+        super::winit_integration::resolve_owner(
+            id,
+            orphans,
+            |id| self.viewports.get(&id)?.builder.owner,
+            |id| self.viewports.get(&id)?.window.clone(),
+        )
+    }
+
+    /// Drops the windows of the viewports [`super::winit_integration::orphaned_windows`] finds,
+    /// of viewport `only` if given, so they are created again, owned by their owner's current
+    /// window. Returns every orphan found, also those not dropped.
+    fn drop_orphaned_windows(&mut self, only: Option<ViewportId>) -> Vec<ViewportId> {
+        // Most windows have no owner.
+        if only.is_some_and(|id| {
+            self.viewports
+                .get(&id)
+                .is_none_or(|viewport| viewport.builder.owner.is_none())
+        }) {
+            return Vec::new();
+        }
+        let links = self
+            .viewports
+            .iter()
+            .map(|(id, viewport)| {
+                let link = super::winit_integration::OwnerLink {
+                    window: viewport.window.as_ref().map(|window| window.id()),
+                    owner: viewport.builder.owner,
+                    created_with: viewport.ownership.created_with(),
+                };
+                (*id, link)
+            })
+            .collect();
+        let orphans = super::winit_integration::orphaned_windows(&links);
+        for &id in &orphans {
+            if only.is_some_and(|only| only != id) {
+                continue;
+            }
+            let Some(viewport) = self.viewports.get_mut(&id) else {
+                continue;
+            };
+            log::debug!("Viewport {id:?} lost its window with its owner's; creating it again");
+            // The window is already destroyed: its last recorded geometry is all that is left.
+            viewport.restore_geometry = egui_winit::RecreatedWindowBounds::from_info(
+                &viewport.info,
+                self.egui_ctx.zoom_factor(),
+            );
+            super::viewport_hooks::sync_window(&mut viewport.window_attachment, id, None);
+            viewport.ownership = Default::default();
+            viewport.window = None;
+            viewport.egui_winit = None;
+            viewport.gl_surface = None;
+            if self.current_viewport == Some(id) {
+                self.current_viewport = None;
+            }
+        }
+        orphans
+    }
+
     /// Create a surface, window, and winit integration for the viewport, if missing.
+    ///
+    /// An owner in `orphans` counts as windowless (see [`Self::drop_orphaned_windows`]).
     #[expect(unsafe_code)]
     pub(crate) fn initialize_window(
         &mut self,
         viewport_id: ViewportId,
         event_loop: &ActiveEventLoop,
+        orphans: &[ViewportId],
     ) -> Result {
         profiling::function_scope!();
 
+        let owner = self.resolve_owner(viewport_id, orphans);
         let viewport = self
             .viewports
             .get_mut(&viewport_id)
@@ -2050,6 +2168,7 @@ impl GlutinWindowContext {
                 event_loop,
                 true,
                 viewport.restore_geometry,
+                owner.window(),
             )?;
             if let Some(geometry) = viewport.restore_geometry.take() {
                 viewport.restore_geometry =
@@ -2064,6 +2183,7 @@ impl GlutinWindowContext {
             viewport.show_after_first_paint =
                 viewport.requested_visible.or(viewport.builder.visible) != Some(false);
             viewport.transparent_hint = viewport.builder.transparent.unwrap_or(false);
+            viewport.ownership = super::winit_integration::WindowOwnership::new(owner);
             viewport.window.insert(window)
         };
 
@@ -2182,6 +2302,7 @@ impl GlutinWindowContext {
         for (id, viewport) in &mut self.viewports {
             super::viewport_hooks::sync_window(&mut viewport.window_attachment, *id, None);
             viewport.gl_surface = None;
+            viewport.ownership = Default::default();
             viewport.window = None;
         }
         self.current_viewport = None;
@@ -2320,12 +2441,14 @@ impl GlutinWindowContext {
             }
         }
 
-        // Create windows for any new viewports:
-        self.initialize_all_windows(event_loop);
-
+        // Pruned first: Windows destroys the windows a removed viewport's window owns, and they
+        // are created again here.
         if prune {
             self.remove_viewports_not_in(viewport_output);
         }
+
+        // Create windows for any new viewports:
+        self.initialize_all_windows(event_loop);
     }
 }
 
@@ -2391,6 +2514,7 @@ fn initialize_or_update_viewport<'a>(
                 actions_requested: Default::default(),
                 viewport_ui_cb,
                 window_attachment: None,
+                ownership: Default::default(),
                 window: None,
                 egui_winit: None,
                 gl_surface: None,
@@ -2439,6 +2563,7 @@ fn initialize_or_update_viewport<'a>(
                     )
                 });
                 super::viewport_hooks::sync_window(&mut viewport.window_attachment, ids.this, None);
+                viewport.ownership = Default::default();
                 viewport.window = None;
                 viewport.egui_winit = None;
                 viewport.gl_surface = None;
@@ -2507,13 +2632,15 @@ fn render_immediate_viewport(
             builder,
             None,
         );
+        // Its owner may have got a new window earlier in this pass.
+        let orphans = glutin.drop_orphaned_windows(Some(viewport_id));
 
         let ret = event_loop_context::with_current_event_loop(|event_loop| {
             if glutin.failed_opens.is_some() {
-                glutin.initialize_document(viewport_id, event_loop);
+                glutin.initialize_document(viewport_id, event_loop, &orphans);
                 Ok(())
             } else {
-                glutin.initialize_window(viewport_id, event_loop)
+                glutin.initialize_window(viewport_id, event_loop, &orphans)
             }
         });
 
@@ -2565,8 +2692,6 @@ fn render_immediate_viewport(
 
     // ---------------------------------------------------
 
-    let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
-
     let mut glutin = glutin.borrow_mut();
     let logical_root = glutin.failed_opens.is_some();
 
@@ -2598,55 +2723,59 @@ fn render_immediate_viewport(
         return;
     };
 
-    let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
+    if paints_immediate_viewport(&viewport.info, viewport.show_after_first_paint) {
+        let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+        let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
 
-    change_gl_context(
-        current_gl_context,
-        not_current_gl_context,
-        current_viewport,
-        viewport_id,
-        gl_surface,
-    );
-
-    let current_gl_context = current_gl_context.as_ref().unwrap();
-
-    if !gl_surface.is_current(current_gl_context) {
-        log::error!(
-            "egui::show_viewport_immediate: viewport {:?} ({:?}) was not created on main thread.",
-            viewport.ids.this,
-            viewport.builder.title
+        change_gl_context(
+            current_gl_context,
+            not_current_gl_context,
+            current_viewport,
+            viewport_id,
+            gl_surface,
         );
-    }
 
-    egui_glow::painter::clear(
-        painter.borrow().gl(),
-        screen_size_in_pixels,
-        [0.0, 0.0, 0.0, 0.0],
-    );
+        let current_gl_context = current_gl_context.as_ref().unwrap();
 
-    painter.borrow_mut().paint_and_update_textures(
-        screen_size_in_pixels,
-        pixels_per_point,
-        &clipped_primitives,
-        pending_delta,
-    );
+        if !gl_surface.is_current(current_gl_context) {
+            log::error!(
+                "egui::show_viewport_immediate: viewport {:?} ({:?}) was not created on main thread.",
+                viewport.ids.this,
+                viewport.builder.title
+            );
+        }
 
-    // For windowless documents on Wayland, winit declares non-transparent windows fully opaque. This pass
-    // cleared to transparent black and painted on top of that, so the buffer still has alpha
-    // below one wherever nothing opaque was painted. Some compositors then show stale pixels of
-    // whatever was beneath the window there, so make the buffer as opaque as its declaration.
-    // The swap below commits the opaque region last given to winit, which `transparent_hint`
-    // follows as each command is applied. `Transparent` commands from this pass are applied
-    // after the swap, so like the region they take effect with the next frame.
-    if use_opaque_immediate_framebuffer(logical_root, transparent_hint) && is_wayland_window(window)
-    {
-        make_default_framebuffer_opaque(painter.borrow().gl());
-    }
+        egui_glow::painter::clear(
+            painter.borrow().gl(),
+            screen_size_in_pixels,
+            [0.0, 0.0, 0.0, 0.0],
+        );
 
-    {
-        profiling::scope!("swap_buffers");
-        if let Err(err) = gl_surface.swap_buffers(current_gl_context) {
-            log::error!("swap_buffers failed: {err}");
+        painter.borrow_mut().paint_and_update_textures(
+            screen_size_in_pixels,
+            pixels_per_point,
+            &clipped_primitives,
+            pending_delta,
+        );
+
+        // For windowless documents on Wayland, winit declares non-transparent windows fully opaque. This pass
+        // cleared to transparent black and painted on top of that, so the buffer still has alpha
+        // below one wherever nothing opaque was painted. Some compositors then show stale pixels of
+        // whatever was beneath the window there, so make the buffer as opaque as its declaration.
+        // The swap below commits the opaque region last given to winit, which `transparent_hint`
+        // follows as each command is applied. `Transparent` commands from this pass are applied
+        // after the swap, so like the region they take effect with the next frame.
+        if use_opaque_immediate_framebuffer(logical_root, transparent_hint)
+            && is_wayland_window(window)
+        {
+            make_default_framebuffer_opaque(painter.borrow().gl());
+        }
+
+        {
+            profiling::scope!("swap_buffers");
+            if let Err(err) = gl_surface.swap_buffers(current_gl_context) {
+                log::error!("swap_buffers failed: {err}");
+            }
         }
     }
     if core::mem::take(&mut viewport.show_after_first_paint) {
@@ -2683,6 +2812,7 @@ fn render_immediate_viewport(
                     .flat_map(|output| &output.commands),
             ),
         ) != Some(false);
+        viewport.ownership.set_shown(&viewport.builder, visible);
         window.set_visible(visible);
         viewport.requested_visible = Some(visible);
     }
@@ -2701,7 +2831,7 @@ fn render_immediate_viewport(
         );
     }
 
-    egui_winit.handle_platform_output(window, platform_output);
+    event_loop_context::handle_platform_output(egui_winit, window, platform_output);
 
     event_loop_context::with_current_event_loop(|event_loop| {
         let prune = glutin.failed_opens.is_none();

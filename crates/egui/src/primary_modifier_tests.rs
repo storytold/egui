@@ -19,6 +19,9 @@ struct Seen {
     over: bool,
     raw_hover: bool,
     over_hover: bool,
+    raw_contains: bool,
+    over_contains: bool,
+    over_down: bool,
     raw_drag: bool,
     over_drag: bool,
     secondary: bool,
@@ -502,6 +505,8 @@ fn layered_frame(ctx: &Context, events: Vec<Event>, extend: bool) -> Seen {
         |ui| {
             let raw = ui.interact(rect, Id::unique("raw control"), Sense::click_and_drag());
             seen.raw = raw.clicked();
+            seen.raw_hover = raw.hovered();
+            seen.raw_contains = raw.contains_pointer();
             seen.raw_drag = raw.dragged();
             seen.secondary = raw.secondary_clicked();
             let layer = crate::LayerId::new(crate::Order::Foreground, Id::unique("foreground"));
@@ -521,6 +526,9 @@ fn layered_frame(ctx: &Context, events: Vec<Event>, extend: bool) -> Seen {
                 over = over.interact(Sense::drag());
             }
             seen.over = over.clicked();
+            seen.over_hover = over.hovered();
+            seen.over_contains = over.contains_pointer();
+            seen.over_down = over.is_pointer_button_down_on();
             seen.over_drag = over.dragged();
         },
     )
@@ -586,5 +594,92 @@ fn widgets_at_uses_the_current_hover_modifiers() {
         let (_, click, drag) = ctx.widgets_at(crate::ViewportId::ROOT, pos).unwrap();
         assert_eq!(click, Some(Id::unique(target)));
         assert_eq!(drag, click);
+    }
+}
+
+#[test]
+fn pending_qualified_press_keeps_its_owner_while_hover_uses_held_modifiers() {
+    let ctx = context();
+    let at = pos2(50.0, 50.0);
+    layered_frame(&ctx, vec![Event::PointerMoved(at)], false);
+    let down = layered_frame(
+        &ctx,
+        vec![
+            Event::ModifiersChanged(Modifiers::ALT),
+            button(true, Modifiers::ALT),
+        ],
+        false,
+    );
+    assert!(
+        down.over_hover && down.over_contains && down.over_down && !down.over_drag,
+        "{down:?}"
+    );
+
+    let held = layered_frame(&ctx, vec![Event::ModifiersChanged(Modifiers::NONE)], false);
+    assert!(
+        !held.over_hover && !held.over_contains && held.over_down && !held.over_drag,
+        "{held:?}"
+    );
+    // Containment returns to the underlying widget, but egui suppresses its hover
+    // while a different widget owns the press.
+    assert!(
+        held.raw_contains && !held.raw_hover && !held.raw_drag,
+        "{held:?}"
+    );
+
+    let up = layered_frame(&ctx, vec![button(false, Modifiers::NONE)], false);
+    assert!(up.over && !up.raw && !up.over_down, "{up:?}");
+}
+
+#[test]
+fn visible_registration_replaces_the_invisible_sizing_policy() {
+    let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(100.0, 80.0));
+    let id = Id::unique("visible replacement");
+    for visible_qualified in [false, true] {
+        for modifiers in [Modifiers::NONE, Modifiers::ALT] {
+            let ctx = context();
+            let mut clicks = (false, false);
+            for events in [
+                vec![Event::PointerMoved(pos2(50.0, 50.0))],
+                vec![button(true, modifiers), button(false, modifiers)],
+            ] {
+                ctx.run_ui(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let raw = ui.interact(rect, Id::unique("raw control"), Sense::click());
+                        let hidden = ui.new_child(crate::UiBuilder::new().invisible());
+                        if visible_qualified {
+                            hidden.interact(rect, id, Sense::click());
+                        } else {
+                            hidden.interact_opt_with_primary_modifiers(
+                                rect,
+                                id,
+                                Sense::click(),
+                                InteractOptions::default(),
+                                PrimaryModifiers::exact(Modifiers::ALT),
+                            );
+                        }
+                        let visible = if visible_qualified {
+                            ui.interact_opt_with_primary_modifiers(
+                                rect,
+                                id,
+                                Sense::click(),
+                                InteractOptions::default(),
+                                PrimaryModifiers::exact(Modifiers::ALT),
+                            )
+                        } else {
+                            ui.interact(rect, id, Sense::click())
+                        };
+                        clicks = (raw.clicked(), visible.clicked());
+                    },
+                )
+                .drop_without_applying_deltas();
+            }
+            let overlay_click = !visible_qualified || modifiers == Modifiers::ALT;
+            assert_eq!(clicks, (!overlay_click, overlay_click));
+        }
     }
 }

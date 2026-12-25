@@ -981,7 +981,9 @@ impl Ui {
     }
 
     /// Register a primary-pointer widget whose presses require one of the exact raw combinations.
-    /// Hover uses currently held modifiers. A started gesture keeps its owner when modifiers change.
+    /// Hit-testing for hover and pointer containment uses currently held modifiers.
+    /// A pending click or captured drag keeps its owner when modifiers change, even if the
+    /// owner's hover or containment changes before the click or drag is established.
     /// Other buttons pass through when starting a new gesture; keyboard activation is unchanged.
     /// Register it before the input frame, like ordinary egui hit targets. Repeated registrations
     /// of the same id union admissions. An unrestricted registration admits every press.
@@ -1008,21 +1010,23 @@ impl Ui {
     ) -> Response {
         self.ctx().register_accesskit_parent(id, self.unique_id);
 
-        self.ctx().create_widget_with_primary_modifiers(
-            WidgetRect {
-                id,
-                parent_id: self.unique_id,
-                layer_id: self.layer_id(),
-                rect,
-                interact_rect: self.clip_rect().intersect(rect),
-                sense,
-                enabled: self.enabled && options.enabled,
-                visible: self.is_visible(),
-            },
-            true,
-            options,
-            required,
-        )
+        self.ctx()
+            .create_widget_with_primary_modifiers(
+                WidgetRect {
+                    id,
+                    parent_id: self.unique_id,
+                    layer_id: self.layer_id(),
+                    rect,
+                    interact_rect: self.clip_rect().intersect(rect),
+                    sense,
+                    enabled: self.enabled && options.enabled,
+                    visible: self.is_visible(),
+                },
+                true,
+                options,
+                required,
+            )
+            .with_ui_direction(self.style().right_to_left)
     }
 
     /// Run `add_contents`, then mark every input widget it added that has no accessible name
@@ -1136,7 +1140,7 @@ impl Ui {
         if self.should_close() {
             response.set_close();
         }
-        response
+        response.with_ui_direction(self.style().right_to_left)
     }
 
     /// Update the [`WidgetRect`] created in [`Ui::new`] or [`Ui::new_child`] with the current
@@ -1171,7 +1175,7 @@ impl Ui {
         if self.should_close() {
             response.set_close();
         }
-        response
+        response.with_ui_direction(self.style().right_to_left)
     }
 
     /// Is the pointer (mouse/touch) above this rectangle in this [`Ui`]?
