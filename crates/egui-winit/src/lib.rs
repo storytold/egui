@@ -5396,16 +5396,21 @@ fn windows_virtual_key(physical_key: winit::keyboard::PhysicalKey) -> Option<u32
 /// key's position, `'`. A Ctrl+Alt shortcut names the key, so with both held the press is what
 /// the key types without modifiers. The `AltGr` key itself reports neither Ctrl nor Alt, so
 /// presses with it keep the level they type.
+///
+/// Only a character replaces the logical key: winit reads `key_without_modifiers` as if `NumLock`
+/// were off, so a numpad digit is a named key there, and Ctrl+Alt+0 on the numpad would arrive as
+/// Ctrl+Alt+Insert, which copies.
 #[cfg(any(target_os = "windows", test))]
 fn windows_shortcut_key(
     logical_key: &winit::keyboard::Key,
     key_without_modifiers: winit::keyboard::Key,
     modifiers: egui::Modifiers,
 ) -> winit::keyboard::Key {
-    if modifiers.ctrl && modifiers.alt {
-        key_without_modifiers
-    } else {
-        logical_key.clone()
+    match key_without_modifiers {
+        winit::keyboard::Key::Character(_) if modifiers.ctrl && modifiers.alt => {
+            key_without_modifiers
+        }
+        _ => logical_key.clone(),
     }
 }
 
@@ -7299,10 +7304,13 @@ mod tests {
         use egui::Key;
         use winit::keyboard::{Key as WinitKey, NativeKey};
         const OEM_7: u32 = 0xDE; // VK_OEM_7
+        const NUMPAD0: u32 = 0x60; // VK_NUMPAD0
         let vk = |c: char| Some(c as u32);
         let t = |s: &str| WinitKey::Character(s.into());
         // No character on the key at the AltGr level: `ToUnicodeEx` finds none.
         let none = |vk: u32| WinitKey::Unidentified(NativeKey::Windows(vk as u16));
+        // `key_without_modifiers` reads the numpad as if NumLock were off.
+        let insert = WinitKey::Named(winit::keyboard::NamedKey::Insert);
         let ctrl_alt = egui::Modifiers::CTRL | egui::Modifiers::ALT;
 
         // (layout, key with Ctrl+Alt (the AltGr level), without modifiers, virtual key, expected)
@@ -7313,6 +7321,14 @@ mod tests {
             ("German", t("@"), t("q"), vk('Q'), Key::Q),
             ("German", t("["), t("8"), vk('8'), Key::Num8),
             ("US", none('I' as u32), t("i"), vk('I'), Key::I),
+            (
+                "NumLock on",
+                t("0"),
+                insert.clone(),
+                Some(NUMPAD0),
+                Key::Num0,
+            ),
+            ("NumLock off", insert.clone(), insert, None, Key::Insert),
         ];
         for (layout, altgr, plain, virtual_key, expected) in presses {
             let key = windows_shortcut_key(&altgr, plain.clone(), ctrl_alt);
