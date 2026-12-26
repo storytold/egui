@@ -592,6 +592,48 @@ mod ime_reset_browser_tests {
         ) -> web_sys::KeyboardEvent;
     }
 
+    // What a browser sends for fingers, `x` points from the canvas's left edge. The id 9 is a pen, 10 is one without
+    // touch events, 11 is a finger without them, and 12 is the mouse.
+    // The `kind` is `start`, `move`, `end`, `cancel`, or `scroll`, which cancels the pointer events and leaves the touch events.
+    #[wasm_bindgen(inline_js = r"
+const eguiFingers = new Map();
+let eguiPointerId = 0;
+export function egui_probe_fingers(canvas, kind, ids, xs) {
+    ids = [...ids];
+    xs = [...xs];
+    const rect = canvas.getBoundingClientRect();
+    const changedTouches = ids.map((identifier, i) =>
+        new Touch({ identifier, target: canvas, clientX: rect.left + xs[i], clientY: rect.top + 50 }));
+    for (const touch of changedTouches) {
+        const { identifier, clientX, clientY } = touch;
+        const pointerType = { 9: 'pen', 10: 'pen', 12: 'mouse' }[identifier] ?? 'touch';
+        const known = eguiFingers.get(identifier);
+        eguiFingers.delete(identifier);
+        const isPrimary = ![...eguiFingers.values()].some((other) => other.pointerType === pointerType);
+        const finger = kind !== 'start' ? known : { pointerType, isPrimary, pointerId: ++eguiPointerId };
+        const scrolls = finger.scrolls || kind === 'scroll';
+        if (kind !== 'end' && kind !== 'cancel') eguiFingers.set(identifier, { ...finger, touch, scrolls });
+        if (finger.scrolls) continue;
+        const type = { start: 'down', move: 'move', end: 'up', cancel: 'cancel', scroll: 'cancel' }[kind];
+        canvas.dispatchEvent(new PointerEvent('pointer' + type,
+            { ...finger, clientX, clientY, bubbles: true, cancelable: true }));
+    }
+    const touches = [...eguiFingers.values()].map((finger) => finger.touch)
+        .filter((touch) => touch.identifier < 10);
+    if (ids[0] < 10 && kind !== 'scroll') {
+        canvas.dispatchEvent(new TouchEvent('touch' + kind,
+            { touches, changedTouches, bubbles: true, cancelable: true }));
+    }
+}")]
+    extern "C" {
+        fn egui_probe_fingers(
+            canvas: &web_sys::HtmlCanvasElement,
+            kind: &str,
+            ids: &[i32],
+            x: &[f32],
+        );
+    }
+
     #[derive(Default)]
     struct PaintLifecycle {
         paints: Cell<usize>,
@@ -636,6 +678,10 @@ mod ime_reset_browser_tests {
         logic_calls: usize,
         ui_calls: usize,
         batches: Vec<Vec<egui::Event>>,
+
+        /// Something to drag, and how far it was dragged to the right.
+        handle: Option<egui::Rect>,
+        dragged: f32,
     }
 
     struct ProbeApp(Rc<RefCell<Model>>);
@@ -657,8 +703,14 @@ mod ime_reset_browser_tests {
             ctx.output_mut(|out| out.ime = model.ime.clone());
         }
 
-        fn ui(&mut self, _: &mut egui::Ui, _: &mut epi::Frame) {
-            self.0.borrow_mut().ui_calls += 1;
+        fn ui(&mut self, ui: &mut egui::Ui, _: &mut epi::Frame) {
+            let mut model = self.0.borrow_mut();
+            model.ui_calls += 1;
+            if let Some(handle) = model.handle {
+                let response =
+                    ui.interact(handle, ui.scope_id().with("handle"), egui::Sense::drag());
+                model.dragged += response.drag_delta().x;
+            }
         }
 
         fn persist_egui_memory(&self) -> bool {
@@ -712,6 +764,8 @@ mod ime_reset_browser_tests {
                 logic_calls: 0,
                 ui_calls: 0,
                 batches: Vec::new(),
+                handle: None,
+                dragged: 0.0,
             }));
             let paint_lifecycle = Rc::new(PaintLifecycle::default());
             let app_runner = AppRunner {
@@ -842,6 +896,123 @@ mod ime_reset_browser_tests {
         fixture.runner.destroy();
         assert_eq!(fixture.paint_lifecycle.destroys.get(), 1);
         drop(fixture);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn one_finger_at_a_time_is_the_pointer() {
+        const PEN: i32 = 9;
+        const PEN_WITHOUT_TOUCHES: i32 = 10;
+        const FINGER_WITHOUT_TOUCHES: i32 = 11;
+        const MOUSE: i32 = 12;
+
+        let fixture = Fixture::new();
+        super::super::events::install_test_fingers(&fixture.runner).unwrap();
+        fixture.model.borrow_mut().handle = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(100.0, 100.0),
+        ));
+        fixture.runner.try_lock().unwrap().logic();
+        // Whether egui got a press or release right away, where the pointer went down and where it
+        // is now, and whether egui holds the handle.
+        let fingers = |kind: &str, ids: &[i32], x: &[f32]| {
+            fixture.model.borrow_mut().batches.clear();
+            egui_probe_fingers(&fixture.canvas, kind, ids, x);
+            let right_away = (fixture.model.borrow().batches.iter().flatten())
+                .any(|event| matches!(event, egui::Event::PointerButton { .. }));
+            let mut runner = fixture.runner.try_lock().unwrap();
+            runner.logic();
+            let ctx = runner.egui_ctx();
+            let at = ctx.input(|i| Some([i.pointer.press_origin()?.x, i.pointer.latest_pos()?.x]));
+            (right_away, at, ctx.egui_is_using_pointer())
+        };
+
+        // Next to a finger that rests on nothing, another one or a pen can drag the handle.
+        let rests = (true, Some([200.0; 2]), false);
+        let pressed = (true, Some([50.0; 2]), true);
+        let dragged = (false, Some([50.0, 70.0]), true);
+        let lifted = (true, None, false);
+        for next in [2, PEN] {
+            assert_eq!(fingers("start", &[1], &[200.0]), rests);
+            for _ in 0..2 {
+                fixture.model.borrow_mut().dragged = 0.0;
+                assert_eq!(fingers("start", &[next], &[50.0]), pressed);
+                assert_eq!(fingers("move", &[next], &[70.0]), dragged);
+                assert_eq!(fingers("move", &[1], &[201.0]), dragged);
+                assert_eq!(fixture.model.borrow().dragged, 20.0);
+                assert_eq!(fingers("end", &[next], &[70.0]), lifted);
+            }
+            assert_eq!(fingers("start", &[next], &[50.0]), pressed);
+            assert_eq!(fingers("move", &[next], &[70.0]), dragged);
+            assert_eq!(fingers("end", &[1], &[201.0]), dragged);
+            assert_eq!(fingers("end", &[next], &[70.0]), lifted);
+        }
+
+        // The one that drags the handle keeps it, also after a cancel, and when the focus changes.
+        assert_eq!(fingers("start", &[1], &[50.0]), pressed);
+        fingers("cancel", &[1], &[50.0]);
+        for [first, next] in [[1, 2], [1, PEN], [PEN, 1]] {
+            assert_eq!(fingers("start", &[first], &[50.0]), pressed);
+            assert_eq!(fingers("move", &[first], &[70.0]), dragged);
+            fixture.runner.try_lock().unwrap().input.set_focus(false);
+            assert_eq!(fingers("start", &[next], &[200.0]), dragged);
+            assert_eq!(fingers("end", &[next], &[200.0]), dragged);
+            assert_eq!(fingers("end", &[first], &[70.0]), lifted);
+        }
+
+        // Of two fingers that go down together, one is the pointer.
+        assert_eq!(fingers("start", &[1, 2], &[200.0, 50.0]), rests);
+        assert_eq!(fingers("end", &[1, 2], &[200.0, 50.0]), lifted);
+
+        // What a pen without touch events holds goes when it lifts, whatever a finger did meanwhile,
+        // and what the finger holds stays.
+        for cancelled in [false, true] {
+            assert_eq!(fingers("start", &[PEN_WITHOUT_TOUCHES], &[50.0]), pressed);
+            fingers("start", &[1], &[200.0]);
+            if cancelled {
+                fingers("cancel", &[1], &[200.0]);
+            }
+            assert_eq!(fingers("end", &[PEN_WITHOUT_TOUCHES], &[50.0]), lifted);
+            if !cancelled {
+                fingers("end", &[1], &[200.0]);
+            }
+        }
+        assert_eq!(fingers("start", &[PEN_WITHOUT_TOUCHES], &[200.0]), rests);
+        assert_eq!(fingers("start", &[1], &[50.0]), pressed);
+        let held = (false, Some([50.0; 2]), true);
+        assert_eq!(fingers("end", &[PEN_WITHOUT_TOUCHES], &[200.0]), held);
+        assert_eq!(fingers("end", &[1], &[50.0]), lifted);
+
+        // Without touch events, what a cancelled finger or pen left behind goes with the next one.
+        for gone in [FINGER_WITHOUT_TOUCHES, PEN_WITHOUT_TOUCHES] {
+            assert_eq!(fingers("start", &[gone], &[50.0]), pressed);
+            fingers("cancel", &[gone], &[50.0]);
+            assert_eq!(
+                fingers("start", &[FINGER_WITHOUT_TOUCHES], &[50.0]),
+                pressed
+            );
+            assert_eq!(fingers("end", &[FINGER_WITHOUT_TOUCHES], &[50.0]), lifted);
+        }
+        // So does what a pen left behind that lifted unseen.
+        assert_eq!(fingers("start", &[PEN_WITHOUT_TOUCHES], &[50.0]), pressed);
+        assert_eq!(fingers("start", &[PEN_WITHOUT_TOUCHES], &[50.0]), pressed);
+        assert_eq!(fingers("end", &[PEN_WITHOUT_TOUCHES], &[50.0]), lifted);
+        // With touch events, a finger holds on until these end.
+        assert_eq!(fingers("start", &[1], &[50.0]), pressed);
+        assert_eq!(fingers("scroll", &[1], &[50.0]), held);
+        assert_eq!(fingers("start", &[2], &[200.0]), held);
+        assert_eq!(fingers("end", &[2], &[200.0]), held);
+        assert_eq!(fingers("end", &[1], &[50.0]), (false, None, false));
+
+        // The mouse presses and lifts whatever a finger does.
+        assert_eq!(fingers("start", &[1], &[200.0]), rests);
+        assert_eq!(fingers("start", &[MOUSE], &[50.0]), pressed);
+        assert_eq!(fingers("end", &[MOUSE], &[50.0]), lifted);
+        fingers("end", &[1], &[200.0]);
+        assert_eq!(fingers("start", &[1], &[50.0]), pressed);
+        let (_, at, _) = fingers("start", &[MOUSE], &[200.0]);
+        assert_eq!(at, Some([200.0; 2]));
+        fingers("end", &[MOUSE], &[200.0]);
+        fingers("end", &[1], &[50.0]);
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test]

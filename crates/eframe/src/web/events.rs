@@ -2,9 +2,10 @@ use crate::web::string_from_js_value;
 
 use super::{
     AppRunner, Closure, DEBUG_RESIZE, JsCast as _, JsValue, WebRunner, button_from_mouse_event,
-    location_hash, modifiers_from_kb_event, modifiers_from_mouse_event, modifiers_from_wheel_event,
-    native_pixels_per_point, pos_from_mouse_event, prefers_color_scheme, primary_touch_pos,
-    push_touches, text_from_keyboard_event,
+    is_changed_touch, is_primary_pointer, location_hash, modifiers_from_kb_event,
+    modifiers_from_mouse_event, modifiers_from_wheel_event, native_pixels_per_point,
+    pos_from_mouse_event, prefers_color_scheme, primary_touch_pos, push_touches,
+    start_primary_pointer, text_from_keyboard_event,
 };
 
 use js_sys::Reflect;
@@ -91,6 +92,7 @@ pub(crate) fn install_event_handlers(runner_ref: &WebRunner) -> Result<(), JsVal
     // See https://github.com/emilk/egui/issues/3157
     install_mousemove(runner_ref, &document)?;
     install_pointerup(runner_ref, &document)?;
+    install_pointercancel(runner_ref, &document)?;
     install_pointerdown(runner_ref, &canvas)?;
     install_mouseleave(runner_ref, &canvas)?;
 
@@ -117,6 +119,19 @@ pub(super) fn install_test_focus_and_keyboard(runner: &WebRunner) -> Result<(), 
     install_blur_focus(runner, &canvas)?;
     install_keydown(runner, &canvas)?;
     install_keyup(runner, &canvas)
+}
+
+#[cfg(test)]
+pub(super) fn install_test_fingers(runner: &WebRunner) -> Result<(), JsValue> {
+    let document = web_sys::window().unwrap().document().unwrap();
+    let canvas = runner.try_lock().unwrap().canvas().clone();
+    install_pointerdown(runner, &canvas)?;
+    install_pointerup(runner, &document)?;
+    install_pointercancel(runner, &document)?;
+    install_touchstart(runner, &canvas)?;
+    install_touchmove(runner, &document)?;
+    install_touchend(runner, &document)?;
+    install_touchcancel(runner, &canvas)
 }
 
 fn install_blur_focus(runner_ref: &WebRunner, target: &EventTarget) -> Result<(), JsValue> {
@@ -557,7 +572,9 @@ fn install_pointerdown(runner_ref: &WebRunner, target: &EventTarget) -> Result<(
                     modifiers,
                 };
                 should_stop_propagation = (runner.web_options.should_stop_propagation)(&egui_event);
-                runner.input.raw.events.push(egui_event);
+                if start_primary_pointer(runner, &event) {
+                    runner.input.raw.events.push(egui_event);
+                }
 
                 // In Safari we are only allowed to write to the clipboard during the
                 // event callback, which is why we run the app logic here and now:
@@ -572,6 +589,21 @@ fn install_pointerdown(runner_ref: &WebRunner, target: &EventTarget) -> Result<(
                 event.stop_propagation();
             }
             // Note: prevent_default breaks VSCode tab focusing, hence why we don't call it here.
+        },
+    )
+}
+
+fn install_pointercancel(runner_ref: &WebRunner, target: &EventTarget) -> Result<(), JsValue> {
+    runner_ref.add_event_listener(
+        target,
+        "pointercancel",
+        |event: web_sys::PointerEvent, runner| {
+            // With touch events, `touchend` or `touchcancel` says when the finger is gone.
+            if runner.input.primary_touch.is_none()
+                && runner.input.primary_pointer == Some(event.pointer_id())
+            {
+                runner.input.primary_pointer = None;
+            }
         },
     )
 }
@@ -602,7 +634,9 @@ fn install_pointerup(runner_ref: &WebRunner, target: &EventTarget) -> Result<(),
                     (runner.web_options.should_stop_propagation)(&egui_event);
                 let should_prevent_default =
                     (runner.web_options.should_prevent_default)(&egui_event);
-                runner.input.raw.events.push(egui_event);
+                if is_primary_pointer(runner, &event) {
+                    runner.input.raw.events.push(egui_event);
+                }
 
                 // Previously on iOS, the canvas would not receive focus on
                 // any touch event, which resulted in the on-screen keyboard
@@ -710,7 +744,7 @@ fn install_touchstart(runner_ref: &WebRunner, target: &EventTarget) -> Result<()
         |event: web_sys::TouchEvent, runner| {
             let mut should_stop_propagation = true;
             let mut should_prevent_default = true;
-            if let Some((pos, _)) = primary_touch_pos(runner, &event) {
+            if let Some((pos, touch)) = primary_touch_pos(runner, &event) {
                 let egui_event = egui::Event::PointerButton {
                     pos,
                     button: egui::PointerButton::Primary,
@@ -719,7 +753,9 @@ fn install_touchstart(runner_ref: &WebRunner, target: &EventTarget) -> Result<()
                 };
                 should_stop_propagation = (runner.web_options.should_stop_propagation)(&egui_event);
                 should_prevent_default = (runner.web_options.should_prevent_default)(&egui_event);
-                runner.input.raw.events.push(egui_event);
+                if is_changed_touch(&event, &touch) {
+                    runner.input.raw.events.push(egui_event);
+                }
             }
 
             push_touches(runner, egui::TouchPhase::Start, &event);
@@ -784,13 +820,18 @@ fn install_touchend(runner_ref: &WebRunner, target: &EventTarget) -> Result<(), 
             };
             should_stop_propagation &= (runner.web_options.should_stop_propagation)(&egui_event);
             should_prevent_default &= (runner.web_options.should_prevent_default)(&egui_event);
-            runner.input.raw.events.push(egui_event);
+            let is_primary = is_changed_touch(&event, &touch);
+            if is_primary {
+                runner.input.raw.events.push(egui_event);
+            }
             // Then remove hover effect:
             should_stop_propagation &=
                 (runner.web_options.should_stop_propagation)(&egui::Event::PointerGone);
             should_prevent_default &=
                 (runner.web_options.should_prevent_default)(&egui::Event::PointerGone);
-            runner.input.raw.events.push(egui::Event::PointerGone);
+            if is_primary {
+                runner.input.raw.events.push(egui::Event::PointerGone);
+            }
 
             push_touches(runner, egui::TouchPhase::End, &event);
 
