@@ -163,10 +163,7 @@ fn default_sampling_draws_the_same_picture_as_predictable_sampling() {
         dithering: false,
         ..Default::default()
     });
-    let difference = predictable
-        .as_raw()
-        .iter()
-        .zip(default.as_raw())
+    let difference = std::iter::zip(predictable.as_raw(), default.as_raw())
         .map(|(a, b)| a.abs_diff(*b))
         .max();
     assert!(difference <= Some(2), "difference {difference:?}");
