@@ -25,6 +25,12 @@ pub use winit;
 mod macos_scroll_momentum;
 
 pub mod clipboard;
+#[cfg(target_os = "windows")]
+mod clipboard_output;
+#[cfg(target_os = "windows")]
+pub use clipboard_output::{
+    WindowsClipboardOutput, WindowsClipboardPublication, WindowsClipboardPublisher,
+};
 mod clipboard_bridge;
 #[cfg(all(
     feature = "clipboard-image",
@@ -54,6 +60,8 @@ mod ime_reset;
     not(target_os = "redox"),
 ))]
 mod ime_surrounding;
+#[cfg(all(test, target_os = "windows"))]
+mod native_key_token_tests;
 mod output_selector;
 mod safe_area;
 mod window_settings;
@@ -111,6 +119,16 @@ pub struct EventResponse {
 
 // ----------------------------------------------------------------------------
 
+/// A token captured with a native key press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeKeyToken {
+    /// The position of the key press in [`egui::RawInput::events`].
+    pub event_index: usize,
+
+    /// The value returned by the capture callback.
+    pub token: u64,
+}
+
 /// Handles the integration between egui and a winit Window.
 ///
 /// Instantiate one of these per viewport/window.
@@ -121,6 +139,7 @@ pub struct State {
     viewport_id: ViewportId,
     start_time: web_time::Instant,
     egui_input: egui::RawInput,
+    native_key_tokens: Vec<NativeKeyToken>,
 
     /// The current modifier state.
     ///
@@ -135,14 +154,14 @@ pub struct State {
     current_cursor_icon: Option<egui::CursorIcon>,
 
     /// Cached `CustomCursor` for the last RGBA bitmap pushed through
-    /// `PlatformOutput::cursor_image`. We dedupe by `Arc::as_ptr` so the
-    /// integration only re-uploads the bitmap to the OS when the app
-    /// switches sprite, not every frame the cursor moves. `usize` is the
-    /// raw pointer of the source `Arc<[u8]>` — opaque, only used as a
-    /// cache key.
-    current_custom_cursor: Option<(usize, CustomCursor)>,
+    /// `PlatformOutput::cursor_image`, with the image it was made from.
+    /// See [`cached_custom_cursor`].
+    current_custom_cursor: Option<(egui::CustomCursorImage, CustomCursor)>,
 
     clipboard: clipboard::Clipboard,
+
+    #[cfg(target_os = "windows")]
+    clipboard_output_publisher: Option<std::sync::Arc<dyn WindowsClipboardPublisher>>,
 
     /// Pending asynchronous clipboard reads for this window.
     clipboard_paste: clipboard_bridge::PasteBridge,
@@ -569,6 +588,7 @@ impl State {
                 .unwrap_or_else(web_time::Instant::now),
             egui_ctx,
             egui_input,
+            native_key_tokens: Vec::new(),
             modifiers: egui::Modifiers::default(),
             held_keys: held_keys::HeldKeys::default(),
             pointer_pos_in_points: None,
@@ -577,6 +597,8 @@ impl State {
             current_custom_cursor: None,
 
             clipboard,
+            #[cfg(target_os = "windows")]
+            clipboard_output_publisher: None,
             clipboard_paste: clipboard_bridge::PasteBridge::new(viewport_id),
             #[cfg(all(
                 feature = "clipboard",
@@ -1797,6 +1819,24 @@ impl State {
         }
 
         let _ = origin;
+        #[cfg(target_os = "windows")]
+        {
+            let viewport = self.viewport_id;
+            let publisher = self.clipboard_output_publisher.as_deref();
+            let result = clipboard_output::publish_or_default(
+                text,
+                publisher.map(|publisher| {
+                    move |text: &String| {
+                        publisher.publish(_window, viewport, WindowsClipboardOutput::Text(text))
+                    }
+                }),
+                |text| self.clipboard.set_text(text),
+            );
+            if let (Some(publisher), Some(result)) = (publisher, result) {
+                publisher.publication_finished(viewport, result);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
         self.clipboard.set_text(text);
     }
 
@@ -1936,8 +1976,28 @@ impl State {
         }
 
         let _ = origin;
-        self.clipboard.set_image(&image);
-        drop(image);
+        #[cfg(target_os = "windows")]
+        {
+            let viewport = self.viewport_id;
+            let publisher = self.clipboard_output_publisher.as_deref();
+            let result = clipboard_output::publish_or_default(
+                image,
+                publisher.map(|publisher| {
+                    move |image: &egui::ColorImage| {
+                        publisher.publish(_window, viewport, WindowsClipboardOutput::Image(image))
+                    }
+                }),
+                |image| self.clipboard.set_image(&image),
+            );
+            if let (Some(publisher), Some(result)) = (publisher, result) {
+                publisher.publication_finished(viewport, result);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.clipboard.set_image(&image);
+            drop(image);
+        }
     }
 
     /// Put a selected settled selection on PRIMARY.
@@ -2070,6 +2130,17 @@ impl State {
         self.clipboard_shortcuts = enabled;
     }
 
+    /// Sets the publisher for this window's regular clipboard output on Windows.
+    ///
+    /// With `None` (the default), egui uses its existing clipboard writer.
+    #[cfg(target_os = "windows")]
+    pub fn set_windows_clipboard_publisher(
+        &mut self,
+        publisher: Option<std::sync::Arc<dyn WindowsClipboardPublisher>>,
+    ) {
+        self.clipboard_output_publisher = publisher;
+    }
+
     #[inline]
     pub fn egui_ctx(&self) -> &egui::Context {
         &self.egui_ctx
@@ -2086,6 +2157,7 @@ impl State {
     /// This is changed by [`Self::on_window_event`] and cleared by [`Self::take_egui_input`].
     #[inline]
     pub fn egui_input_mut(&mut self) -> &mut egui::RawInput {
+        self.native_key_tokens.clear();
         &mut self.egui_input
     }
 
@@ -2097,6 +2169,22 @@ impl State {
     /// Use [`update_viewport_info`] to update the info for each
     /// viewport.
     pub fn take_egui_input(&mut self, window: &Window) -> egui::RawInput {
+        self.native_key_tokens.clear();
+        self.take_input(window)
+    }
+
+    /// Takes the accumulated input and the tokens for its native key presses.
+    /// The tokens are indexed into the returned input. [`Self::egui_input_mut`] clears pending
+    /// tokens before a caller can edit the buffered events.
+    pub fn take_egui_input_with_key_tokens(
+        &mut self,
+        window: &Window,
+    ) -> (egui::RawInput, Vec<NativeKeyToken>) {
+        let input = self.take_input(window);
+        (input, core::mem::take(&mut self.native_key_tokens))
+    }
+
+    fn take_input(&mut self, window: &Window) -> egui::RawInput {
         profiling::function_scope!();
 
         // Completed clipboard reads are revalidated and emitted exactly once here, before the
@@ -2135,6 +2223,30 @@ impl State {
         self.ime_reset.drain_retired(&mut self.egui_input.events);
 
         self.egui_input.take()
+    }
+
+    /// Handles a window event and captures a token for each key press it adds to the input.
+    /// The callback runs before `on_window_event_with_key_capture` returns. Return `None` to
+    /// skip a key. Retrieve the tokens with [`Self::take_egui_input_with_key_tokens`].
+    pub fn on_window_event_with_key_capture(
+        &mut self,
+        window: &Window,
+        event: &winit::event::WindowEvent,
+        mut capture: impl FnMut(ViewportId, &egui::Event) -> Option<u64>,
+    ) -> EventResponse {
+        let first = self.egui_input.events.len();
+        let response = self.on_window_event(window, event);
+        if matches!(event, winit::event::WindowEvent::KeyboardInput { .. }) {
+            for (event_index, event) in self.egui_input.events.iter().enumerate().skip(first) {
+                if matches!(event, egui::Event::Key { pressed: true, .. })
+                    && let Some(token) = capture(self.viewport_id, event)
+                {
+                    self.native_key_tokens
+                        .push(NativeKeyToken { event_index, token });
+                }
+            }
+        }
+        response
     }
 
     /// Call this when there is a new event.
@@ -2185,7 +2297,7 @@ impl State {
                 // Once winit v0.31 has been released this can be reworked to get the safe area from
                 // `Window::safe_area`, and updated from a new event which is being discussed in
                 // https://github.com/rust-windowing/winit/issues/3911.
-                self.egui_input_mut().safe_area_insets = Some(safe_area::get_safe_area_insets());
+                self.egui_input.safe_area_insets = Some(safe_area::get_safe_area_insets());
             }
             _ => {}
         }
@@ -3381,7 +3493,7 @@ impl State {
     /// Same as [`Self::handle_platform_output`] but threads the
     /// `ActiveEventLoop` so we can register a `winit::CustomCursor` from
     /// `PlatformOutput::cursor_image`. Integration paths that don't have
-    /// access to the event loop (e.g. immediate viewports) should call
+    /// access to the event loop should call
     /// [`Self::handle_platform_output`] instead — any custom cursor
     /// request is silently dropped there and the standard `cursor_icon`
     /// path still runs.
@@ -3672,36 +3784,25 @@ impl State {
         // dropped and we fall through to the icon path — this is the
         // documented fallback for integrations that didn't opt in.
         if let (Some(image), Some(event_loop)) = (cursor_image, event_loop) {
-            let key = std::sync::Arc::as_ptr(&image.rgba).cast::<u8>() as usize;
-            let cached = self
-                .current_custom_cursor
-                .as_ref()
-                .filter(|(k, _)| *k == key)
-                .map(|(_, c)| c.clone());
-
-            let custom = match cached {
-                Some(c) => c,
-                None => match winit::window::CustomCursor::from_rgba(
+            let custom = cached_custom_cursor(&mut self.current_custom_cursor, image, || {
+                winit::window::CustomCursor::from_rgba(
                     image.rgba.to_vec(),
                     image.size[0],
                     image.size[1],
                     image.hotspot[0],
                     image.hotspot[1],
-                ) {
-                    Ok(source) => {
-                        let c = event_loop.create_custom_cursor(source);
-                        self.current_custom_cursor = Some((key, c.clone()));
-                        c
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "egui-winit: invalid cursor bitmap, falling back to cursor_icon: {err:?}"
-                        );
-                        self.current_custom_cursor = None;
-                        self.set_cursor_icon_inner(window, cursor_icon);
-                        return;
-                    }
-                },
+                )
+                .map(|source| event_loop.create_custom_cursor(source))
+            });
+            let custom = match custom {
+                Ok(custom) => custom,
+                Err(err) => {
+                    log::warn!(
+                        "egui-winit: invalid cursor bitmap, falling back to cursor_icon: {err:?}"
+                    );
+                    self.set_cursor_icon_inner(window, cursor_icon);
+                    return;
+                }
             };
 
             window.set_cursor_visible(true);
@@ -3734,6 +3835,31 @@ impl State {
             window.set_cursor_visible(false);
         }
     }
+}
+
+/// The cursor for `image`: the one in `cache` if it was made from the same bitmap with the same
+/// size and hotspot, else a new one from `create`, which replaces it. A failed `create` empties
+/// the cache.
+///
+/// Bitmaps are compared with `Arc::ptr_eq`, so the bitmap is uploaded to the OS when the app
+/// switches sprite, not every frame. The cache keeps the `Arc`, so a new bitmap can't get the
+/// address of the cached one.
+fn cached_custom_cursor<C: Clone, E>(
+    cache: &mut Option<(egui::CustomCursorImage, C)>,
+    image: &egui::CustomCursorImage,
+    create: impl FnOnce() -> Result<C, E>,
+) -> Result<C, E> {
+    if let Some((cached, cursor)) = cache.as_ref()
+        && std::sync::Arc::ptr_eq(&cached.rgba, &image.rgba)
+        && cached.size == image.size
+        && cached.hotspot == image.hotspot
+    {
+        return Ok(cursor.clone());
+    }
+    *cache = None;
+    let cursor = create()?;
+    *cache = Some((image.clone(), cursor.clone()));
+    Ok(cursor)
 }
 
 fn to_egui_touch_phase(phase: winit::event::TouchPhase) -> egui::TouchPhase {
@@ -3835,6 +3961,28 @@ impl RecreatedWindowBounds {
             window.inner_size(),
             window.outer_position().ok(),
             window.scale_factor(),
+        )
+    }
+
+    /// The geometry `info` last recorded for a window that is already gone, such as an owned
+    /// window Windows destroyed with its owner. `zoom_factor` is egui's zoom.
+    ///
+    /// Returns `None` in the same cases as [`Self::capture`], and when `info` has no geometry.
+    pub fn from_info(info: &ViewportInfo, zoom_factor: f32) -> Option<Self> {
+        let scale_factor = info.native_pixels_per_point?;
+        let pixels_per_point = zoom_factor * scale_factor;
+        let inner_size = (info.inner_rect?.size() * pixels_per_point).round();
+        let outer_position = info
+            .outer_rect
+            .map(|rect| (rect.min.to_vec2() * pixels_per_point).round());
+        Self::from_state(
+            info.minimized,
+            info.maximized.unwrap_or(false),
+            info.fullscreen.unwrap_or(false),
+            PhysicalSize::new(inner_size.x as u32, inner_size.y as u32),
+            outer_position
+                .map(|position| PhysicalPosition::new(position.x as i32, position.y as i32)),
+            f64::from(scale_factor),
         )
     }
 
@@ -5992,6 +6140,8 @@ fn to_winit_ime_purpose(purpose: egui::IMEPurpose) -> winit::window::ImePurpose 
 /// Build and intitlaize a window.
 ///
 /// Wrapper around `create_winit_window_builder` and `apply_viewport_builder_to_window`.
+/// The window gets no owner: [`ViewportBuilder::with_owner`] and [`ViewportBuilder::with_modal`]
+/// need the owner's window (see [`apply_owner_to_window_attributes`]).
 ///
 /// # Errors
 /// Possible causes of error include denied permission, incompatible system, and lack of memory.
@@ -6043,6 +6193,153 @@ pub fn apply_monitor_to_window_attributes(
     window_attributes
 }
 
+/// The window that owns a new window ([`ViewportBuilder::with_owner`]), on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerHandle {
+    window_id: winit::window::WindowId,
+    #[cfg(target_os = "windows")]
+    hwnd: isize,
+}
+
+impl OwnerHandle {
+    /// The handle of `owner`; `None` on platforms other than Windows, where windows have no
+    /// owner, and when `owner` has no Win32 handle (logged).
+    pub fn new(owner: &Window) -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+            match owner.window_handle().map(|handle| handle.as_raw()) {
+                Ok(RawWindowHandle::Win32(handle)) => Some(Self {
+                    window_id: owner.id(),
+                    hwnd: handle.hwnd.get(),
+                }),
+                Ok(handle) => {
+                    log::warn!(
+                        "The owner window has no Win32 handle ({handle:?}); creating the window without an owner"
+                    );
+                    None
+                }
+                Err(err) => {
+                    log::warn!(
+                        "No handle for the owner window ({err}); creating the window without an owner"
+                    );
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = owner;
+            None
+        }
+    }
+
+    /// The id of the owner window.
+    pub fn window_id(&self) -> winit::window::WindowId {
+        self.window_id
+    }
+}
+
+/// Apply [`ViewportBuilder::with_owner`] to freshly-built [`winit::window::WindowAttributes`].
+///
+/// `owner` is the window of the viewport the builder names as its owner; it owns the new window.
+/// A backend that can find the owner's window calls this beside
+/// [`apply_monitor_to_window_attributes`]; [`create_window`] has no owner's window, so it
+/// creates the window without one.
+pub fn apply_owner_to_window_attributes(
+    window_attributes: winit::window::WindowAttributes,
+    owner: Option<OwnerHandle>,
+) -> winit::window::WindowAttributes {
+    #[cfg(target_os = "windows")]
+    if let Some(owner) = owner {
+        use winit::platform::windows::WindowAttributesExtWindows as _;
+
+        return window_attributes.with_owner_window(owner.hwnd);
+    }
+    let _ = owner;
+    window_attributes
+}
+
+/// Keeps an owner window disabled while a modal window it owns is open
+/// ([`ViewportBuilder::with_modal`]), so the OS refuses input to the owner.
+///
+/// Dropping the last one for an owner enables it again. Drop it before the modal window is
+/// destroyed: Windows activates the owner only if it is enabled when its owned window goes away.
+pub struct DisabledOwner {
+    #[cfg(target_os = "windows")]
+    hwnd: isize,
+
+    /// Not `Send`: the count of modal windows keeping an owner disabled is per thread.
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl DisabledOwner {
+    /// Disables `owner` for a modal window created for `builder`; `None` when the builder isn't
+    /// modal.
+    pub fn new(builder: &ViewportBuilder, owner: OwnerHandle) -> Option<Self> {
+        if builder.modal != Some(true) {
+            return None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd = owner.hwnd;
+            if disabled_owner_count(hwnd, 1) == 1 {
+                enable_window(hwnd, false);
+            }
+            Some(Self {
+                hwnd,
+                _not_send: core::marker::PhantomData,
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = owner;
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DisabledOwner {
+    fn drop(&mut self) {
+        if disabled_owner_count(self.hwnd, -1) == 0 {
+            enable_window(self.hwnd, true);
+        }
+    }
+}
+
+/// Adds `change` to the number of open modal windows that keep `hwnd` disabled, and returns it.
+#[cfg(target_os = "windows")]
+fn disabled_owner_count(hwnd: isize, change: isize) -> isize {
+    use core::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static COUNTS: RefCell<HashMap<isize, isize>> = RefCell::new(HashMap::new());
+    }
+    COUNTS.with_borrow_mut(|counts| {
+        let count = counts.entry(hwnd).or_default();
+        *count += change;
+        let count = *count;
+        if count <= 0 {
+            counts.remove(&hwnd);
+        }
+        count
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn enable_window(hwnd: isize, enable: bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+
+    // SAFETY: EnableWindow takes any window handle; one that is no longer valid makes it fail.
+    #[expect(unsafe_code)]
+    unsafe {
+        EnableWindow(hwnd as _, i32::from(enable));
+    }
+}
+
 pub fn create_winit_window_attributes(
     egui_ctx: &egui::Context,
     viewport_builder: ViewportBuilder,
@@ -6090,8 +6387,10 @@ pub fn create_winit_window_attributes_with_startup_notify(
 
         // Windows:
         drag_and_drop: _drag_and_drop,
-        taskbar: _taskbar,
+        taskbar: _taskbar, // and X11
         tool_window: _tool_window,
+        owner: _, // handled in `apply_owner_to_window_attributes` (needs the owner's window)
+        modal: _, // handled with `DisabledOwner` (needs the owner's window)
 
         // wayland:
         app_id: _app_id,
@@ -6232,7 +6531,16 @@ pub fn create_winit_window_attributes_with_startup_notify(
         }
     }
 
-    #[cfg(all(feature = "x11", target_os = "linux"))]
+    #[cfg(all(
+        feature = "x11",
+        any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )
+    ))]
     {
         use winit::platform::x11::WindowAttributesExtX11 as _;
         if let Some(window_type) = _window_type {
@@ -6256,6 +6564,9 @@ pub fn create_winit_window_attributes_with_startup_notify(
         }
         if let Some(override_redirect) = _override_redirect {
             window_attributes = window_attributes.with_override_redirect(override_redirect);
+        }
+        if let Some(show) = _taskbar {
+            window_attributes = window_attributes.with_skip_taskbar(!show);
         }
     }
 
@@ -6527,6 +6838,117 @@ mod tests {
         for kind in [K::Interrupted, K::TimedOut, K::Busy, K::Disconnected] {
             assert!(regular_paste_failure_event(kind).is_none(), "{kind:?}");
         }
+    }
+
+    /// A 4x4 bitmap cursor.
+    fn cursor_image() -> egui::CustomCursorImage {
+        egui::CustomCursorImage {
+            rgba: vec![255; 4 * 4 * 4].into(),
+            size: [4, 4],
+            hotspot: [1, 1],
+        }
+    }
+
+    /// Asks for the cursor of `image`; a new cursor is the number of cursors made so far.
+    fn cursor_number(
+        cache: &mut Option<(egui::CustomCursorImage, usize)>,
+        made: &mut usize,
+        image: &egui::CustomCursorImage,
+    ) -> usize {
+        let cursor = cached_custom_cursor(cache, image, || {
+            *made += 1;
+            Ok::<_, ()>(*made)
+        });
+        cursor.expect("`create` never fails here")
+    }
+
+    #[test]
+    fn an_unchanged_bitmap_cursor_is_made_once() {
+        let (mut cache, mut made) = (None, 0);
+        let image = cursor_image();
+        assert_eq!(cursor_number(&mut cache, &mut made, &image), 1);
+        assert_eq!(cursor_number(&mut cache, &mut made, &image.clone()), 1);
+        assert_eq!(made, 1);
+    }
+
+    #[test]
+    fn a_bitmap_cursor_with_another_hotspot_or_size_is_made_again() {
+        let (mut cache, mut made) = (None, 0);
+        let mut image = cursor_image();
+        assert_eq!(cursor_number(&mut cache, &mut made, &image), 1);
+        image.hotspot = [1, 0];
+        assert_eq!(cursor_number(&mut cache, &mut made, &image), 2, "hotspot");
+        image.size = [2, 8];
+        assert_eq!(cursor_number(&mut cache, &mut made, &image), 3, "size");
+    }
+
+    #[test]
+    fn a_new_bitmap_never_reuses_the_cursor_of_a_dropped_one() {
+        let (mut cache, mut made) = (None, 0);
+        let first = cursor_image();
+        let bitmap = std::sync::Arc::downgrade(&first.rgba);
+        assert_eq!(cursor_number(&mut cache, &mut made, &first), 1);
+        drop(first);
+        assert!(
+            bitmap.upgrade().is_some(),
+            "the cache must keep the bitmap, or a new one can get its address"
+        );
+        assert_eq!(
+            cursor_number(&mut cache, &mut made, &cursor_image()),
+            2,
+            "equal pixels in a new bitmap"
+        );
+        assert!(
+            bitmap.upgrade().is_none(),
+            "the cache keeps only the last bitmap"
+        );
+    }
+
+    #[test]
+    fn a_bitmap_cursor_that_fails_empties_the_cache() {
+        let mut cache = Some((cursor_image(), 1));
+        assert_eq!(
+            cached_custom_cursor(&mut cache, &cursor_image(), || Err("invalid")),
+            Err("invalid")
+        );
+        assert!(cache.is_none());
+    }
+
+    /// winit keeps the platform attributes private; their `Debug` output names `skip_taskbar`.
+    #[cfg(any(
+        all(
+            feature = "x11",
+            any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            )
+        ),
+        target_os = "windows"
+    ))]
+    #[test]
+    fn with_taskbar_false_keeps_the_window_off_the_taskbar() {
+        let skips = |builder: ViewportBuilder| {
+            let attributes = create_winit_window_attributes_with_startup_notify(
+                &egui::Context::default(),
+                builder,
+                false,
+            );
+            let debug = format!("{attributes:?}");
+            match (
+                debug.contains("skip_taskbar: true"),
+                debug.contains("skip_taskbar: false"),
+            ) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => panic!("no single skip_taskbar field in {debug}"),
+            }
+        };
+        assert!(skips(ViewportBuilder::default().with_taskbar(false)));
+        assert!(!skips(ViewportBuilder::default().with_taskbar(true)));
+        assert!(!skips(ViewportBuilder::default()));
     }
 
     #[test]

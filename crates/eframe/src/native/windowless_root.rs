@@ -461,11 +461,13 @@ pub(super) fn create_document_window(
     ctx: &egui::Context,
     event_loop: &winit::event_loop::ActiveEventLoop,
     builder: &egui::ViewportBuilder,
+    owner: Option<egui_winit::OwnerHandle>,
 ) -> Result<winit::window::Window, winit::error::OsError> {
     let attributes =
         egui_winit::create_winit_window_attributes_with_startup_notify(ctx, builder.clone(), false);
     let attributes =
         egui_winit::apply_monitor_to_window_attributes(attributes, builder, event_loop);
+    let attributes = egui_winit::apply_owner_to_window_attributes(attributes, owner);
     let window = event_loop.create_window(attributes)?;
     egui_winit::apply_viewport_builder_to_window(ctx, &window, builder);
     Ok(window)
