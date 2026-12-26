@@ -594,7 +594,8 @@ impl Renderer {
                                 vertex_buffer_slice.start as u64..vertex_buffer_slice.end as u64,
                             ),
                         );
-                        render_pass.draw_indexed(0..mesh.indices.len() as u32, 0, 0..1);
+                        let index_count = index_buffer_slice.len() / core::mem::size_of::<u32>();
+                        render_pass.draw_indexed(0..index_count as u32, 0, 0..1);
                     } else {
                         log::warn!("Missing texture: {:?}", mesh.texture_id);
                     }
@@ -1027,9 +1028,10 @@ impl Renderer {
             profiling::scope!("count_vertices_indices");
             paint_jobs.iter().fold((0, 0), |acc, clipped_primitive| {
                 match &clipped_primitive.primitive {
-                    Primitive::Mesh(mesh) => {
-                        (acc.0 + mesh.vertices.len(), acc.1 + mesh.indices.len())
-                    }
+                    Primitive::Mesh(mesh) => (
+                        acc.0 + mesh.vertices.len(),
+                        acc.1 + mesh.indices.len() + PADDING_INDICES.len(),
+                    ),
                     Primitive::Callback(callback) => {
                         if let Some(c) = callback.callback.downcast_ref::<Callback>() {
                             callbacks.push(c.0.as_ref());
@@ -1087,13 +1089,15 @@ impl Renderer {
                 for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
                     match primitive {
                         Primitive::Mesh(mesh) => {
-                            let size = mesh.indices.len() * core::mem::size_of::<u32>();
-                            let slice = index_offset..(size + index_offset);
-                            index_buffer_staging
-                                .slice(slice.clone())
-                                .copy_from_slice(bytemuck::cast_slice(&mesh.indices));
-                            self.index_buffer.slices.push(slice);
-                            index_offset += size;
+                            let start = index_offset;
+                            for indices in [mesh.indices.as_slice(), &PADDING_INDICES] {
+                                let bytes: &[u8] = bytemuck::cast_slice(indices);
+                                index_buffer_staging
+                                    .slice(index_offset..index_offset + bytes.len())
+                                    .copy_from_slice(bytes);
+                                index_offset += bytes.len();
+                            }
+                            self.index_buffer.slices.push(start..index_offset);
                         }
                         Primitive::Callback(_) => {}
                     }
@@ -1278,6 +1282,13 @@ fn create_vertex_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
         mapped_at_creation: false,
     })
 }
+
+/// Eight empty triangles, drawn after the triangles of every mesh.
+///
+/// Some AMD integrated graphics lose up to eight triangles at the end of an indexed draw, on DX12
+/// and on Vulkan: letters, icons and backgrounds go missing. With these at the end, only they are
+/// lost. Fewer are not enough.
+const PADDING_INDICES: [u32; 24] = [0; 24];
 
 fn create_index_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
     profiling::function_scope!();
