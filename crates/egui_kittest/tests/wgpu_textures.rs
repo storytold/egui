@@ -8,7 +8,7 @@ use egui::{
 };
 use egui_kittest::{
     Harness,
-    wgpu::{create_render_state, default_wgpu_setup},
+    wgpu::{WgpuTestRenderer, create_render_state, default_wgpu_setup},
 };
 use egui_wgpu::{RendererOptions, wgpu};
 
@@ -113,4 +113,61 @@ fn image_set_again_at_the_same_size_draws_its_new_pixels() {
     *color.lock() = Color32::BLUE;
     harness.run();
     assert_eq!(center(&mut harness), Color32::BLUE);
+}
+
+/// Shapes, text and an image look the same with the default texture sampling, which takes a
+/// shortcut for plain shapes on a software adapter, as with the predictable one.
+#[test]
+fn default_sampling_draws_the_same_picture_as_predictable_sampling() {
+    let render = |options: RendererOptions| {
+        let mut texture: Option<TextureHandle> = None;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(120.0, 80.0))
+            .renderer(WgpuTestRenderer::from_render_state(create_render_state(
+                default_wgpu_setup(),
+                options,
+            )))
+            .build_ui(move |ui| {
+                // The first texel, at uv (0, 0), is not white.
+                let texture = texture.get_or_insert_with(|| {
+                    let mut pixels = image([2, 2], Color32::BLUE);
+                    pixels.pixels[0] = Color32::RED;
+                    ui.ctx()
+                        .load_texture("image", pixels, TextureOptions::NEAREST)
+                });
+                let painter = ui.painter();
+                painter.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(4.0, 4.0), Vec2::splat(40.0)),
+                    8.0,
+                    Color32::from_rgba_unmultiplied(200, 120, 40, 180),
+                );
+                painter.image(
+                    texture.id(),
+                    egui::Rect::from_min_size(egui::pos2(60.0, 4.0), Vec2::splat(40.0)),
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                painter.text(
+                    egui::pos2(4.0, 50.0),
+                    egui::Align2::LEFT_TOP,
+                    "Text",
+                    egui::FontId::default(),
+                    Color32::WHITE,
+                );
+            });
+        harness.render().expect("rendered")
+    };
+
+    let predictable = render(RendererOptions::PREDICTABLE);
+    let default = render(RendererOptions {
+        dithering: false,
+        ..Default::default()
+    });
+    let difference = predictable
+        .as_raw()
+        .iter()
+        .zip(default.as_raw())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max();
+    assert!(difference <= Some(2), "difference {difference:?}");
 }
