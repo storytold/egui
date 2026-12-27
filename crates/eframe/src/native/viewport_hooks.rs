@@ -110,9 +110,12 @@ pub(crate) fn install(hooks: Option<Arc<dyn ViewportHooks>>) {
     *HOOKS.write() = hooks;
 }
 
+pub(crate) fn installed() -> Option<Arc<dyn ViewportHooks>> {
+    HOOKS.read().clone()
+}
+
 pub(crate) fn with(f: impl FnOnce(&dyn ViewportHooks)) {
-    let hooks = HOOKS.read().clone();
-    if let Some(hooks) = hooks {
+    if let Some(hooks) = installed() {
         f(&*hooks);
     }
 }

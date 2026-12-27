@@ -437,13 +437,15 @@ impl EpiIntegration {
         let pending = core::mem::take(&mut self.pending_raw_input);
         new_input.time = Some(self.beginning.elapsed().as_secs_f64());
 
-        let egui_ctx = &self.egui_ctx;
-        epi::hook_new_input(pending, new_input, move |raw_input| {
-            super::viewport_hooks::with(|hooks| {
-                hooks.raw_input_with_key_tokens(egui_ctx, raw_input, &key_tokens);
-            });
-            app.raw_input_hook(egui_ctx, raw_input);
-        })
+        let hooks = super::viewport_hooks::installed();
+        hook_native_input(
+            &self.egui_ctx,
+            hooks.as_deref(),
+            app,
+            pending,
+            new_input,
+            key_tokens,
+        )
     }
 
     fn handle_close_request(&mut self, canceled: bool) {
@@ -524,6 +526,25 @@ impl EpiIntegration {
     }
 }
 
+/// Run the viewport hooks and the app's hook on `new_input`, then put it behind `pending`.
+///
+/// `key_tokens` index the events of `new_input`.
+fn hook_native_input(
+    egui_ctx: &egui::Context,
+    hooks: Option<&dyn super::viewport_hooks::ViewportHooks>,
+    app: &mut dyn epi::App,
+    pending: egui::RawInput,
+    new_input: egui::RawInput,
+    key_tokens: Vec<crate::NativeKeyToken>,
+) -> egui::RawInput {
+    epi::hook_new_input(pending, new_input, move |raw_input| {
+        if let Some(hooks) = hooks {
+            hooks.raw_input_with_key_tokens(egui_ctx, raw_input, &key_tokens);
+        }
+        app.raw_input_hook(egui_ctx, raw_input);
+    })
+}
+
 fn load_default_egui_icon() -> egui::IconData {
     profiling::function_scope!();
     #[expect(clippy::unwrap_used)]
@@ -554,4 +575,116 @@ pub fn load_egui_memory(_storage: Option<&dyn epi::Storage>) -> Option<egui::Mem
     }
     #[cfg(not(feature = "persistence"))]
     None
+}
+
+// ----------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use parking_lot::Mutex;
+
+    use super::{epi, hook_native_input};
+    use crate::native::viewport_hooks::ViewportHooks;
+
+    /// Records the event each key token points at.
+    #[derive(Default)]
+    struct TokenHooks(Mutex<Vec<(u64, egui::Event)>>);
+
+    impl ViewportHooks for TokenHooks {
+        fn raw_input_with_key_tokens(
+            &self,
+            _ctx: &egui::Context,
+            raw_input: &mut egui::RawInput,
+            tokens: &[crate::NativeKeyToken],
+        ) {
+            self.0.lock().extend(
+                tokens
+                    .iter()
+                    .map(|t| (t.token, raw_input.events[t.event_index].clone())),
+            );
+        }
+    }
+
+    /// Rewrites text so that a second run over the same event shows.
+    struct RewritingApp;
+
+    impl epi::App for RewritingApp {
+        fn raw_input_hook(&mut self, _: &egui::Context, raw_input: &mut egui::RawInput) {
+            for event in &mut raw_input.events {
+                if let egui::Event::Text(text) = event {
+                    text.push('!');
+                }
+            }
+        }
+
+        fn ui(&mut self, _: &mut egui::Ui, _: &mut epi::Frame) {}
+    }
+
+    fn press(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }
+    }
+
+    fn typed(key: egui::Key, text: &str) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![press(key), egui::Event::Text(text.to_owned())],
+            ..Default::default()
+        }
+    }
+
+    fn token(token: u64) -> Vec<crate::NativeKeyToken> {
+        vec![crate::NativeKeyToken {
+            event_index: 0,
+            token,
+        }]
+    }
+
+    #[test]
+    fn input_from_a_missed_redraw_reaches_the_ui_hooked_once() {
+        let ctx = egui::Context::default();
+        let hooks = TokenHooks::default();
+        let mut app = RewritingApp;
+
+        let missed = hook_native_input(
+            &ctx,
+            Some(&hooks),
+            &mut app,
+            Default::default(),
+            typed(egui::Key::A, "a"),
+            token(11),
+        );
+        let _ = ctx.run_logic(&missed, |_| {});
+        let next = hook_native_input(
+            &ctx,
+            Some(&hooks),
+            &mut app,
+            missed,
+            typed(egui::Key::B, "b"),
+            token(22),
+        );
+        let mut delivered = Vec::new();
+        let mut output = ctx.run_ui(next, |ui| {
+            delivered = ui.input(|i| i.events.clone());
+        });
+        output.textures_delta.clear();
+
+        assert_eq!(
+            *hooks.0.lock(),
+            [(11, press(egui::Key::A)), (22, press(egui::Key::B))],
+            "each token points at its own key press"
+        );
+        let text: Vec<&str> = delivered
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, ["a!", "b!"], "rewritten once, in order");
+    }
 }

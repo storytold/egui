@@ -644,6 +644,7 @@ mod ime_reset_browser_tests {
         logic_calls: usize,
         ui_calls: usize,
         batches: Vec<Vec<egui::Event>>,
+        ui_events: Vec<egui::Event>,
     }
 
     struct ProbeApp(Rc<RefCell<Model>>);
@@ -665,8 +666,12 @@ mod ime_reset_browser_tests {
             ctx.output_mut(|out| out.ime = model.ime.clone());
         }
 
-        fn ui(&mut self, _: &mut egui::Ui, _: &mut epi::Frame) {
-            self.0.borrow_mut().ui_calls += 1;
+        fn ui(&mut self, ui: &mut egui::Ui, _: &mut epi::Frame) {
+            let mut model = self.0.borrow_mut();
+            model.ui_calls += 1;
+            model
+                .ui_events
+                .extend(ui.input(|input| input.events.clone()));
         }
 
         fn persist_egui_memory(&self) -> bool {
@@ -720,6 +725,7 @@ mod ime_reset_browser_tests {
                 logic_calls: 0,
                 ui_calls: 0,
                 batches: Vec::new(),
+                ui_events: Vec::new(),
             }));
             let paint_lifecycle = Rc::new(PaintLifecycle::default());
             let app_runner = AppRunner {
@@ -784,14 +790,10 @@ mod ime_reset_browser_tests {
             self.runner.try_lock().unwrap().logic();
         }
 
+        /// Completions still waiting for a UI pass: kept from hidden passes, or new.
         fn completions(&self) -> usize {
-            self.runner
-                .try_lock()
-                .unwrap()
-                .input
-                .raw
-                .events
-                .iter()
+            let runner = self.runner.try_lock().unwrap();
+            core::iter::chain(&runner.kept_input.events, &runner.input.raw.events)
                 .filter(|event| matches!(event, egui::Event::ImeResetCompleted { .. }))
                 .count()
         }
@@ -1044,8 +1046,17 @@ mod ime_reset_browser_tests {
         assert_eq!(model.logic_calls, 4);
         assert_eq!(model.ui_calls, 2);
         assert_eq!(model.ids.len(), 1);
-        let batch = model.batches.last().unwrap();
-        assert_eq!(batch.iter().filter(|event| matches!(event, egui::Event::ImeResetCompleted { request_id } if *request_id == model.ids[0])).count(), 1);
+        let is_completion = |event: &&egui::Event| matches!(event, egui::Event::ImeResetCompleted { request_id } if *request_id == model.ids[0]);
+        assert_eq!(
+            model.batches.iter().flatten().filter(is_completion).count(),
+            1,
+            "the hook sees the completion once, across the hidden passes and after"
+        );
+        assert_eq!(
+            model.ui_events.iter().filter(is_completion).count(),
+            1,
+            "the UI gets the completion once"
+        );
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test]
