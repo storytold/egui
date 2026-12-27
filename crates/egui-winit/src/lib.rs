@@ -6348,7 +6348,7 @@ pub fn create_winit_window_attributes_with_startup_notify(
         owner: _, // handled in `apply_owner_to_window_attributes` (needs the owner's window)
         modal: _, // handled with `DisabledOwner` (needs the owner's window)
 
-        // wayland:
+        // wayland & x11:
         app_id: _app_id,
 
         // x11
@@ -6450,10 +6450,19 @@ pub fn create_winit_window_attributes_with_startup_notify(
         window_attributes = window_attributes.with_window_icon(winit_icon);
     }
 
-    #[cfg(all(feature = "wayland", target_os = "linux"))]
-    if let Some(app_id) = _app_id {
+    #[cfg(all(
+        feature = "wayland",
+        any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )
+    ))]
+    if let Some(app_id) = _app_id.as_deref().filter(|id| !id.trim().is_empty()) {
         use winit::platform::wayland::WindowAttributesExtWayland as _;
-        window_attributes = window_attributes.with_name(app_id, "");
+        window_attributes = window_attributes.with_name(app_id, app_id);
     }
 
     // Consume the activation token our launcher handed us, so the first
@@ -6499,6 +6508,10 @@ pub fn create_winit_window_attributes_with_startup_notify(
     ))]
     {
         use winit::platform::x11::WindowAttributesExtX11 as _;
+        // Set on X11 as well for X11-only builds and without assuming winit shares Wayland's field.
+        if let Some(app_id) = _app_id.as_deref().filter(|id| !id.trim().is_empty()) {
+            window_attributes = window_attributes.with_name(app_id, app_id);
+        }
         if let Some(window_type) = _window_type {
             use winit::platform::x11::WindowType;
             window_attributes = window_attributes.with_x11_window_type(vec![match window_type {
@@ -6905,6 +6918,61 @@ mod tests {
         assert!(skips(ViewportBuilder::default().with_taskbar(false)));
         assert!(!skips(ViewportBuilder::default().with_taskbar(true)));
         assert!(!skips(ViewportBuilder::default()));
+    }
+
+    #[cfg(any(
+        all(
+            feature = "wayland",
+            any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            )
+        ),
+        all(
+            feature = "x11",
+            any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            )
+        )
+    ))]
+    #[test]
+    fn with_app_id_sets_window_class_and_instance() {
+        let debug_for = |builder: ViewportBuilder| {
+            let attributes = create_winit_window_attributes_with_startup_notify(
+                &egui::Context::default(),
+                builder,
+                false,
+            );
+            format!("{attributes:?}")
+        };
+
+        let with_id =
+            debug_for(ViewportBuilder::default().with_app_id("ai.storyteller.stencilcraft"));
+        assert!(
+            with_id.contains(r#"general: "ai.storyteller.stencilcraft""#),
+            "{with_id}"
+        );
+        assert!(
+            with_id.contains(r#"instance: "ai.storyteller.stencilcraft""#),
+            "{with_id}"
+        );
+        assert!(!with_id.contains(r#"instance: """#), "{with_id}");
+
+        let empty_id = debug_for(ViewportBuilder::default().with_app_id(""));
+        assert!(empty_id.contains("name: None"), "{empty_id}");
+
+        let whitespace_id = debug_for(ViewportBuilder::default().with_app_id("   "));
+        assert!(whitespace_id.contains("name: None"), "{whitespace_id}");
+
+        let default_id = debug_for(ViewportBuilder::default());
+        assert!(default_id.contains("name: None"), "{default_id}");
     }
 
     #[test]

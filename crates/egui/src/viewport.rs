@@ -292,7 +292,8 @@ pub struct ViewportBuilder {
     /// `eframe` will use this as the title of the native window.
     pub title: Option<String>,
 
-    /// This is wayland only. See [`Self::with_app_id`].
+    /// Application ID on Wayland and `WM_CLASS` (general and instance) on X11.
+    /// See [`Self::with_app_id`].
     pub app_id: Option<String>,
 
     /// The desired outer position of the window.
@@ -671,17 +672,18 @@ impl ViewportBuilder {
         self
     }
 
-    /// ### On Wayland
-    /// On Wayland this sets the Application ID for the window.
+    /// ### On Wayland and X11
+    /// On Wayland this sets the `xdg_toplevel` Application ID for the window.
+    /// On X11 this sets both the general class and the instance name in `WM_CLASS`
+    /// (avoiding an empty instance string that can match unrelated `.desktop` files).
     ///
-    /// The application ID is used in several places of the compositor, e.g. for
-    /// grouping windows of the same application. It is also important for
-    /// connecting the configuration of a `.desktop` file with the window, by
-    /// using the application ID as file name. This allows e.g. a proper icon
-    /// handling under Wayland.
+    /// The application ID is used by the compositor or window manager for
+    /// grouping windows of the same application and matching the window to its
+    /// `.desktop` file (by file name or `StartupWMClass`), which enables proper
+    /// icon handling.
     ///
-    /// See [Waylands XDG shell documentation][xdg-shell] for more information
-    /// on this Wayland-specific option.
+    /// See [Wayland's XDG shell documentation][xdg-shell] for more information
+    /// on the Wayland protocol request.
     ///
     /// The `app_id` should match the `.desktop` file distributed with your program.
     ///
