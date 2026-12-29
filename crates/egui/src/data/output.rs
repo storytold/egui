@@ -53,6 +53,7 @@ impl FullOutput {
         } = newer;
 
         self.platform_output.append(platform_output);
+        self.textures_delta.discard_freed(); // Only `self.shapes`, replaced below, used them
         self.textures_delta.append(textures_delta);
         self.shapes = shapes; // Only paint the latest
         self.pixels_per_point = pixels_per_point; // Use latest

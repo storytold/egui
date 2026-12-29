@@ -100,6 +100,8 @@ impl EguiGlow {
 
         self.shapes = shapes;
         self.pixels_per_point = pixels_per_point;
+        // An earlier run's shapes that were not painted are gone now.
+        self.textures_delta.discard_freed();
         self.textures_delta.append(textures_delta);
     }
 

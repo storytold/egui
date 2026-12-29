@@ -323,6 +323,8 @@ impl AppRunner {
             );
 
             self.handle_platform_output(platform_output);
+            // The primitives of an earlier pass that was not painted are replaced below.
+            self.textures_delta.discard_freed();
             self.textures_delta.append(textures_delta);
             self.clipped_primitives = Some(self.egui_ctx.tessellate(shapes, pixels_per_point));
         } else {
@@ -342,6 +344,13 @@ impl AppRunner {
 
             self.handle_viewport_commands(viewport_commands.into_values().flatten());
             self.handle_platform_output(platform_output);
+
+            let made_by_logic = self.egui_ctx.tex_manager().write().take_delta();
+            self.textures_delta.append(made_by_logic);
+            // The primitives of a pass that is still to be painted may use a freed texture.
+            if self.clipped_primitives.is_none() {
+                self.painter.free_textures(&mut self.textures_delta);
+            }
         }
     }
 
@@ -622,6 +631,11 @@ mod ime_reset_browser_tests {
             self.1.paints.set(self.1.paints.get() + 1);
             textures_delta.clear();
             Ok(())
+        }
+
+        fn free_textures(&mut self, textures_delta: &mut egui::TexturesDelta) {
+            textures_delta.discard_freed();
+            textures_delta.free.clear();
         }
 
         fn destroy(&mut self) {

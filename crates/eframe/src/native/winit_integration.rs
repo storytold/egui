@@ -27,6 +27,21 @@ pub fn paints_immediate_viewport(info: &egui::ViewportInfo, show_after_first_pai
     show_after_first_paint || info.visible() != Some(false)
 }
 
+/// Runs `paint` for an immediate viewport, with the textures to free taken out of `pending`.
+///
+/// An immediate viewport is painted while the pass of the viewport that shows it still runs, and
+/// that pass's shapes may use a texture that was freed since they were made. The textures go back
+/// to `pending`, to be freed once the outermost pass has been painted or skipped.
+pub fn paint_without_freeing<R>(
+    pending: &mut egui::TexturesDelta,
+    paint: impl FnOnce(&mut egui::TexturesDelta) -> R,
+) -> R {
+    let free = core::mem::take(&mut pending.free);
+    let result = paint(pending);
+    pending.free.extend(free);
+    result
+}
+
 /// Whether any viewport names an owner (`owners` gives each viewport's), on Windows, the only
 /// platform with owned windows. Otherwise no window is orphaned and the order in which windows
 /// are created doesn't matter.
@@ -469,6 +484,129 @@ pub(crate) fn on_accesskit_window_event(
             // Disabling AccessKit support should have no visible effect,
             // so there's no need to repaint.
             EventResult::Wait
+        }
+    }
+}
+
+#[cfg(test)]
+mod texture_tests {
+    use std::{cell::RefCell, collections::HashSet, rc::Rc};
+
+    use egui::epaint::Primitive;
+    use egui::{
+        Color32, ColorImage, Context, RawInput, Rect, TextureId, TexturesDelta, ViewportBuilder,
+        ViewportId, pos2, vec2,
+    };
+
+    use super::paint_without_freeing;
+
+    /// The textures of the painter all viewports share, and the changes waiting for it.
+    #[derive(Default)]
+    struct Shared {
+        uploaded: HashSet<TextureId>,
+        pending: TexturesDelta,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ChildPaint {
+        Presented,
+        NoFrame,
+        Skipped,
+    }
+
+    fn upload(uploaded: &mut HashSet<TextureId>, delta: &mut TexturesDelta) {
+        uploaded.extend(delta.set.drain().map(|(id, _)| id));
+    }
+
+    fn free(uploaded: &mut HashSet<TextureId>, delta: &mut TexturesDelta) {
+        delta.discard_freed();
+        uploaded.retain(|id| !delta.free.contains(id));
+        delta.free.clear();
+    }
+
+    fn input(viewport_id: ViewportId) -> RawInput {
+        RawInput {
+            viewport_id,
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0))),
+            viewports: core::iter::once((viewport_id, Default::default())).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The main window draws two textures, and drops one before and one after it shows a floating
+    /// window, which is painted while the main window's pass still runs.
+    #[test]
+    fn a_floating_window_leaves_the_main_windows_dropped_textures_for_its_paint() {
+        for child_paint in [
+            ChildPaint::Presented,
+            ChildPaint::NoFrame,
+            ChildPaint::Skipped,
+        ] {
+            let shared = Rc::new(RefCell::new(Shared::default()));
+            Context::set_immediate_viewport_renderer({
+                let shared = Rc::clone(&shared);
+                move |ctx, immediate| {
+                    let mut show = immediate.viewport_ui_cb;
+                    let output = ctx.run_ui(input(immediate.ids.this), |ui| show(ui));
+                    let Shared { uploaded, pending } = &mut *shared.borrow_mut();
+                    pending.append(output.textures_delta);
+                    match child_paint {
+                        ChildPaint::Presented => paint_without_freeing(pending, |delta| {
+                            upload(uploaded, delta);
+                            free(uploaded, delta);
+                        }),
+                        ChildPaint::NoFrame => {
+                            paint_without_freeing(pending, |delta| free(uploaded, delta));
+                        }
+                        ChildPaint::Skipped => {}
+                    }
+                }
+            });
+
+            let ctx = Context::default();
+            ctx.set_embed_viewports(false);
+            let mut dropped = Vec::new();
+            let output = ctx.run_ui(input(ViewportId::ROOT), |ui| {
+                let [before, after] = ["before", "after"].map(|name| {
+                    let image = ColorImage::filled([2, 2], Color32::RED);
+                    let texture = ui.ctx().load_texture(name, image, Default::default());
+                    ui.image((texture.id(), vec2(20.0, 20.0)));
+                    texture
+                });
+                dropped = vec![before.id(), after.id()];
+                drop(before);
+                ui.ctx().show_viewport_immediate(
+                    ViewportId::from_hash_of("floating window"),
+                    ViewportBuilder::default(),
+                    |ui, _| {
+                        ui.label("Floating window");
+                    },
+                );
+                drop(after);
+            });
+
+            let Shared { uploaded, pending } = &mut *shared.borrow_mut();
+            pending.append(output.textures_delta);
+            upload(uploaded, pending);
+            let drawn: HashSet<_> = ctx
+                .tessellate(output.shapes, output.pixels_per_point)
+                .into_iter()
+                .filter_map(|clipped| match clipped.primitive {
+                    Primitive::Mesh(mesh) => Some(mesh.texture_id),
+                    Primitive::Callback(_) => None,
+                })
+                .collect();
+            for id in &dropped {
+                assert!(drawn.contains(id), "{child_paint:?}: {id:?} is drawn");
+            }
+            assert!(
+                drawn.is_subset(uploaded),
+                "{child_paint:?}: drawn {drawn:?}, uploaded {uploaded:?}"
+            );
+
+            free(uploaded, pending);
+            assert!(pending.is_empty());
+            assert!(dropped.iter().all(|id| !uploaded.contains(id)));
         }
     }
 }

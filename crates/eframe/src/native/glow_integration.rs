@@ -46,7 +46,9 @@ use crate::{
     ViewportOpenStage,
     native::{
         epi_integration::EpiIntegration,
-        winit_integration::{paints_immediate_viewport, sleep_if_invisible_or_minimized},
+        winit_integration::{
+            paint_without_freeing, paints_immediate_viewport, sleep_if_invisible_or_minimized,
+        },
     },
 };
 
@@ -703,7 +705,9 @@ impl WinitApp for GlowWinitApp<'_> {
         self.running
             .as_mut()
             .map_or(Ok(EventResult::Wait), |running| {
-                running.run_logical_root(event_loop, mode)
+                let result = running.run_logical_root(event_loop, mode);
+                running.free_unpainted_textures();
+                result
             })
     }
 
@@ -770,7 +774,9 @@ impl WinitApp for GlowWinitApp<'_> {
         mode: PassMode,
     ) -> Result<EventResult> {
         if let Some(running) = &mut self.running {
-            running.run_ui_and_paint(event_loop, window_id, mode)
+            let result = running.run_ui_and_paint(event_loop, window_id, mode);
+            running.free_unpainted_textures();
+            result
         } else {
             Ok(EventResult::Wait)
         }
@@ -886,6 +892,35 @@ impl WinitApp for GlowWinitApp<'_> {
 }
 
 impl GlowWinitRunning<'_> {
+    /// Frees the textures the last outermost pass left to free: those of its immediate viewports
+    /// when its own window was not painted, and those the app's logic freed while its ui did not
+    /// run. No shape that is still to be painted uses them.
+    ///
+    /// Without a current OpenGL context, only their waiting images are dropped, and the textures
+    /// are freed after a later pass.
+    fn free_unpainted_textures(&self) {
+        let GlutinWindowContext {
+            current_gl_context,
+            pending_delta,
+            ..
+        } = &mut *self.glutin.borrow_mut();
+        let made_outside_ui = self.integration.egui_ctx.tex_manager().write().take_delta();
+        pending_delta.append(made_outside_ui);
+        pending_delta.discard_freed();
+        if pending_delta.free.is_empty()
+            || !current_gl_context
+                .as_ref()
+                .is_some_and(|context| context.is_current())
+        {
+            return;
+        }
+        let mut painter = self.painter.borrow_mut();
+        #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
+        for id in pending_delta.free.drain() {
+            painter.free_texture(id);
+        }
+    }
+
     fn run_logical_root(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -2751,12 +2786,14 @@ fn render_immediate_viewport(
             [0.0, 0.0, 0.0, 0.0],
         );
 
-        painter.borrow_mut().paint_and_update_textures(
-            screen_size_in_pixels,
-            pixels_per_point,
-            &clipped_primitives,
-            pending_delta,
-        );
+        paint_without_freeing(pending_delta, |textures_delta| {
+            painter.borrow_mut().paint_and_update_textures(
+                screen_size_in_pixels,
+                pixels_per_point,
+                &clipped_primitives,
+                textures_delta,
+            );
+        });
 
         // For windowless documents on Wayland, winit declares non-transparent windows fully opaque. This pass
         // cleared to transparent black and painted on top of that, so the buffer still has alpha
