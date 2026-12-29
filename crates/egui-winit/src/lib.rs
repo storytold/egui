@@ -5834,7 +5834,8 @@ fn process_viewport_command(
         ViewportCommand::Close => {
             info.events.push(egui::ViewportEvent::Close);
         }
-        ViewportCommand::CancelClose => {
+        // `WindowFrame`: the renderer finishes the frame, and the window itself has nothing to change.
+        ViewportCommand::CancelClose | ViewportCommand::WindowFrame(_) => {
             // Need to be handled elsewhere
         }
         ViewportCommand::StartDrag => {

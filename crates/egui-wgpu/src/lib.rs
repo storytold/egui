@@ -37,6 +37,9 @@ pub mod capture;
 #[cfg(feature = "winit")]
 pub mod winit;
 
+#[cfg(feature = "winit")]
+mod window_frame;
+
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 

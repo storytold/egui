@@ -72,7 +72,7 @@
 use alloc::sync::Arc;
 
 use crate::{Context, Id, Ui};
-use epaint::{Pos2, Vec2};
+use epaint::{CornerRadius, Pos2, Rect, Shadow, Vec2};
 
 // ----------------------------------------------------------------------------
 
@@ -1137,6 +1137,48 @@ pub enum ResizeDirection {
     SouthWest,
 }
 
+/// A window's own frame, which the renderer finishes: [`ViewportCommand::WindowFrame`].
+///
+/// The pixels in the corners of [`Self::rect`], outside the rounded corners, are left transparent, and
+/// [`Self::shadow`] is drawn behind the window: where it is transparent, around [`Self::rect`] and in those corners.
+/// The shadow is the one [`epaint::Shadow::as_shape`] gives [`Self::rect`] with the same corner radius.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct WindowFrame {
+    /// The window's visible edge, in points.
+    pub rect: Rect,
+
+    /// The radius of the window's corners, in points.
+    pub corner_radius: CornerRadius,
+
+    /// The shadow around the window; [`Shadow::NONE`] for none.
+    pub shadow: Shadow,
+}
+
+impl WindowFrame {
+    /// Where [`Self::shadow`] fades out, in points: the rounded rectangle along the middle of its fade and the width
+    /// it fades over, linearly. This is the shadow [`Shadow::as_shape`] gives [`Self::rect`], as the tessellator
+    /// blurs it: offset and spread, with half the blur added to the corner radius.
+    pub fn shadow_fade(&self) -> (Rect, epaint::CornerRadiusF32, f32) {
+        let Shadow {
+            offset: [x, y],
+            blur,
+            spread,
+            ..
+        } = self.shadow;
+        let spread = f32::from(spread);
+        let rect = self
+            .rect
+            .translate(Vec2::new(f32::from(x), f32::from(y)))
+            .expand(spread);
+        // The tessellator blurs no wider than the rectangle's smaller side.
+        let blur = f32::from(blur).min(rect.size().min_elem() - 0.1).max(0.0);
+        let radius = epaint::CornerRadiusF32::from(self.corner_radius)
+            + epaint::CornerRadiusF32::same(spread + 0.5 * blur);
+        (rect, radius, blur)
+    }
+}
+
 /// An output [viewport](crate::viewport)-command from egui to the backend, e.g. to change the window title or size.
 ///
 /// You can send a [`ViewportCommand`] to the viewport with [`Context::send_viewport_cmd`].
@@ -1166,6 +1208,18 @@ pub enum ViewportCommand {
 
     /// Turn the window transparent or not.
     Transparent(bool),
+
+    /// Finish the window's own frame in the renderer: round the corners of [`WindowFrame::rect`] and draw
+    /// [`WindowFrame::shadow`] behind the window. `None` paints the window as it is.
+    ///
+    /// For a transparent window ([`Self::Transparent`]) without decorations that draws its own frame, with room
+    /// around [`WindowFrame::rect`] for the shadow: the frame then has the rounded corners and the shadow a
+    /// compositor gives the windows it decorates. The window has to be cleared to fully transparent: eframe's default
+    /// `App::clear_color` isn't, so such an app returns `[0.0; 4]` from it.
+    ///
+    /// eframe's native renderers (wgpu and glow) apply it to the frame painted by the pass that sends it, so the
+    /// frame and the content always match. eframe on the web and integrations without it ignore it.
+    WindowFrame(Option<WindowFrame>),
 
     /// Set the visibility of the window.
     Visible(bool),
@@ -1453,5 +1507,61 @@ mod tool_window_tests {
         let (_, recreate) = builder.patch(ViewportBuilder::default().with_tool_window(false));
         assert_eq!(recreate, on_windows());
         assert_eq!(builder.tool_window, Some(false));
+    }
+}
+
+#[cfg(test)]
+mod window_frame_tests {
+    use super::WindowFrame;
+    use crate::{Color32, CornerRadius, Rect, Shadow, pos2};
+
+    fn frame(shadow: Shadow) -> WindowFrame {
+        WindowFrame {
+            rect: Rect::from_min_max(pos2(20.0, 20.0), pos2(420.0, 320.0)),
+            corner_radius: CornerRadius::same(8),
+            shadow,
+        }
+    }
+
+    const SOFT: Shadow = Shadow {
+        offset: [0, 10],
+        blur: 32,
+        spread: 0,
+        color: Color32::from_black_alpha(90),
+    };
+
+    #[test]
+    fn the_shadow_fades_where_the_tessellator_feathers_its_shape() {
+        let window = frame(SOFT);
+        let (rect, radius, fade) = window.shadow_fade();
+        let shape = SOFT.as_shape(window.rect, window.corner_radius);
+        assert_eq!(rect, shape.rect, "the shape's rectangle: offset and spread");
+        assert_eq!(fade, f32::from(SOFT.blur), "faded over the blur");
+        // The tessellator rounds a blurred shape by half its blur more.
+        assert!(radius.nw > f32::from(shape.corner_radius.nw));
+    }
+
+    #[test]
+    fn spread_and_offset_move_the_fade() {
+        let (plain, _, _) = frame(SOFT).shadow_fade();
+        let (spread, spread_radius, _) = frame(Shadow { spread: 6, ..SOFT }).shadow_fade();
+        let (lower, _, _) = frame(Shadow {
+            offset: [0, 20],
+            ..SOFT
+        })
+        .shadow_fade();
+        let (_, plain_radius, _) = frame(SOFT).shadow_fade();
+        assert!(spread.contains_rect(plain) && spread_radius.nw > plain_radius.nw);
+        assert!(lower.min.y > plain.min.y);
+    }
+
+    #[test]
+    fn the_blur_is_no_wider_than_the_shadow() {
+        let thin = WindowFrame {
+            rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 10.0)),
+            ..frame(SOFT)
+        };
+        let (rect, _, fade) = thin.shadow_fade();
+        assert!(fade < rect.height(), "{fade}");
     }
 }
