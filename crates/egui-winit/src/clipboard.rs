@@ -60,6 +60,10 @@ impl Clipboard {
         }
     }
 
+    /// Get the text from the clipboard.
+    ///
+    /// Returns `None` if the OS clipboard holds no text or cannot be read. Without an OS clipboard,
+    /// this returns the text that was last copied within the app.
     #[cfg_attr(
         not(feature = "clipboard"),
         expect(clippy::needless_pass_by_ref_mut, clippy::unnecessary_wraps)
@@ -95,12 +99,8 @@ impl Clipboard {
             return match clipboard.get_text() {
                 Ok(text) => Some(text),
                 Err(err) => {
-                    // Expected whenever the clipboard holds something other than text (e.g.
-                    // an image copied with a screenshot tool) — the caller falls back to
-                    // `Self::get_image` in that case, so this is not an error worth
-                    // alarming the user/log about.
-                    if !is_expected_content_absence(&err) {
-                        log::error!("arboard paste error: {err}");
+                    if let Some(level) = read_error_log_level(&err) {
+                        log::log!(level, "arboard paste error: {err}");
                     }
                     None
                 }
@@ -158,11 +158,8 @@ impl Clipboard {
             return match clipboard.get_image() {
                 Ok(image) => Some(color_image_from_arboard(&image)),
                 Err(err) => {
-                    // Expected whenever the clipboard holds neither text nor an image (e.g.
-                    // it's simply empty) — `Self::get` was already tried first and came up
-                    // empty too, so this is the mundane "nothing to paste" case, not an error.
-                    if !is_expected_content_absence(&err) {
-                        log::error!("arboard paste-image error: {err}");
+                    if let Some(level) = read_error_log_level(&err) {
+                        log::log!(level, "arboard paste-image error: {err}");
                     }
                     None
                 }
@@ -282,19 +279,36 @@ cfg_select! {
     }
 }
 
-/// Whether an `arboard::Error` from reading the clipboard is the expected, mundane outcome
-/// of the clipboard simply not holding the requested content type (e.g. text was asked for
-/// but the clipboard holds an image, or vice versa, or it's just empty) — as opposed to a
-/// genuine failure (permissions, a locked clipboard, a conversion error) worth an `error!` log.
-///
-/// Pulled out as its own pure function (rather than inlined in the two `match`es above) so it
-/// can be unit-tested without touching the real OS clipboard, which CI can't rely on.
+/// The description of the `arboard::Error::Unknown` that arboard returns on X11 when the clipboard
+/// owner answers a request with data of another type.
 #[cfg(all(
     not(any(target_os = "android", target_os = "ios")),
     feature = "arboard",
 ))]
-fn is_expected_content_absence(err: &arboard::Error) -> bool {
-    matches!(err, arboard::Error::ContentNotAvailable)
+const ARBOARD_WRONG_TYPE: &str = "incorrect type received from clipboard";
+
+/// The level at which to log an `arboard::Error` from reading the clipboard, or `None` to not log it.
+///
+/// * `ContentNotAvailable` is not logged: the clipboard is empty or holds another type of content.
+/// * [`ARBOARD_WRONG_TYPE`] is logged at debug level. Some X11 programs answer every request with
+///   the one type they offer, e.g. a request for text with a picture. The clipboard then does not
+///   hold the requested type of content, for a text read and for an image read alike.
+/// * Every other error is a genuine failure (e.g. a locked clipboard or a conversion error) and is
+///   logged at error level.
+///
+/// This is a function of its own so that it can be tested without the OS clipboard.
+#[cfg(all(
+    not(any(target_os = "android", target_os = "ios")),
+    feature = "arboard",
+))]
+fn read_error_log_level(err: &arboard::Error) -> Option<log::Level> {
+    match err {
+        arboard::Error::ContentNotAvailable => None,
+        arboard::Error::Unknown { description } if description == ARBOARD_WRONG_TYPE => {
+            Some(log::Level::Debug)
+        }
+        _ => Some(log::Level::Error),
+    }
 }
 
 #[cfg(all(
@@ -381,31 +395,38 @@ unsafe fn init_smithay_clipboard(
 ))]
 #[cfg(test)]
 mod tests {
-    use super::{arboard_from_color_image, color_image_from_arboard, is_expected_content_absence};
+    use super::{arboard_from_color_image, color_image_from_arboard, read_error_log_level};
 
-    /// Regression test for the spurious `error!`-level log a maintainer caught by manually
-    /// testing an image paste (nothing had exercised this distinction before): only
-    /// `ContentNotAvailable` — clipboard simply doesn't hold the requested content type — is
-    /// expected and should stay silent; every other `arboard::Error` variant is a real failure
-    /// and must still be logged.
+    /// A clipboard without the requested type of content is not a failure. Real failures are
+    /// logged as errors.
     #[test]
-    fn only_content_not_available_is_treated_as_expected() {
-        assert!(is_expected_content_absence(
-            &arboard::Error::ContentNotAvailable
-        ));
+    fn only_real_read_failures_are_logged_as_errors() {
+        assert_eq!(
+            read_error_log_level(&arboard::Error::ContentNotAvailable),
+            None
+        );
+        // The literal text is arboard's, for an X11 owner that answers with another type.
+        assert_eq!(
+            read_error_log_level(&arboard::Error::Unknown {
+                description: "incorrect type received from clipboard".to_owned(),
+            }),
+            Some(log::Level::Debug)
+        );
 
-        assert!(!is_expected_content_absence(
-            &arboard::Error::ClipboardNotSupported
-        ));
-        assert!(!is_expected_content_absence(
-            &arboard::Error::ClipboardOccupied
-        ));
-        assert!(!is_expected_content_absence(
-            &arboard::Error::ConversionFailure
-        ));
-        assert!(!is_expected_content_absence(&arboard::Error::Unknown {
-            description: "anything".to_owned(),
-        }));
+        for failure in [
+            arboard::Error::ClipboardNotSupported,
+            arboard::Error::ClipboardOccupied,
+            arboard::Error::ConversionFailure,
+            arboard::Error::Unknown {
+                description: "anything".to_owned(),
+            },
+        ] {
+            assert_eq!(
+                read_error_log_level(&failure),
+                Some(log::Level::Error),
+                "{failure:?}"
+            );
+        }
     }
 
     #[test]
