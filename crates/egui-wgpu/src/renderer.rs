@@ -399,6 +399,8 @@ impl Renderer {
                 bias: wgpu::DepthBiasState::default(),
             });
 
+        let software_adapter = device.adapter_info().device_type == wgpu::DeviceType::Cpu;
+
         let pipeline = {
             profiling::scope!("create_render_pipeline");
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -457,7 +459,10 @@ impl Renderer {
                         }),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default()
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("software_adapter", f64::from(software_adapter))],
+                        ..Default::default()
+                    },
                 }),
                 multiview_mask: None,
                 cache: None,

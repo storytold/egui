@@ -133,8 +133,21 @@ fn wrap_texel_coord(coord: vec2<i32>, texture_size: vec2<i32>) -> vec2<i32> {
 }
 
 
+/// True if the CPU draws the window. Set in `renderer.rs`.
+override software_adapter: bool = false;
+
 fn sample_texture(in: VertexOutput) -> vec4<f32> {
     if r_locals.predictable_texture_filtering == 0 {
+        if software_adapter {
+            // Plain shapes have the white pixel (`epaint::WHITE_UV`) at every corner. They are most
+            // of a window, and here each sample costs CPU time.
+            var color = vec4<f32>(1.0);
+            if any(in.tex_coord != vec2<f32>(0.0)) {
+                // Not `textureSample`: WebGPU forbids it in a branch that differs between pixels.
+                color = textureSampleLevel(r_tex_color, r_tex_sampler, in.tex_coord, 0.0);
+            }
+            return color;
+        }
         // Hardware filtering: fast, but varies across GPUs and drivers.
         return textureSample(r_tex_color, r_tex_sampler, in.tex_coord);
     } else {
