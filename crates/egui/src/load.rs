@@ -66,7 +66,7 @@ use ahash::HashMap;
 use emath::{Float as _, OrderedFloat};
 use epaint::{ColorImage, TextureHandle, TextureId, Vec2, mutex::Mutex, textures::TextureOptions};
 
-use crate::Context;
+use crate::{Context, ViewportId, ViewportIdSet};
 
 pub use self::{bytes_loader::DefaultBytesLoader, texture_loader::DefaultTextureLoader};
 
@@ -360,10 +360,28 @@ pub trait BytesLoader {
     /// so that all of them may be fully reloaded.
     fn forget_all(&self);
 
-    /// Implementations may use this to perform work at the end of a frame,
-    /// such as evicting unused entries from a cache.
+    /// Implementations may use this to perform work at the end of a pass of any viewport.
+    ///
+    /// `pass_index` counts the passes of the viewport that ended one, so it can go down from
+    /// one call to the next. Use [`Self::end_viewport_pass`] to evict unused entries from a cache.
     fn end_pass(&self, pass_index: u64) {
         let _ = pass_index;
+    }
+
+    /// Implementations may use this to perform work at the end of a pass of `viewport_id`,
+    /// such as evicting entries that none of the `live_viewports` uses from a cache.
+    /// [`crate::cache::ViewportUses`] keeps track of that.
+    ///
+    /// egui calls only this, and the default implementation calls [`Self::end_pass`].
+    /// A loader that wraps another one should forward this call to it.
+    fn end_viewport_pass(
+        &self,
+        viewport_id: ViewportId,
+        pass_index: u64,
+        live_viewports: &ViewportIdSet,
+    ) {
+        let _ = (viewport_id, live_viewports);
+        self.end_pass(pass_index);
     }
 
     /// If the loader caches any data, this should return the size of that cache.
@@ -434,10 +452,28 @@ pub trait ImageLoader: core::any::Any {
     /// so that all of them may be fully reloaded.
     fn forget_all(&self);
 
-    /// Implementations may use this to perform work at the end of a pass,
-    /// such as evicting unused entries from a cache.
+    /// Implementations may use this to perform work at the end of a pass of any viewport.
+    ///
+    /// `pass_index` counts the passes of the viewport that ended one, so it can go down from
+    /// one call to the next. Use [`Self::end_viewport_pass`] to evict unused entries from a cache.
     fn end_pass(&self, pass_index: u64) {
         let _ = pass_index;
+    }
+
+    /// Implementations may use this to perform work at the end of a pass of `viewport_id`,
+    /// such as evicting entries that none of the `live_viewports` uses from a cache.
+    /// [`crate::cache::ViewportUses`] keeps track of that.
+    ///
+    /// egui calls only this, and the default implementation calls [`Self::end_pass`].
+    /// A loader that wraps another one should forward this call to it.
+    fn end_viewport_pass(
+        &self,
+        viewport_id: ViewportId,
+        pass_index: u64,
+        live_viewports: &ViewportIdSet,
+    ) {
+        let _ = (viewport_id, live_viewports);
+        self.end_pass(pass_index);
     }
 
     /// If the loader caches any data, this should return the size of that cache.
@@ -594,10 +630,28 @@ pub trait TextureLoader {
     /// so that all of them may be fully reloaded.
     fn forget_all(&self);
 
-    /// Implementations may use this to perform work at the end of a pass,
-    /// such as evicting unused entries from a cache.
+    /// Implementations may use this to perform work at the end of a pass of any viewport.
+    ///
+    /// `pass_index` counts the passes of the viewport that ended one, so it can go down from
+    /// one call to the next. Use [`Self::end_viewport_pass`] to evict unused entries from a cache.
     fn end_pass(&self, pass_index: u64) {
         let _ = pass_index;
+    }
+
+    /// Implementations may use this to perform work at the end of a pass of `viewport_id`,
+    /// such as evicting entries that none of the `live_viewports` uses from a cache.
+    /// [`crate::cache::ViewportUses`] keeps track of that.
+    ///
+    /// egui calls only this, and the default implementation calls [`Self::end_pass`].
+    /// A loader that wraps another one should forward this call to it.
+    fn end_viewport_pass(
+        &self,
+        viewport_id: ViewportId,
+        pass_index: u64,
+        live_viewports: &ViewportIdSet,
+    ) {
+        let _ = (viewport_id, live_viewports);
+        self.end_pass(pass_index);
     }
 
     /// If the loader caches any data, this should return the size of that cache.
@@ -631,8 +685,15 @@ impl Default for Loaders {
 }
 
 impl Loaders {
-    /// The given pass has just ended.
-    pub fn end_pass(&self, pass_index: u64) {
+    /// The given pass of `viewport_id` has just ended.
+    ///
+    /// `live_viewports` are the viewports that stay open after the pass.
+    pub fn end_viewport_pass(
+        &self,
+        viewport_id: ViewportId,
+        pass_index: u64,
+        live_viewports: &ViewportIdSet,
+    ) {
         let Self {
             include,
             bytes,
@@ -640,16 +701,26 @@ impl Loaders {
             texture,
         } = self;
 
-        include.end_pass(pass_index);
+        include.end_viewport_pass(viewport_id, pass_index, live_viewports);
         for loader in bytes.lock().iter() {
-            loader.end_pass(pass_index);
+            loader.end_viewport_pass(viewport_id, pass_index, live_viewports);
         }
         for loader in image.lock().iter() {
-            loader.end_pass(pass_index);
+            loader.end_viewport_pass(viewport_id, pass_index, live_viewports);
         }
         for loader in texture.lock().iter() {
-            loader.end_pass(pass_index);
+            loader.end_viewport_pass(viewport_id, pass_index, live_viewports);
         }
+    }
+
+    /// Calls [`Self::end_viewport_pass`] for [`ViewportId::ROOT`] with only the root viewport live.
+    #[deprecated = "Use `Loaders::end_viewport_pass` instead"]
+    pub fn end_pass(&self, pass_index: u64) {
+        self.end_viewport_pass(
+            ViewportId::ROOT,
+            pass_index,
+            &ViewportIdSet::from_iter([ViewportId::ROOT]),
+        );
     }
 }
 
