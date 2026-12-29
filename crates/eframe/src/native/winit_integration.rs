@@ -490,7 +490,8 @@ pub(crate) fn on_accesskit_window_event(
 
 #[cfg(test)]
 mod texture_tests {
-    use std::{cell::RefCell, collections::HashSet, rc::Rc};
+    use core::cell::RefCell;
+    use std::{collections::HashSet, rc::Rc};
 
     use egui::epaint::Primitive;
     use egui::{

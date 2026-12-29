@@ -114,7 +114,7 @@ impl Drop for LazyRenderer {
 
 #[cfg(test)]
 mod tests {
-    use super::{LazyRenderer, TestRenderer, TexturesDelta};
+    use super::{LazyRenderer, TestRenderer as _, TexturesDelta};
     use egui::{Color32, ColorImage, TextureId, TextureOptions, epaint::ImageDelta};
 
     #[test]
