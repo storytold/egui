@@ -3634,8 +3634,10 @@ impl ContextImpl {
             })
             .collect();
 
+        // The resumed viewport, or the root viewport after the outermost pass.
+        let viewport_id = self.viewport_id();
+
         if is_last {
-            let viewport_id = self.viewport_id();
             self.memory.caches.set_viewport_id(viewport_id);
 
             // Remove dead viewports:
@@ -3658,7 +3660,6 @@ impl ContextImpl {
                 });
             }
         } else {
-            let viewport_id = self.viewport_id();
             self.memory.set_viewport_id(viewport_id);
         }
 

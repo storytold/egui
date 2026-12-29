@@ -17,7 +17,7 @@ const URI: &str = "test://icon.svg";
 struct SquareLoader;
 
 impl ImageLoader for SquareLoader {
-    fn id(&self) -> &str {
+    fn id(&self) -> &'static str {
         "SquareLoader"
     }
 
@@ -166,7 +166,7 @@ fn a_cached_texture_is_kept_while_any_window_shows_it() {
     let cached = |ctx: &Context, name: &str| {
         ctx.load_texture_cached(
             name,
-            Id::new(name),
+            Id::unique(name),
             ColorImage::filled([4, 4], egui::Color32::WHITE),
             TextureOptions::LINEAR,
         )
@@ -193,7 +193,7 @@ fn a_shared_cached_texture_survives_while_one_window_sleeps() {
     let textures = show(&ctx, &[(first, ()), (second, ())], |ctx, ()| {
         ctx.load_texture_cached(
             "shared",
-            Id::new("shared"),
+            Id::unique("shared"),
             ColorImage::filled([4, 4], egui::Color32::WHITE),
             TextureOptions::LINEAR,
         )
@@ -245,7 +245,7 @@ fn a_texture_cached_between_passes_is_evicted_by_root_passes() {
     let texture = ctx
         .load_texture_cached(
             "between passes",
-            Id::new("between passes"),
+            Id::unique("between passes"),
             ColorImage::filled([4, 4], egui::Color32::WHITE),
             TextureOptions::LINEAR,
         )
@@ -265,7 +265,7 @@ fn default_pass_hooks_notify_loaders_and_caches_for_each_viewport() {
     struct PassLoader(Arc<Mutex<Vec<u64>>>);
 
     impl ImageLoader for PassLoader {
-        fn id(&self) -> &str {
+        fn id(&self) -> &'static str {
             "PassLoader"
         }
 
