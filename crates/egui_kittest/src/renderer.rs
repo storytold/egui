@@ -121,9 +121,14 @@ mod tests {
         let image = ColorImage::filled([1, 1], Color32::RED);
 
         delta.push(id, ImageDelta::full(image, TextureOptions::LINEAR));
-        renderer.handle_delta(&mut delta);
         delta.free(id);
         renderer.handle_delta(&mut delta);
+        assert!(matches!(
+            &renderer,
+            LazyRenderer::Uninitialized { textures_delta, .. }
+                if textures_delta.set.contains_key(&id)
+        ));
+
         renderer.handle_delta(&mut delta);
 
         let LazyRenderer::Uninitialized { textures_delta, .. } = &renderer else {

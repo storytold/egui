@@ -872,6 +872,31 @@ mod ime_reset_browser_tests {
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test]
+    fn hidden_logic_frees_textures_only_without_pending_paint() {
+        let fixture = Fixture::new();
+        Fixture::visibility(true);
+        let mut runner = fixture.runner.try_lock().unwrap();
+
+        for paint_pending in [true, false] {
+            assert_eq!(runner.clipped_primitives.is_some(), paint_pending);
+            let id = {
+                let manager = runner.egui_ctx.tex_manager();
+                let mut textures = manager.write();
+                let image = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
+                let id = textures.alloc("test".to_owned(), image.into(), Default::default());
+                textures.free(id);
+                id
+            };
+
+            runner.logic();
+
+            assert_eq!(runner.textures_delta.set.contains_key(&id), paint_pending);
+            assert_eq!(runner.textures_delta.free.contains(&id), paint_pending);
+            runner.paint();
+        }
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
     fn public_destroy_after_consumed_paint_is_idempotent() {
         let fixture = Fixture::new();
         fixture.runner.try_lock().unwrap().paint();

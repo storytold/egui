@@ -1514,6 +1514,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn free_textures_without_a_render_state_keeps_live_images() {
+        let painter = new_painter(false);
+        let mut textures = epaint::textures::TextureManager::default();
+        let image = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
+        let live = textures.alloc("live".to_owned(), image.clone().into(), Default::default());
+        let freed = textures.alloc("freed".to_owned(), image.into(), Default::default());
+        textures.free(freed);
+        let mut delta = textures.take_delta();
+
+        painter.free_textures(&mut delta);
+
+        assert!(delta.set.contains_key(&live));
+        assert!(!delta.set.contains_key(&freed));
+        assert!(delta.free.is_empty());
+        delta.clear();
+    }
+
     /// A painter with the noop backend's device, and no surface.
     fn painter_with_noop_device() -> super::Painter {
         let mut config = crate::WgpuConfiguration::default();

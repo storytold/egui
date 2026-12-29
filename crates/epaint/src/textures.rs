@@ -320,9 +320,9 @@ impl TexturesDelta {
 
     /// Adds the changes made after these.
     ///
-    /// The image of a texture that `newer` frees is kept: the shapes painted with the result may
-    /// still use it. When no shape that is still to be painted uses the freed textures, call
-    /// [`Self::discard_freed`] first.
+    /// If the newer shapes replace the older shapes, call [`Self::discard_freed`] before appending
+    /// to drop the images of textures the older changes free. If the newer shapes will also go
+    /// unpainted, call it after appending to drop the images of textures either change frees.
     #[expect(clippy::iter_over_hash_type)]
     pub fn append(&mut self, mut newer: Self) {
         for (id, deltas) in newer.set.drain() {
@@ -336,11 +336,22 @@ impl TexturesDelta {
     /// Drops the waiting images of the textures in [`Self::free`], and keeps their ids there,
     /// since the painter may hold an older image of them.
     ///
-    /// Call it when the shapes made so far will not be painted, for instance before the output of
-    /// a new pass replaces them. Otherwise the images of textures that were made and freed again
-    /// add up for as long as nothing is painted.
+    /// Call this before [`Self::append`] when the newer shapes replace the older shapes. This drops
+    /// images of textures the older changes free. Calling it after appending also drops images of
+    /// textures the newer changes free, for when the newer shapes will also go unpainted.
     pub fn discard_freed(&mut self) {
-        self.set.retain(|id, _| !self.free.contains(id));
+        if self.free.is_empty() || self.set.is_empty() {
+            return;
+        }
+
+        if self.free.len() < self.set.len() {
+            #[expect(clippy::iter_over_hash_type)]
+            for id in &self.free {
+                self.set.remove(id);
+            }
+        } else {
+            self.set.retain(|id, _| !self.free.contains(id));
+        }
     }
 
     pub fn clear(&mut self) {

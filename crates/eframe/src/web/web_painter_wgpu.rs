@@ -269,6 +269,7 @@ impl WebPainter for WebPainterWgpu {
                         }
                         SurfaceErrorAction::SkipFrame => {}
                     }
+                    render_state.queue.submit([]);
                     render_state.free_textures(textures_delta);
                     return Ok(());
                 }
