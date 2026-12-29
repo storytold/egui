@@ -17,6 +17,7 @@
 //! * `m` - emit image then text in one batch (text must win as the last regular command)
 //! * `n` - emit text then image in one batch (image must win as the last regular command)
 //! * Ctrl+V - run the normal egui-winit paste path (external or self selection)
+//! * `p` - request an identified paste and log its terminal response (including an empty selection)
 //! * `q` - quit
 //!
 //! The probe logs one line per raw `egui::Event::Paste` / `Event::PasteImage`, including length or
@@ -232,6 +233,7 @@ mod probe {
         pending_origins: Vec<String>,
         modifiers_ctrl: bool,
         frame: u64,
+        paste_request_id: u64,
         window_events: u64,
         started: Instant,
         mapped: bool,
@@ -249,6 +251,7 @@ mod probe {
                 pending_origins: Vec::new(),
                 modifiers_ctrl: false,
                 frame: 0,
+                paste_request_id: 0,
                 window_events: 0,
                 started: Instant::now(),
                 mapped: false,
@@ -272,6 +275,20 @@ mod probe {
                     egui::Event::PasteImage(image) => {
                         log_image("RAW_PASTE_IMAGE", self.frame, index, image);
                     }
+                    egui::Event::PasteCompleted { request_id, result } => match result {
+                        egui::ClipboardPasteResult::Text(text) => println!(
+                            "REQUEST_PASTE_TEXT id={request_id} bytes={} hex={}",
+                            text.len(),
+                            hex(text.as_bytes())
+                        ),
+                        egui::ClipboardPasteResult::Image(image) => {
+                            println!("REQUEST_PASTE_IMAGE id={request_id}");
+                            log_image("REQUEST_IMAGE", self.frame, index, image);
+                        }
+                        other => {
+                            println!("REQUEST_PASTE_TERMINAL id={request_id} result={other:?}")
+                        }
+                    },
                     egui::Event::MiddleClickPaste { pos, text } => {
                         println!(
                             "RAW_PRIMARY_PASTE frame={} index={} x={:.2} y={:.2} bytes={} fnv={:016x} hex={}",
@@ -321,6 +338,16 @@ mod probe {
             if lower.as_str() == "q" {
                 println!("KEY_QUIT frame_pending");
                 event_loop.exit();
+                return;
+            }
+
+            if lower.as_str() == "p" {
+                self.paste_request_id += 1;
+                if let Some(state) = self.state.as_mut() {
+                    println!("REQUEST_PASTE_BEGIN id={}", self.paste_request_id);
+                    state.request_paste_with_id(&window, self.paste_request_id);
+                    window.request_redraw();
+                }
                 return;
             }
 

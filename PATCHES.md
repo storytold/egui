@@ -255,3 +255,13 @@ Consumer egui-family pins and their canonical locks remain a separate landing st
 | E57 | this commit | eframe | wgpu and glow: an immediate viewport's `PlatformOutput::cursor_image` is shown as a bitmap cursor, as a root or deferred viewport's already is; its output was delivered without the event loop, which dropped the image and showed `cursor_icon` | upstreamable | VectorCraft: bitmap tool cursors in detached document windows |
 | E58 | this commit | egui-winit | the cached bitmap cursor keeps its `PlatformOutput::cursor_image` and is made again when the bitmap, its size or its hotspot changes; it was found by the bitmap's address alone, so the same bitmap with another hotspot kept the old click point, and a new bitmap at a freed one's address showed the old cursor | upstreamable | craft-libs#9957 review |
 | E60 | this commit | epaint | a text run ends where the Unicode script changes, also when one font covers both scripts; the shaper takes a run's script from its first letter, so an Indic label that begins with Latin (`CSS ನಕಲಿಸಿ`) got no conjuncts and misplaced vowel signs. Characters without a script of their own (spaces, digits, punctuation, joiners) stay with their neighbours | upstreamable | PhotoCraft: Hindi, Gujarati, Kannada, Malayalam and Odia interface labels |
+
+## Requested clipboard completion
+
+`ViewportCommand::RequestPasteWithId` and `Event::PasteCompleted` correlate an application
+request with text, image, empty, failed or cancelled completion. Ordinary Ctrl+V and
+`RequestPaste` keep the current fork's untagged notification semantics, including an empty
+`Paste` when other clipboard formats may be available. Tagged requests never emit that
+ordinary event in addition to completion, so a failed/empty text-only request cannot
+consume or change an independent later paste. This API still needs a merged consumer
+contract before DeckCraft's text-only command can adopt it.

@@ -803,7 +803,14 @@ impl State {
     /// platforms keep their synchronous compatibility behavior.
     pub fn request_paste(&mut self, window: &Window) {
         self.rebind_clipboard_target(window);
-        self.begin_regular_clipboard_paste();
+        self.begin_regular_clipboard_paste(None);
+    }
+
+    /// Request clipboard content with an application identifier. Completion, including failure
+    /// or cancellation, arrives only as [`egui::Event::PasteCompleted`].
+    pub fn request_paste_with_id(&mut self, window: &Window, request_id: u64) {
+        self.rebind_clipboard_target(window);
+        self.begin_regular_clipboard_paste(Some(request_id));
     }
 
     /// Forward an app-requested cut (`ViewportCommand::RequestCut`) through the normal egui path.
@@ -1545,7 +1552,7 @@ impl State {
 
     /// Start a non-blocking regular-clipboard paste on Wayland, or use the platform's
     /// synchronous compatibility path elsewhere.
-    fn begin_regular_clipboard_paste(&mut self) {
+    fn begin_regular_clipboard_paste(&mut self, request_id: Option<u64>) {
         #[cfg(all(
             feature = "clipboard",
             feature = "wayland",
@@ -1559,10 +1566,11 @@ impl State {
         ))]
         if let Some(transport) = self.clipboard.wayland_transport() {
             let focused = self.focused_widget_id();
-            match self.clipboard_paste.begin_regular(
+            match self.clipboard_paste.begin_regular_with_id(
                 &transport,
                 focused,
                 std::sync::Arc::clone(&self.clipboard_repaint_waker),
+                request_id,
             ) {
                 Ok(()) => {}
                 Err(err) => {
@@ -1571,9 +1579,16 @@ impl State {
                     // regular offer (including `InvalidData` from a stale self-source) is a
                     // failed paste, never a synchronous arboard read on the event path.
                     self.record_clipboard_failure("regular paste request", &err.to_io_error());
-                    self.egui_input
-                        .events
-                        .extend(regular_paste_failure_event(err.kind()));
+                    if let Some(request_id) = request_id {
+                        self.egui_input.events.push(egui::Event::PasteCompleted {
+                            request_id,
+                            result: egui::ClipboardPasteResult::Failed,
+                        });
+                    } else {
+                        self.egui_input
+                            .events
+                            .extend(regular_paste_failure_event(err.kind()));
+                    }
                 }
             }
             return;
@@ -1594,18 +1609,27 @@ impl State {
             // No winit clipboard means no validated asynchronous transport. Do not substitute a
             // blocking arboard/data-control read on the Wayland event path.
             self.clipboard_failures = self.clipboard_failures.wrapping_add(1);
-            log::warn!("winit Wayland clipboard is unavailable; sending an empty paste");
-            // The app may still paste from its own clipboard: see `regular_paste_event`.
-            self.egui_input
-                .events
-                .push(egui::Event::Paste(String::new()));
+            log::warn!("winit Wayland clipboard is unavailable; completing paste without content");
+            let event = if let Some(request_id) = request_id {
+                egui::Event::PasteCompleted {
+                    request_id,
+                    result: egui::ClipboardPasteResult::Failed,
+                }
+            } else {
+                // Preserve ordinary paste notification so apps can read non-text clipboard formats.
+                egui::Event::Paste(String::new())
+            };
+            self.egui_input.events.push(event);
             return;
         }
 
         // Non-Wayland platforms retain their existing synchronous clipboard behavior.
         let text = self.clipboard.get();
         let event = regular_paste_event(text, || self.clipboard.get_image());
-        self.egui_input.events.push(event);
+        self.egui_input.events.push(match request_id {
+            Some(request_id) => requested_paste_event(request_id, event),
+            None => event,
+        });
     }
 
     /// Start a non-blocking PRIMARY paste for a middle-click on Wayland.
@@ -1673,6 +1697,11 @@ impl State {
         };
         for outcome in outcomes {
             match outcome {
+                clipboard_bridge::PasteOutcome::Requested { request_id, result } => {
+                    self.egui_input
+                        .events
+                        .push(egui::Event::PasteCompleted { request_id, result });
+                }
                 clipboard_bridge::PasteOutcome::Regular(Ok(text)) => {
                     // A present empty text is a successful read; it is sent like the synchronous
                     // path's empty paste, which `TextEdit` ignores.
@@ -3293,7 +3322,7 @@ impl State {
         } else if is_paste_command(self.modifiers, active_key) {
             // On Wayland this only starts a transfer and requests a viewport repaint on
             // completion; it never blocks the event path on the clipboard peer.
-            self.begin_regular_clipboard_paste();
+            self.begin_regular_clipboard_paste(None);
         } else {
             return false;
         }
@@ -5076,6 +5105,16 @@ fn regular_paste_event(
     }
 }
 
+/// Tag a synchronous request's result without changing ordinary paste notification semantics.
+fn requested_paste_event(request_id: u64, event: egui::Event) -> egui::Event {
+    let result = match event {
+        egui::Event::Paste(text) if !text.is_empty() => egui::ClipboardPasteResult::Text(text),
+        egui::Event::PasteImage(image) => egui::ClipboardPasteResult::Image(image),
+        _ => egui::ClipboardPasteResult::Empty,
+    };
+    egui::Event::PasteCompleted { request_id, result }
+}
+
 /// The event a failed asynchronous (Wayland) regular paste sends: an empty [`egui::Event::Paste`]
 /// when the clipboard simply holds no text (no offer, only other types such as a copied file
 /// list, or a stale offer of our own), as [`regular_paste_event`] does; nothing when the transfer
@@ -5765,6 +5804,8 @@ pub enum ActionRequested {
     Cut,
     Copy,
     Paste,
+    /// An application-owned clipboard request, distinct from keyboard paste events.
+    PasteWithId(u64),
 
     /// Run `App::ui` and paint a frame even while the window is hidden (minimized or occluded).
     ///
@@ -6081,6 +6122,9 @@ fn process_viewport_command(
         }
         ViewportCommand::RequestPaste => {
             actions_requested.push(ActionRequested::Paste);
+        }
+        ViewportCommand::RequestPasteWithId(request_id) => {
+            actions_requested.push(ActionRequested::PasteWithId(request_id));
         }
     }
 }
@@ -6905,6 +6949,33 @@ mod tests {
         assert!(skips(ViewportBuilder::default().with_taskbar(false)));
         assert!(!skips(ViewportBuilder::default().with_taskbar(true)));
         assert!(!skips(ViewportBuilder::default()));
+    }
+
+    #[test]
+    fn identified_pastes_complete_without_emitting_an_ordinary_paste() {
+        let empty = requested_paste_event(17, regular_paste_event(None, || None));
+        assert!(matches!(
+            empty,
+            egui::Event::PasteCompleted {
+                request_id: 17,
+                result: egui::ClipboardPasteResult::Empty,
+            }
+        ));
+        let text = requested_paste_event(18, regular_paste_event(Some("a\r\nb".into()), || None));
+        assert!(matches!(text, egui::Event::PasteCompleted {
+            request_id: 18,
+            result: egui::ClipboardPasteResult::Text(text),
+        } if text == "a\nb"));
+        let image = regular_paste_event(None, || {
+            Some(egui::ColorImage::filled([1, 1], egui::Color32::RED))
+        });
+        assert!(matches!(
+            requested_paste_event(19, image),
+            egui::Event::PasteCompleted {
+                request_id: 19,
+                result: egui::ClipboardPasteResult::Image(_),
+            }
+        ));
     }
 
     #[test]
