@@ -7,6 +7,10 @@ pub trait TestRenderer {
     fn setup_eframe(&self, _cc: &mut eframe::CreationContext<'_>, _frame: &mut eframe::Frame) {}
 
     /// Handle a [`TexturesDelta`] by updating the renderer's textures.
+    ///
+    /// Each call starts a new step with shapes that replace the previous step's shapes.
+    /// Keep textures listed in [`TexturesDelta::free`] usable until the next call,
+    /// since a step may be rendered more than once.
     fn handle_delta(&mut self, delta: &mut TexturesDelta);
 
     /// Render the [`crate::Harness`] and return the resulting image.
