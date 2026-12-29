@@ -228,6 +228,7 @@ image = { workspace = true, features = ["png"] } # For copying images
 js-sys.workspace = true
 percent-encoding.workspace = true
 send_wrapper.workspace = true
+unicode-script.workspace = true # For keyboard layouts
 wasm-bindgen.workspace = true
 web-sys = { workspace = true, features = [
   "AddEventListenerOptions",
@@ -299,6 +300,7 @@ wgpu = { workspace = true, optional = true }
 # Native dev dependencies for testing
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 directories.workspace = true
+unicode-script.workspace = true # For the tests of web_keys
 
 # Browser regression tests use the CLI matching the workspace wasm-bindgen version.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

@@ -2,6 +2,8 @@
 //!
 //! Kept free of `web-sys` so the logic can be tested natively.
 
+use unicode_script::{Script, UnicodeScript as _};
+
 /// Whether `key`, a `KeyboardEvent.key` value, names a key rather than the text it types.
 ///
 /// Named key values (`Enter`, `AltGraph`, `Dead`, `Unidentified`, `F1`, `Soft1`, …) are ASCII
@@ -230,9 +232,253 @@ impl KeyResolver {
     }
 }
 
+/// What the keys type according to `navigator.keyboard.getLayoutMap()`, for
+/// [`egui::Context::set_keyboard_layout`].
+///
+/// The browser doesn't tell when the user switches layouts, so after a plain press that differs
+/// from the map, the map is to be read again. It can still differ then, as a press after a dead
+/// key does (`^` and `E` give `ê`), or the Japanese `¥` key (it types `\`).
+///
+/// It is another layout's map only while the active layout has no Latin letters: Chromium then
+/// gives the first layout that types ASCII. A letter of a script that the map doesn't have shows
+/// that.
+#[derive(Debug, Default)]
+pub struct LayoutMap {
+    /// The map, for the keys egui knows.
+    layout: egui::KeyboardLayout,
+
+    /// Whether the map is the active layout's, as far as the letters typed tell.
+    validity: MapValidity,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MapValidity {
+    #[default]
+    Active,
+
+    /// The last letter typed is of a script that the map doesn't have.
+    OtherScript,
+
+    /// The same, and the map has been read since. A different one after that means that the user
+    /// has switched layouts.
+    OtherScriptAndRead,
+}
+
+impl LayoutMap {
+    /// Set the map just read, from each `KeyboardEvent.code` and what it types.
+    pub fn set<'a>(&mut self, entries: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        let layout = egui::KeyboardLayout::new(entries.into_iter().filter_map(|(code, typed)| {
+            Some((egui::Key::from_name(code)?, Some(single_char(typed)?), None))
+        }));
+        let changed = layout != self.layout;
+        self.layout = layout;
+        self.validity = match self.validity {
+            MapValidity::Active => MapValidity::Active,
+            MapValidity::OtherScriptAndRead if changed => MapValidity::Active,
+            MapValidity::OtherScript | MapValidity::OtherScriptAndRead => {
+                MapValidity::OtherScriptAndRead
+            }
+        };
+    }
+
+    /// Compare a `keydown` without modifiers or Caps Lock to the map. Returns whether the map is to
+    /// be read again.
+    pub fn plain_key_down(&mut self, key: &str, code: &str) -> bool {
+        let Some(typed) = single_char(key) else {
+            return false;
+        };
+        let Some(expected) =
+            egui::Key::from_name(code).and_then(|key| self.layout.char_at(key, false))
+        else {
+            return false;
+        };
+        let was_active = self.validity == MapValidity::Active;
+        // Digits and punctuation can be the same on layouts of different scripts.
+        if let Some(script) = letter_script(typed) {
+            self.validity = if self.has_script(script) {
+                MapValidity::Active
+            } else {
+                MapValidity::OtherScript
+            };
+        }
+        typed != expected || (!was_active && self.validity == MapValidity::Active)
+    }
+
+    /// The active layout, or `None` when the map is another layout's.
+    pub fn keyboard_layout(&self) -> Option<egui::KeyboardLayout> {
+        (self.validity == MapValidity::Active).then(|| self.layout.clone())
+    }
+
+    fn has_script(&self, script: Script) -> bool {
+        self.layout
+            .keys()
+            .any(|(_, plain, _)| plain.and_then(letter_script) == Some(script))
+    }
+}
+
+/// The script of a letter, if it belongs to a single one.
+fn letter_script(c: char) -> Option<Script> {
+    let script = c.script();
+    (c.is_alphabetic() && !matches!(script, Script::Common | Script::Inherited)).then_some(script)
+}
+
+/// The only character of `text`.
+fn single_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    chars.next().filter(|_| chars.next().is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A few keys of a layout map: the ones right of `L` and `P`, a letter and a digit.
+    type Entries = [(&'static str, &'static str); 4];
+    const US_MAP: Entries = [
+        ("BracketLeft", "["),
+        ("Semicolon", ";"),
+        ("KeyZ", "z"),
+        ("Digit1", "1"),
+    ];
+    const GERMAN_MAP: Entries = [
+        ("BracketLeft", "ü"),
+        ("Semicolon", "ö"),
+        ("KeyZ", "y"),
+        ("Digit1", "1"),
+    ];
+
+    /// The character on the key right of `P`, as an app gets it.
+    fn right_of_p(map: &LayoutMap) -> Option<char> {
+        map.keyboard_layout()?
+            .char_at(egui::Key::OpenBracket, false)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn layout_map_names_the_keys() {
+        let mut map = LayoutMap::default();
+        map.set(core::iter::chain(
+            GERMAN_MAP,
+            [
+                ("Backquote", "半角/全角"), // the Japanese key's label, not a character
+                ("IntlRo", "ろ"),           // egui has no such key
+            ],
+        ));
+        let expected = egui::KeyboardLayout::new([
+            (egui::Key::OpenBracket, Some('ü'), None),
+            (egui::Key::Semicolon, Some('ö'), None),
+            (egui::Key::Z, Some('y'), None),
+            (egui::Key::Num1, Some('1'), None),
+        ]);
+        assert_eq!(map.keyboard_layout(), Some(expected));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn layout_map_follows_a_switch_between_latin_layouts() {
+        let mut map = LayoutMap::default();
+        map.set(US_MAP);
+        assert!(!map.plain_key_down("[", "BracketLeft"));
+        assert!(map.plain_key_down("ö", "Semicolon"));
+        map.set(GERMAN_MAP);
+        assert_eq!(right_of_p(&map), Some('ü'));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn layout_map_of_another_layout_is_rejected() {
+        // Russian is active, and the browser gives the US layout.
+        let mut map = LayoutMap::default();
+        map.set(US_MAP);
+        assert!(map.plain_key_down("я", "KeyZ"));
+        map.set(US_MAP);
+        assert_eq!(right_of_p(&map), None);
+
+        // A digit is the same on both, and the page getting the focus reads the map again.
+        assert!(!map.plain_key_down("1", "Digit1"));
+        map.set(US_MAP);
+        assert_eq!(right_of_p(&map), None);
+
+        // The user switches to the US layout.
+        assert!(map.plain_key_down("z", "KeyZ"));
+        map.set(US_MAP);
+        assert_eq!(right_of_p(&map), Some('['));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn layout_map_is_rejected_only_for_another_script() {
+        const US: [(&str, &str); 5] = [
+            ("KeyE", "e"),
+            ("KeyQ", "q"),
+            ("BracketLeft", "["),
+            ("IntlBackslash", "₩"),
+            ("IntlYen", "¥"),
+        ];
+        const RUSSIAN: [(&str, &str); 5] = [
+            ("KeyE", "у"),
+            ("KeyQ", "й"),
+            ("BracketLeft", "х"),
+            ("IntlBackslash", "/"),
+            ("IntlYen", "¥"),
+        ];
+        // The map, what a press types, and whether the map is kept.
+        for (entries, code, typed, kept) in [
+            (US, "KeyE", "ê", true), // after the dead key `^`
+            (US, "KeyE", "ẹ", true),
+            (US, "BracketLeft", "ə", true), // Azerbaijani
+            (US, "KeyE", "ꞑ", true),        // Latin, but far from the others in Unicode
+            (US, "KeyE", "µ", true),        // of no script
+            (US, "IntlBackslash", "\\", true),
+            (US, "IntlYen", "\\", true),
+            (US, "KeyQ", "/", true), // Hebrew, but not told by punctuation
+            (US, "KeyE", "ק", false),
+            (US, "KeyE", "ε", false),
+            (US, "KeyE", "ث", false),
+            (US, "KeyE", "ำ", false),
+            (US, "BracketLeft", "х", false),
+            (RUSSIAN, "KeyE", "і", true), // Ukrainian
+            (RUSSIAN, "KeyE", "e", false),
+        ] {
+            let mut map = LayoutMap::default();
+            map.set(entries);
+            map.plain_key_down(typed, code);
+            map.set(entries);
+            assert_eq!(map.keyboard_layout().is_some(), kept, "{code} {typed}");
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn layout_map_follows_a_switch_in_the_background() {
+        // German is active, then Russian, for which the browser gives the US layout.
+        let mut map = LayoutMap::default();
+        map.set(GERMAN_MAP);
+        assert!(map.plain_key_down("я", "KeyZ"));
+        map.set(US_MAP);
+        assert_eq!(right_of_p(&map), None);
+
+        // The user switches back to German in another window.
+        map.set(GERMAN_MAP);
+        assert_eq!(right_of_p(&map), Some('ü'));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn layout_map_ignores_presses_that_type_nothing() {
+        let mut map = LayoutMap::default();
+        map.set(GERMAN_MAP);
+        for (key, code) in [
+            ("Dead", "BracketLeft"),
+            ("Process", "KeyZ"),
+            ("Enter", "Enter"),
+            ("1", "Numpad1"),
+            ("a", ""),
+        ] {
+            assert!(!map.plain_key_down(key, code), "{key} {code}");
+        }
+        assert_eq!(right_of_p(&map), Some('ü'));
+    }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]

@@ -4,7 +4,7 @@ use std::rc::Rc;
 use js_sys::Reflect;
 use wasm_bindgen::{JsCast as _, JsValue};
 
-use crate::web_keys::{KeyDown, KeyResolver};
+use crate::web_keys::{KeyDown, KeyResolver, LayoutMap};
 
 use super::{AppRunner, canvas_content_rect};
 
@@ -117,26 +117,28 @@ pub fn text_from_keyboard_event(event: &web_sys::KeyboardEvent) -> Option<String
 #[derive(Clone, Default)]
 pub(crate) struct KeyboardKeys {
     resolver: Rc<RefCell<KeyResolver>>,
+    layout_map: Rc<RefCell<LayoutMap>>,
     presses: Rc<RefCell<crate::web_ime_reset::HeldPresses>>,
     layout_map_pending: Rc<Cell<bool>>,
 }
 
 impl KeyboardKeys {
-    pub fn key_down(&self, event: &web_sys::KeyboardEvent) -> KeyDown {
+    pub fn key_down(&self, event: &web_sys::KeyboardEvent, egui_ctx: &egui::Context) -> KeyDown {
+        let (key, code) = (event.key(), event.code());
         let plain = !(event.shift_key()
             || event.ctrl_key()
             || event.alt_key()
             || event.meta_key()
             || event.get_modifier_state("AltGraph"));
-        let down = self
-            .resolver
-            .borrow_mut()
-            .key_down(&event.key(), &event.code(), plain);
-        self.presses
-            .borrow_mut()
-            .press(&event.key(), &event.code(), down.key);
-        if down.query_layout_map {
-            self.read_layout_map();
+        let down = self.resolver.borrow_mut().key_down(&key, &code, plain);
+        self.presses.borrow_mut().press(&key, &code, down.key);
+
+        // Caps Lock changes what a key types, as Shift does.
+        let layout_map_outdated = plain
+            && !event.get_modifier_state("CapsLock")
+            && self.layout_map.borrow_mut().plain_key_down(&key, &code);
+        if down.query_layout_map || layout_map_outdated {
+            self.read_layout_map(egui_ctx);
         }
         down
     }
@@ -185,8 +187,8 @@ impl KeyboardKeys {
     }
 
     /// Read the keyboard layout with `navigator.keyboard.getLayoutMap()`, where the browser has it
-    /// (Chromium). The result arrives asynchronously.
-    pub fn read_layout_map(&self) {
+    /// (Chromium), and report it to egui. The result arrives asynchronously.
+    pub fn read_layout_map(&self, egui_ctx: &egui::Context) {
         if self.layout_map_pending.get() {
             return;
         }
@@ -196,19 +198,29 @@ impl KeyboardKeys {
         self.layout_map_pending.set(true);
 
         let keys = self.clone();
+        let egui_ctx = egui_ctx.clone();
         js_sys::futures::spawn_local(async move {
             match promise.await {
                 Ok(map) => {
-                    let letters = layout_map_letters(&map);
-                    keys.resolver
-                        .borrow_mut()
-                        .set_layout_map(letters.iter().map(String::as_str));
+                    let entries = layout_map_entries(&map);
+                    keys.resolver.borrow_mut().set_layout_map(
+                        entries
+                            .iter()
+                            .filter(|(code, _)| code.starts_with("Key"))
+                            .map(|(_, key)| key.as_str()),
+                    );
+                    keys.layout_map.borrow_mut().set(
+                        entries
+                            .iter()
+                            .map(|(code, key)| (code.as_str(), key.as_str())),
+                    );
                 }
                 Err(err) => {
                     // E.g. a `SecurityError` in a cross-origin iframe; typed letters decide instead.
                     log::debug!("getLayoutMap failed: {}", super::string_from_js_value(&err));
                 }
             }
+            egui_ctx.set_keyboard_layout(keys.layout_map.borrow().keyboard_layout());
             keys.layout_map_pending.set(false);
         });
     }
@@ -227,18 +239,15 @@ fn layout_map_promise() -> Option<js_sys::Promise> {
     get_layout_map.call0(&keyboard).ok()?.dyn_into().ok()
 }
 
-/// What `KeyA` … `KeyZ` type according to a `KeyboardLayoutMap`.
-fn layout_map_letters(map: &JsValue) -> Vec<String> {
-    let Some(get) = Reflect::get(map, &JsValue::from_str("get"))
-        .ok()
-        .and_then(|get| get.dyn_into::<js_sys::Function>().ok())
-    else {
+/// Each `KeyboardEvent.code` in a `KeyboardLayoutMap`, and what it types without modifiers.
+fn layout_map_entries(map: &JsValue) -> Vec<(String, String)> {
+    let Ok(Some(entries)) = js_sys::try_iter(map) else {
         return vec![];
     };
-    (b'A'..=b'Z')
-        .filter_map(|letter| {
-            let code = format!("Key{}", char::from(letter));
-            get.call1(map, &JsValue::from_str(&code)).ok()?.as_string()
+    entries
+        .filter_map(|entry| {
+            let entry: js_sys::Array = entry.ok()?.dyn_into().ok()?;
+            Some((entry.get(0).as_string()?, entry.get(1).as_string()?))
         })
         .collect()
 }
