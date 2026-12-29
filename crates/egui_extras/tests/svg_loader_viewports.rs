@@ -70,8 +70,8 @@ fn an_svg_shown_at_two_sizes_in_two_windows_is_rasterized_once() {
     let windows = [(second, 32), (first, 16)];
     let images = show(&ctx, &windows);
     for _ in 0..10 {
-        for (image, before) in show(&ctx, &windows).iter().zip(&images) {
-            assert!(Arc::ptr_eq(image, before), "the SVG was rasterized again");
+        for (image, before) in core::iter::zip(show(&ctx, &windows), &images) {
+            assert!(Arc::ptr_eq(&image, before), "the SVG was rasterized again");
         }
     }
 

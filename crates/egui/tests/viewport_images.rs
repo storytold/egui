@@ -335,6 +335,7 @@ fn a_cached_result_is_computed_once_for_all_windows() {
     struct Counter {
         computed: usize,
     }
+
     impl ComputerMut<&str, usize> for Counter {
         fn compute(&mut self, _key: &str) -> usize {
             self.computed += 1;
