@@ -7,6 +7,10 @@ pub trait TestRenderer {
     fn setup_eframe(&self, _cc: &mut eframe::CreationContext<'_>, _frame: &mut eframe::Frame) {}
 
     /// Handle a [`TexturesDelta`] by updating the renderer's textures.
+    ///
+    /// Each call starts a new step with shapes that replace the previous step's shapes.
+    /// Keep textures listed in [`TexturesDelta::free`] usable until the next call,
+    /// since a step may be rendered more than once.
     fn handle_delta(&mut self, delta: &mut TexturesDelta);
 
     /// Render the [`crate::Harness`] and return the resulting image.
@@ -61,7 +65,11 @@ impl TestRenderer for LazyRenderer {
             Self::Uninitialized {
                 textures_delta: texture_ops,
                 ..
-            } => texture_ops.append(mem::take(delta)),
+            } => {
+                // The harness replaces the previous step's shapes.
+                texture_ops.discard_freed();
+                texture_ops.append(mem::take(delta));
+            }
             Self::Initialized { renderer } => renderer.handle_delta(delta),
         }
     }
@@ -101,5 +109,36 @@ impl Drop for LazyRenderer {
             }
             Self::Initialized { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LazyRenderer, TestRenderer as _, TexturesDelta};
+    use egui::{Color32, ColorImage, TextureId, TextureOptions, epaint::ImageDelta};
+
+    #[test]
+    fn unrendered_steps_discard_freed_texture_images() {
+        let mut renderer = LazyRenderer::default();
+        let id = TextureId::Managed(0);
+        let mut delta = TexturesDelta::default();
+        let image = ColorImage::filled([1, 1], Color32::RED);
+
+        delta.push(id, ImageDelta::full(image, TextureOptions::LINEAR));
+        delta.free(id);
+        renderer.handle_delta(&mut delta);
+        assert!(matches!(
+            &renderer,
+            LazyRenderer::Uninitialized { textures_delta, .. }
+                if textures_delta.set.contains_key(&id)
+        ));
+
+        renderer.handle_delta(&mut delta);
+
+        let LazyRenderer::Uninitialized { textures_delta, .. } = &renderer else {
+            panic!("renderer initialized without rendering");
+        };
+        assert!(textures_delta.set.is_empty());
+        assert!(textures_delta.free.contains(&id));
     }
 }
