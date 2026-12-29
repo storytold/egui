@@ -2,8 +2,9 @@ use emath::Vec2;
 
 use super::{
     BytesLoader as _, Context, HashMap, ImagePoll, Mutex, SizeHint, SizedTexture, TextureHandle,
-    TextureLoadResult, TextureLoader, TextureOptions, TexturePoll,
+    TextureLoadResult, TextureLoader, TextureOptions, TexturePoll, ViewportId, ViewportIdSet,
 };
+use crate::cache::ViewportUses;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PrimaryKey {
@@ -15,7 +16,7 @@ struct PrimaryKey {
 type Bucket = HashMap<Option<SizeHint>, Entry>;
 
 struct Entry {
-    last_used: u64,
+    uses: ViewportUses,
 
     /// Size of the original SVG, if any, or the texel size of the image if not an SVG.
     source_size: Vec2,
@@ -23,15 +24,32 @@ struct Entry {
     handle: TextureHandle,
 }
 
-#[derive(Default)]
-struct State {
-    pass_index: u64,
-    cache: HashMap<PrimaryKey, Bucket>,
-}
-
+/// Caches textures by URI and texture options, with one entry per size for an SVG.
+///
+/// At the end of a pass, evicts sizes that no viewport uses.
+/// A single cached size for a given URI and set of texture options stays even if unused.
 #[derive(Default)]
 pub struct DefaultTextureLoader {
-    state: Mutex<State>,
+    cache: Mutex<HashMap<PrimaryKey, Bucket>>,
+}
+
+impl DefaultTextureLoader {
+    /// Update texture uses with `end_pass` and evict sizes that no viewport uses.
+    /// Keep a single cached size for a URI and set of texture options even if unused.
+    fn evict(&self, mut end_pass: impl FnMut(&mut ViewportUses)) {
+        self.cache.lock().retain(|_key, bucket| {
+            // If there are multiple textures of the same URI (e.g. SVGs of different scales),
+            // this could be because someone has an SVG in a resizable container,
+            // and so we get a lot of different sizes of it.
+            // This could waste VRAM, so we remove the ones that no viewport uses.
+            let is_only_size = bucket.len() < 2;
+            bucket.retain(|_, texture| {
+                end_pass(&mut texture.uses);
+                is_only_size || !texture.uses.is_empty()
+            });
+            !bucket.is_empty()
+        });
+    }
 }
 
 impl TextureLoader for DefaultTextureLoader {
@@ -58,9 +76,9 @@ impl TextureLoader for DefaultTextureLoader {
             None
         };
 
-        let mut state = self.state.lock();
-        let State { pass_index, cache } = &mut *state;
+        let viewport_id = ctx.viewport_id();
 
+        let mut cache = self.cache.lock();
         let bucket = cache
             .entry(PrimaryKey {
                 uri: uri.to_owned(),
@@ -69,7 +87,7 @@ impl TextureLoader for DefaultTextureLoader {
             .or_default();
 
         if let Some(texture) = bucket.get_mut(&svg_size_hint) {
-            texture.last_used = *pass_index;
+            texture.uses.mark(viewport_id);
             let texture = SizedTexture::new(texture.handle.id(), texture.source_size);
             Ok(TexturePoll::Ready { texture })
         } else {
@@ -79,10 +97,12 @@ impl TextureLoader for DefaultTextureLoader {
                     let source_size = image.source_size;
                     let handle = ctx.load_texture(uri, image, texture_options);
                     let texture = SizedTexture::new(handle.id(), source_size);
+                    let mut uses = ViewportUses::default();
+                    uses.mark(viewport_id);
                     bucket.insert(
                         svg_size_hint,
                         Entry {
-                            last_used: *pass_index,
+                            uses,
                             source_size,
                             handle,
                         },
@@ -107,37 +127,31 @@ impl TextureLoader for DefaultTextureLoader {
     fn forget(&self, uri: &str) {
         log::trace!("forget {uri:?}");
 
-        self.state.lock().cache.retain(|key, _value| key.uri != uri);
+        self.cache.lock().retain(|key, _value| key.uri != uri);
     }
 
     fn forget_all(&self) {
         log::trace!("forget all");
 
-        self.state.lock().cache.clear();
+        self.cache.lock().clear();
     }
 
-    fn end_pass(&self, pass_index: u64) {
-        let mut state = self.state.lock();
-        state.pass_index = pass_index;
+    fn end_pass(&self, _pass_index: u64) {
+        self.evict(ViewportUses::end_all_passes);
+    }
 
-        let State { pass_index, cache } = &mut *state;
-
-        cache.retain(|_key, bucket| {
-            if 2 <= bucket.len() {
-                // There are multiple textures of the same URI (e.g. SVGs of different scales).
-                // This could be because someone has an SVG in a resizable container,
-                // and so we get a lot of different sizes of it.
-                // This could wast VRAM, so we remove the ones that are not used in this frame.
-                bucket.retain(|_, texture| *pass_index <= texture.last_used + 1);
-            }
-            !bucket.is_empty()
-        });
+    fn end_viewport_pass(
+        &self,
+        viewport_id: ViewportId,
+        _pass_index: u64,
+        live_viewports: &ViewportIdSet,
+    ) {
+        self.evict(|uses| uses.end_pass(viewport_id, live_viewports));
     }
 
     fn byte_size(&self) -> usize {
-        self.state
+        self.cache
             .lock()
-            .cache
             .values()
             .map(|bucket| {
                 bucket
