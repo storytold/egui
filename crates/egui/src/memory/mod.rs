@@ -909,7 +909,6 @@ impl Memory {
         self.interactions.retain(|id, _| viewports.contains(id));
         self.areas.retain(|id, _| viewports.contains(id));
         self.popups.retain(|id, _| viewports.contains(id));
-        self.focus.retain(|id, _| viewports.contains(id));
         self.requested_ime_resets
             .retain(|id, _| viewports.contains(id));
 
@@ -943,6 +942,17 @@ impl Memory {
             .end_pass(used_ids, |layer, pos| {
                 areas.covers(layer, pos, widgets, to_global)
             });
+
+        // Drop what is kept for viewports that closed in this pass.
+        self.focus.retain(|id, _| viewports.contains(id));
+        self.press_swallowing_layers
+            .retain(|id, _| viewports.contains(id));
+        self.press_swallowing_layers_current_pass
+            .retain(|id, _| viewports.contains(id));
+        self.press_allowed_rects
+            .retain(|id, _| viewports.contains(id));
+        self.press_allowed_rects_current_pass
+            .retain(|id, _| viewports.contains(id));
 
         // Clean up abandoned popups.
         if let Some(popup) = self.popups.get_mut(&self.viewport_id) {
@@ -1177,6 +1187,14 @@ impl Memory {
             return;
         }
         self.focus_mut().interested_in_focus(id, layer_id);
+    }
+
+    /// A replayed widget can get focus by an arrow key or an accessibility request again. It is no focus candidate.
+    pub(crate) fn replay_focusable(&mut self, id: Id, layer_id: LayerId, rect: Rect) {
+        if self.allows_interaction(layer_id) {
+            let cache = &mut self.focus_mut().focus_widgets_cache;
+            cache.insert(id, (layer_id, rect));
+        }
     }
 
     /// The widgets interested in keyboard focus in this pass of the running viewport, in the order they first
@@ -1883,39 +1901,76 @@ fn focus_cache_drops_many_widgets_at_once() {
     }
 }
 
-/// The focus of a viewport goes when the viewport closes.
+/// The pass that closes a viewport drops its focus and its press filters.
 #[test]
-fn focus_of_closed_viewports_is_dropped() {
-    let mut memory = Memory::default();
-    for document in 0..10 {
-        let viewport = ViewportId::from_hash_of(document);
-        let open = [ViewportId::ROOT, viewport].into_iter().collect();
-        for viewport_id in [ViewportId::ROOT, viewport] {
-            let input = RawInput {
-                viewport_id,
+fn state_of_closed_viewports_is_dropped() {
+    let ctx = crate::Context::default();
+    let kept = || {
+        ctx.memory(|mem| {
+            [
+                mem.focus.len(),
+                mem.press_swallowing_layers.len(),
+                mem.press_allowed_rects.len(),
+            ]
+        })
+    };
+    let run = |document: Option<usize>| {
+        ctx.run_ui(Default::default(), |ui| {
+            if let Some(document) = document {
+                let id = ViewportId::from_hash_of(document);
+                let builder = crate::ViewportBuilder::default();
+                ui.ctx().show_viewport_immediate(id, builder, |_, _| {});
+            }
+        })
+        .drop_without_applying_deltas();
+    };
+    ctx.set_embed_viewports(false);
+    crate::Context::set_immediate_viewport_renderer(|ctx, viewport| {
+        let mut input = RawInput {
+            viewport_id: viewport.ids.this,
+            ..Default::default()
+        };
+        for ids in [viewport.ids, crate::ViewportIdPair::ROOT] {
+            let info = crate::ViewportInfo {
+                parent: Some(ids.parent),
                 ..Default::default()
             };
-            memory.begin_pass(&input, &open);
+            input.viewports.insert(ids.this, info);
         }
-        assert_eq!(memory.focus.len(), 2, "the root and the open one");
+        let mut show = viewport.viewport_ui_cb;
+        ctx.run_ui(input, |ui| show(ui))
+            .drop_without_applying_deltas();
+    });
+    for document in 0..10 {
+        run(Some(document));
+        assert_eq!(kept(), [2; 3], "the root and the open one");
     }
+    run(None);
+    assert_eq!(kept(), [1; 3], "the root alone");
+}
+
+/// A replayed widget that did not show for some passes can get focus by an arrow key again.
+#[test]
+fn a_replayed_widget_that_returns_takes_arrow_keys() {
+    replays_after_a_large_view(2, true);
 }
 
 /// A replayed widget registers no interest in focus, and an arrow key still finds it after a much larger view is gone.
 #[test]
 fn focus_cache_keeps_replayed_widgets() {
-    replays_after_a_large_view(2);
+    replays_after_a_large_view(2, false);
 }
 
 /// An arrow key in the first pass after a much larger view drops its widgets and their room too.
 #[test]
 fn focus_cache_shrinks_after_an_arrow_key() {
-    replays_after_a_large_view(0);
+    replays_after_a_large_view(0, false);
 }
 
-/// Shows a large view, then replays its first two widgets alone, `idle` times before the pass with an arrow key.
+/// Shows a large view, then replays its first two widgets alone, `idle` times before the pass with an arrow key. With
+/// `hidden`, a pass that shows nothing comes first.
 #[cfg(test)]
-fn replays_after_a_large_view(idle: usize) {
+fn replays_after_a_large_view(idle: usize, hidden: bool) {
     let ctx = crate::Context::default();
     let arrow = crate::Event::Key {
         key: crate::Key::ArrowDown,
@@ -1937,6 +1992,11 @@ fn replays_after_a_large_view(idle: usize) {
     .drop_without_applying_deltas();
     let kept = kept.expect("the pass ran");
     assert!(cached_focus_widgets(&ctx) > 1000, "every button is cached");
+    if hidden {
+        ctx.run_ui(Default::default(), |_| {})
+            .drop_without_applying_deltas();
+        assert_eq!(cached_focus_widgets(&ctx), 0, "no button shows");
+    }
 
     ctx.memory_mut(|mem| mem.request_focus(ids[0]));
     for pass in 0..=idle {
