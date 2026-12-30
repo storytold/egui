@@ -573,7 +573,8 @@ pub(crate) struct Focus {
     /// The top-most modal layer from the current frame.
     top_modal_layer_current_frame: Option<LayerId>,
 
-    /// A cache of widget IDs that are interested in focus with their layers and rectangles.
+    /// A cache of widget IDs that are interested in focus with their layers and rectangles. It can hold some widgets
+    /// that are gone.
     focus_widgets_cache: IdMap<(LayerId, Rect)>,
 
     /// The widgets interested in focus in this pass, in the order they first registered (the Tab order).
@@ -719,6 +720,15 @@ impl Focus {
                 // Dead-mans-switch: the widget with focus has disappeared!
                 self.focused_widget = None;
             }
+        }
+
+        // Drop the widgets that are gone once they could be most of the cache, so that most passes scan nothing.
+        // A replayed widget (`Context::replay_pass_records`) shows without registering its interest again.
+        let cache = &mut self.focus_widgets_cache;
+        if cache.len() > 2 * used_ids.len() + 64 {
+            let registered = &self.candidate_index;
+            cache.retain(|id, _| used_ids.contains_key(id) || registered.contains_key(id));
+            cache.shrink_to_fit();
         }
 
         self.top_modal_layer = self.top_modal_layer_current_frame.take();
@@ -1814,6 +1824,81 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Memory>();
 };
+
+/// How many widgets the focus cache holds.
+#[cfg(test)]
+fn cached_focus_widgets(ctx: &crate::Context) -> usize {
+    ctx.memory(|mem| {
+        mem.focus()
+            .map_or(0, |focus| focus.focus_widgets_cache.len())
+    })
+}
+
+/// The widgets of documents that never show again do not add up in the focus cache.
+#[test]
+fn focus_cache_drops_widgets_that_are_gone() {
+    let ctx = crate::Context::default();
+    let mut most = 0;
+    for document in 0..500 {
+        ctx.run_ui(Default::default(), |ui| {
+            ui.push_id(document, |ui| {
+                let _ = ui.button("first");
+                let _ = ui.button("second");
+            });
+        })
+        .drop_without_applying_deltas();
+        most = most.max(cached_focus_widgets(&ctx));
+    }
+    assert!(
+        most < 100,
+        "the cache stays small: {most} for 1000 widgets that showed"
+    );
+}
+
+/// A replayed widget registers no interest in focus, and an arrow key still finds it after a much larger view is gone.
+#[test]
+fn focus_cache_keeps_replayed_widgets() {
+    let ctx = crate::Context::default();
+    let arrow = crate::Event::Key {
+        key: crate::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: crate::Modifiers::NONE,
+    };
+    let mut kept = None;
+    let mut ids = [Id::NULL; 2];
+    ctx.run_ui(Default::default(), |ui| {
+        let mark = ui.ctx().pass_mark();
+        ids = [ui.button("first").id, ui.button("second").id];
+        kept = Some(ui.ctx().pass_records_since(&mark));
+        for _ in 0..200 {
+            let _ = ui.button("gone");
+        }
+    })
+    .drop_without_applying_deltas();
+    let kept = kept.expect("the pass ran");
+    assert!(cached_focus_widgets(&ctx) > 200, "every button is cached");
+
+    ctx.memory_mut(|mem| mem.request_focus(ids[0]));
+    for events in [vec![], vec![], vec![arrow]] {
+        let input = crate::RawInput {
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            let shift = crate::RecordShift::none(ui.clip_rect());
+            ui.ctx().replay_pass_records(&kept, &shift);
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(
+            cached_focus_widgets(&ctx),
+            2,
+            "the buttons that are gone are dropped"
+        );
+    }
+    assert_eq!(ctx.memory(|mem| mem.focused()), Some(ids[1]));
+}
 
 // Regression test for https://github.com/emilk/egui/issues/2142.
 #[test]
