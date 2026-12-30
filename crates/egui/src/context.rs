@@ -4715,6 +4715,13 @@ impl Context {
         let same = shift.is_none();
         let retain_paint = same && !records.paints_callback();
         self.write(|ctx| {
+            for widget in &records.widgets {
+                if widget.enabled && widget.sense.is_focusable() {
+                    let widget = shift.widget(widget);
+                    ctx.memory
+                        .replay_focusable(widget.id, widget.layer_id, widget.rect);
+                }
+            }
             let viewport = ctx.viewport();
             for (layer, shapes) in &records.shapes {
                 let list = viewport.graphics.entry(*layer);
