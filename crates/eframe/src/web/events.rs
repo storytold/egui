@@ -581,16 +581,21 @@ fn install_pointerup(runner_ref: &WebRunner, target: &EventTarget) -> Result<(),
         target,
         "pointerup",
         |event: web_sys::PointerEvent, runner| {
-            let modifiers = modifiers_from_mouse_event(&event);
-            runner.input.set_modifiers(modifiers);
-
             let pos = pos_from_mouse_event(runner.canvas(), &event, runner.egui_ctx());
-
-            if is_interested_in_pointer_event(
+            let interested = is_interested_in_pointer_event(
                 runner,
                 egui::pos2(event.client_x() as f32, event.client_y() as f32),
-            ) && let Some(button) = button_from_mouse_event(&event)
-            {
+            );
+            // Document-level: skip modifier updates while unfocused and
+            // uninterested, or a release over host chrome (whose `keyup`
+            // the canvas never sees) would latch the modifier in egui.
+            if interested || runner.input.raw.focused {
+                runner
+                    .input
+                    .set_modifiers(modifiers_from_mouse_event(&event));
+            }
+
+            if interested && let Some(button) = button_from_mouse_event(&event) {
                 let modifiers = runner.input.modifiers;
                 let egui_event = egui::Event::PointerButton {
                     pos,
@@ -656,15 +661,21 @@ fn is_interested_in_pointer_event(runner: &AppRunner, pos: egui::Pos2) -> bool {
 
 fn install_mousemove(runner_ref: &WebRunner, target: &EventTarget) -> Result<(), JsValue> {
     runner_ref.add_event_listener(target, "mousemove", |event: web_sys::MouseEvent, runner| {
-        let modifiers = modifiers_from_mouse_event(&event);
-        runner.input.set_modifiers(modifiers);
-
         let pos = pos_from_mouse_event(runner.canvas(), &event, runner.egui_ctx());
-
-        if is_interested_in_pointer_event(
+        let interested = is_interested_in_pointer_event(
             runner,
             egui::pos2(event.client_x() as f32, event.client_y() as f32),
-        ) {
+        );
+        // Document-level: skip modifier updates while unfocused and
+        // uninterested, or moving over host chrome with a modifier held
+        // (and released there, missing the canvas `keyup`) would latch it.
+        if interested || runner.input.raw.focused {
+            runner
+                .input
+                .set_modifiers(modifiers_from_mouse_event(&event));
+        }
+
+        if interested {
             let egui_event = egui::Event::PointerMoved(pos);
             let should_stop_propagation = (runner.web_options.should_stop_propagation)(&egui_event);
             let should_prevent_default = (runner.web_options.should_prevent_default)(&egui_event);
