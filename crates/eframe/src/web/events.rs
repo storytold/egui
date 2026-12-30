@@ -207,7 +207,7 @@ pub(crate) fn on_keydown(event: web_sys::KeyboardEvent, runner: &mut AppRunner) 
         key: logical_key,
         physical_key,
         query_layout_map: _, // handled by `key_down`
-    } = runner.input.keys.key_down(&event);
+    } = runner.input.keys.key_down(&event, runner.egui_ctx());
 
     if let Some(active_key) = logical_key
         && let Some(egui_event) =

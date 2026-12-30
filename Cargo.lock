@@ -1333,6 +1333,7 @@ dependencies = [
  "send_wrapper",
  "serde",
  "static_assertions",
+ "unicode-script",
  "wasm-bindgen",
  "wasm-bindgen-test",
  "web-sys",

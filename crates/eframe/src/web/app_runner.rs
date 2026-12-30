@@ -190,6 +190,9 @@ impl AppRunner {
                 .push(egui::Event::SystemTheme(theme));
         }
 
+        // Known before the page gets the focus, or when it already has it.
+        runner.input.keys.read_layout_map(&runner.egui_ctx);
+
         Ok(runner)
     }
 
@@ -262,7 +265,10 @@ impl AppRunner {
             log::trace!("{} Focus changed to {has_focus}", self.canvas().id());
             self.input.set_focus(has_focus);
 
-            if !has_focus {
+            if has_focus {
+                // The user may have switched keyboard layouts while we didn't have focus.
+                self.input.keys.read_layout_map(&self.egui_ctx);
+            } else {
                 // We lost focus - good idea to save
                 self.save();
             }

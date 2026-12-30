@@ -2494,6 +2494,13 @@ impl State {
                 repaint: false,
                 consumed: false,
             },
+            WindowEvent::KeyboardLayoutChanged(layout) => {
+                self.on_keyboard_layout_changed(layout);
+                EventResponse {
+                    repaint: false, // `set_keyboard_layout` repaints all viewports on a change
+                    consumed: false,
+                }
+            }
             WindowEvent::ModifiersChanged(state) => {
                 let state = state.state();
 
@@ -3020,6 +3027,11 @@ impl State {
         self.egui_input
             .events
             .push(egui::Event::AccessKitActionRequest(request));
+    }
+
+    fn on_keyboard_layout_changed(&self, layout: &winit::keyboard::KeyboardLayout) {
+        self.egui_ctx
+            .set_keyboard_layout(Some(to_egui_keyboard_layout(layout)));
     }
 
     fn on_mouse_button_input(
@@ -5188,6 +5200,17 @@ fn key_from_winit_key(key: &winit::keyboard::Key) -> Option<egui::Key> {
     }
 }
 
+/// The part of winit's keyboard layout egui has keys for.
+fn to_egui_keyboard_layout(layout: &winit::keyboard::KeyboardLayout) -> egui::KeyboardLayout {
+    let typed = |key: Option<&winit::keyboard::Key>| match key? {
+        winit::keyboard::Key::Dead(accent) => *accent,
+        key => key_char(key),
+    };
+    egui::KeyboardLayout::new(layout.keys().filter_map(|(code, plain, shifted)| {
+        Some((key_from_key_code(code)?, typed(plain), typed(shifted)))
+    }))
+}
+
 /// A letter key's egui key, for shortcuts.
 ///
 /// `latin_key` is the Latin key the platform gives this key: the Windows virtual-key letter,
@@ -5333,24 +5356,6 @@ fn latin_key(
 }
 
 /// The character of a key that types exactly one.
-// Unused where `latin_key` has no layout to read, except by the tests.
-#[cfg_attr(
-    all(
-        not(test),
-        not(any(
-            target_os = "macos",
-            all(
-                unix,
-                not(target_vendor = "apple"),
-                not(target_os = "android"),
-                not(target_os = "emscripten"),
-                not(target_os = "redox"),
-                any(feature = "x11", feature = "wayland")
-            )
-        ))
-    ),
-    expect(dead_code)
-)]
 fn key_char(key: &winit::keyboard::Key) -> Option<char> {
     let mut chars = key.to_text()?.chars();
     let c = chars.next()?;
@@ -6750,6 +6755,7 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
         WindowEvent::Focused { .. } => "WindowEvent::Focused",
         WindowEvent::KeyboardInput { .. } => "WindowEvent::KeyboardInput",
         WindowEvent::ModifiersChanged { .. } => "WindowEvent::ModifiersChanged",
+        WindowEvent::KeyboardLayoutChanged { .. } => "WindowEvent::KeyboardLayoutChanged",
         WindowEvent::Ime { .. } => "WindowEvent::Ime",
         WindowEvent::ImeResetCompleted { .. } => "WindowEvent::ImeResetCompleted",
         WindowEvent::CursorMoved { .. } => "WindowEvent::CursorMoved",
@@ -6774,6 +6780,64 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// For a [`State`] without a window.
+    struct NoDisplay;
+
+    impl HasDisplayHandle for NoDisplay {
+        fn display_handle(
+            &self,
+        ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+            Err(raw_window_handle::HandleError::Unavailable)
+        }
+    }
+
+    #[test]
+    fn a_keyboard_layout_reaches_the_context() {
+        use winit::keyboard::{Key as WinitKey, KeyCode, KeyboardLayout};
+
+        let ctx = egui::Context::default();
+        let state = State::new(
+            ctx.clone(),
+            ViewportId::ROOT,
+            &NoDisplay,
+            Some(1.0),
+            None,
+            None,
+        );
+        state.on_keyboard_layout_changed(&KeyboardLayout::from_fn(|code, _| {
+            (code == KeyCode::BracketLeft).then(|| WinitKey::Character("ü".into()))
+        }));
+        let layout = ctx.keyboard_layout().unwrap();
+        assert_eq!(layout.char_at(egui::Key::OpenBracket, false), Some('ü'));
+
+        // winit can't read the layout the user has switched to.
+        state.on_keyboard_layout_changed(&KeyboardLayout::from_fn(|_, _| None));
+        assert_eq!(ctx.keyboard_layout(), None);
+    }
+
+    #[test]
+    fn a_keyboard_layout_keeps_each_key_with_its_single_character() {
+        use winit::keyboard::{Key as WinitKey, KeyCode, KeyboardLayout};
+
+        let layout = KeyboardLayout::from_fn(|code, shift| match (code, shift) {
+            (KeyCode::BracketLeft, false) => Some(WinitKey::Character("ü".into())),
+            (KeyCode::BracketLeft, true) => Some(WinitKey::Character("Ü".into())),
+            (KeyCode::Equal, false) => Some(WinitKey::Dead(Some('´'))),
+            (KeyCode::Equal, true) => Some(WinitKey::Dead(None)),
+            (KeyCode::IntlBackslash, true) => Some(WinitKey::Character(">".into())),
+            // egui names keys by one character, and has no key for `IntlYen`.
+            (KeyCode::Quote, false) => Some(WinitKey::Character("ch".into())),
+            (KeyCode::IntlYen, false) => Some(WinitKey::Character("¥".into())),
+            _ => None,
+        });
+        let expected = egui::KeyboardLayout::new([
+            (egui::Key::OpenBracket, Some('ü'), Some('Ü')),
+            (egui::Key::Equals, Some('´'), None),
+            (egui::Key::IntlBackslash, None, Some('>')),
+        ]);
+        assert_eq!(to_egui_keyboard_layout(&layout), expected);
+    }
 
     #[test]
     fn a_paste_with_neither_text_nor_an_image_still_sends_a_paste() {
@@ -6920,17 +6984,6 @@ mod tests {
 
     mod pointer_move_gate {
         use super::*;
-
-        struct NoDisplay;
-
-        impl HasDisplayHandle for NoDisplay {
-            fn display_handle(
-                &self,
-            ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError>
-            {
-                Err(raw_window_handle::HandleError::Unavailable)
-            }
-        }
 
         /// A `State` whose context has a gate that holds back every move.
         fn gated_state() -> State {

@@ -5,6 +5,7 @@ mod event;
 mod event_filter;
 mod hovered_file;
 mod ime_event;
+mod keyboard_layout;
 mod keyboard_shortcut;
 mod modifier_names;
 mod modifiers;
@@ -22,6 +23,7 @@ pub use self::{
     event_filter::EventFilter,
     hovered_file::HoveredFile,
     ime_event::ImeEvent,
+    keyboard_layout::KeyboardLayout,
     keyboard_shortcut::KeyboardShortcut,
     modifier_names::ModifierNames,
     modifiers::Modifiers,

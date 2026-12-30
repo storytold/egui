@@ -17,12 +17,12 @@ use epaint::{
 
 use crate::{
     Align2, CursorIcon, DeferredViewportUiCallback, FontDefinitions, FontProvider, GlyphRasterizer,
-    Grid, Id, ImmediateViewport, ImmediateViewportRendererCallback, Key, KeyboardShortcut, Label,
-    LayerId, Memory, MissingGlyphPolicy, ModifierNames, Modifiers, NumExt as _, Order, Painter,
-    RawInput, Response, RichText, SafeAreaInsets, ScrollArea, Sense, Style, TextStyle,
-    TextureHandle, TextureOptions, Ui, UiBuilder, ViewportBuilder, ViewportCommand, ViewportId,
-    ViewportIdMap, ViewportIdPair, ViewportIdSet, ViewportOutput, Visuals, Widget as _, WidgetRect,
-    WidgetText,
+    Grid, Id, ImmediateViewport, ImmediateViewportRendererCallback, Key, KeyboardLayout,
+    KeyboardShortcut, Label, LayerId, Memory, MissingGlyphPolicy, ModifierNames, Modifiers,
+    NumExt as _, Order, Painter, RawInput, Response, RichText, SafeAreaInsets, ScrollArea, Sense,
+    Style, TextStyle, TextureHandle, TextureOptions, Ui, UiBuilder, ViewportBuilder,
+    ViewportCommand, ViewportId, ViewportIdMap, ViewportIdPair, ViewportIdSet, ViewportOutput,
+    Visuals, Widget as _, WidgetRect, WidgetText,
     animation_manager::AnimationManager,
     containers::{self, area::AreaState},
     data::output::PlatformOutput,
@@ -440,6 +440,9 @@ struct ContextImpl {
     new_zoom_factor: Option<f32>,
 
     os: OperatingSystem,
+
+    /// What the keys type, as last reported by the integration. See [`Context::keyboard_layout`].
+    keyboard_layout: Option<Arc<KeyboardLayout>>,
 
     /// How deeply nested are we?
     viewport_stack: Vec<ViewportIdPair>,
@@ -2114,6 +2117,47 @@ impl Context {
     /// may want to set this based on e.g. the user-agent.
     pub fn set_os(&self, os: OperatingSystem) {
         self.write(|ctx| ctx.os = os);
+    }
+
+    /// What the keys type on the active keyboard layout, for naming the keys of a shortcut.
+    ///
+    /// All viewports share one layout, whichever of them has the keyboard focus. It is known
+    /// without the user having typed anything, and stays the same [`Arc`] until it changes. All
+    /// viewports are repainted when it does.
+    ///
+    /// `None` means "don't know". It can become `None` again.
+    ///
+    /// `eframe` and `egui-winit` report it on Linux, Windows and macOS from the first time a
+    /// window gets the keyboard focus.
+    ///
+    /// On the web, only Chromium-based browsers tell, without the characters typed with Shift, and
+    /// with `'` for the dead key `´`. There a switch to another layout is noticed when the page
+    /// gets the focus or when a key types something else than reported. While a layout without
+    /// Latin letters is active, the browser gives another one, which is reported until the user
+    /// types a letter.
+    pub fn keyboard_layout(&self) -> Option<Arc<KeyboardLayout>> {
+        self.read(|ctx| ctx.keyboard_layout.clone())
+    }
+
+    /// Set what the keys type on the active keyboard layout. `None` means "don't know", and so
+    /// does an empty layout.
+    ///
+    /// This is for integrations: call it when a window gets the keyboard focus and when the user
+    /// switches to another layout. See [`Self::keyboard_layout`].
+    pub fn set_keyboard_layout(&self, layout: Option<KeyboardLayout>) {
+        let layout = layout.filter(|layout| !layout.is_empty());
+        let cause = RepaintCause::new_reason("keyboard layout changed");
+        self.write(|ctx| {
+            if ctx.keyboard_layout.as_deref() == layout.as_ref() {
+                return;
+            }
+            ctx.keyboard_layout = layout.map(Arc::new);
+            // Any viewport may show shortcuts, also those without the keyboard focus:
+            #[expect(clippy::iter_over_hash_type)]
+            for viewport_id in ctx.all_viewport_ids() {
+                ctx.request_repaint(viewport_id, cause.clone());
+            }
+        });
     }
 
     /// Set the cursor icon.
@@ -6103,6 +6147,84 @@ mod test {
             ui.ctx().root_ui(|_| {});
         });
         output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn test_keyboard_layout_is_shared_by_all_viewports() {
+        use alloc::sync::Arc;
+
+        use crate::{Key, KeyboardLayout, RawInput, ViewportId, ViewportIdSet, mutex::Mutex};
+
+        let root = ViewportId::ROOT;
+        let panel = ViewportId::from_hash_of("panel");
+        let run_pass = |ctx: &Context, viewport_id| {
+            let input = RawInput {
+                viewport_id,
+                viewports: core::iter::once((viewport_id, Default::default())).collect(),
+                ..Default::default()
+            };
+            let mut seen = None;
+            let output = ctx.run_ui(input, |ui| {
+                if viewport_id == root {
+                    ui.ctx()
+                        .show_viewport_deferred(panel, Default::default(), |_, _| {});
+                }
+                seen = ui
+                    .ctx()
+                    .keyboard_layout()
+                    .and_then(|layout| layout.char_at(Key::OpenBracket, false));
+            });
+            output.drop_without_applying_deltas();
+            seen
+        };
+        let layout = |c| KeyboardLayout::new([(Key::OpenBracket, Some(c), None)]);
+
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        let repainted = Arc::new(Mutex::new(ViewportIdSet::default()));
+        ctx.set_request_repaint_callback({
+            let repainted = Arc::clone(&repainted);
+            move |info| {
+                repainted.lock().insert(info.viewport_id);
+            }
+        });
+        let settle = || {
+            for _ in 0..3 {
+                run_pass(&ctx, root);
+                run_pass(&ctx, panel);
+            }
+            repainted.lock().clear();
+        };
+        settle();
+        assert_eq!(ctx.keyboard_layout(), None);
+
+        // Each change reaches every viewport, and repaints all of them.
+        for (typed, seen) in [
+            (Some(layout('ü')), Some('ü')),
+            (Some(layout('ğ')), Some('ğ')),
+            (None, None),
+        ] {
+            ctx.set_keyboard_layout(typed);
+            assert_eq!(
+                *repainted.lock(),
+                [root, panel].into_iter().collect::<ViewportIdSet>()
+            );
+            assert_eq!(run_pass(&ctx, root), seen);
+            assert_eq!(run_pass(&ctx, panel), seen);
+            settle();
+        }
+
+        // The same layout again (a window gets the focus) changes nothing.
+        ctx.set_keyboard_layout(Some(layout('ü')));
+        let before = ctx.keyboard_layout().unwrap();
+        settle();
+        ctx.set_keyboard_layout(Some(layout('ü')));
+        assert!(Arc::ptr_eq(&before, &ctx.keyboard_layout().unwrap()));
+        assert!(repainted.lock().is_empty());
+
+        // An integration that can't read the layout doesn't leave the previous one in place.
+        ctx.set_keyboard_layout(Some(KeyboardLayout::default()));
+        assert_eq!(ctx.keyboard_layout(), None);
     }
 
     #[test]
