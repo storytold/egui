@@ -28,7 +28,14 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Install gh-actions-lock
-        run: gh extension install github/gh-actions-lock --pin v0.4.1
+      - name: Verify and install gh-actions-lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          gh release download v0.4.1 --repo github/gh-actions-lock --pattern linux-amd64 --dir "$tmp"
+          printf '%s  %s\n' '39deb2fe714dbf74b073d8245fc7f3d50cd0eee18d5c0900e9e849ae933ae17e' "$tmp/linux-amd64" | sha256sum --check --strict -
+          install -Dm755 "$tmp/linux-amd64" "${XDG_DATA_HOME:-$HOME/.local/share}/gh/extensions/gh-actions-lock/gh-actions-lock"
       - name: Verify the lockfile
         run: gh actions-lock --verify
