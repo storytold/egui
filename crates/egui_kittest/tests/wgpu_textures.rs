@@ -7,8 +7,8 @@ use egui::{
     mutex::Mutex,
 };
 use egui_kittest::{
-    Harness,
-    wgpu::{create_render_state, default_wgpu_setup},
+    Harness, TestRenderer as _,
+    wgpu::{WgpuTestRenderer, create_render_state, default_wgpu_setup},
 };
 use egui_wgpu::{RendererOptions, wgpu};
 
@@ -113,4 +113,44 @@ fn image_set_again_at_the_same_size_draws_its_new_pixels() {
     *color.lock() = Color32::BLUE;
     harness.run();
     assert_eq!(center(&mut harness), Color32::BLUE);
+}
+
+#[test]
+fn texture_freed_in_a_step_draws_until_the_next_step() {
+    let state = create_render_state(default_wgpu_setup(), RendererOptions::PREDICTABLE);
+    let mut renderer = WgpuTestRenderer::from_render_state(state.clone());
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(40.0));
+    let input = egui::RawInput {
+        screen_rect: Some(rect),
+        ..Default::default()
+    };
+    let mut id = TextureId::default();
+    let mut output = ctx.run_ui(input, |ui| {
+        let texture = ui.ctx().load_texture(
+            "image",
+            image([8, 8], Color32::RED),
+            TextureOptions::NEAREST,
+        );
+        id = texture.id();
+        ui.painter().image(
+            id,
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    });
+
+    renderer.handle_delta(&mut output.textures_delta);
+    for _ in 0..2 {
+        let rendered = renderer.render(&ctx, &output).expect("rendered");
+        let center = rendered.get_pixel(rendered.width() / 2, rendered.height() / 2);
+        assert_eq!(center.0, Color32::RED.to_array());
+    }
+
+    renderer.handle_delta(&mut egui::TexturesDelta::default());
+    assert!(
+        state.renderer.read().texture(&id).is_none(),
+        "the next step frees the texture"
+    );
 }

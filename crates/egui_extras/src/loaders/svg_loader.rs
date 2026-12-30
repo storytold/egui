@@ -4,28 +4,50 @@ use core::mem::size_of;
 use ahash::HashMap;
 
 use egui::{
-    ColorImage,
+    ColorImage, ViewportId, ViewportIdSet,
+    cache::ViewportUses,
     load::{BytesPoll, ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint},
     mutex::Mutex,
 };
 
 struct Entry {
-    last_used: u64,
+    uses: ViewportUses,
     result: Result<Arc<ColorImage>, String>,
 }
 
 struct State {
-    pass_index: u64,
     cache: HashMap<String, HashMap<SizeHint, Entry>>,
     options: resvg::usvg::Options<'static>,
 }
 
+/// Caches one entry per size of an SVG.
+///
+/// At the end of a pass, evicts sizes that no viewport uses.
+/// If a URI has only one size cached, that size stays even if unused.
 pub struct SvgLoader {
     state: Mutex<State>,
 }
 
 impl SvgLoader {
+    /// The ID of this loader.
     pub const ID: &'static str = egui::generate_loader_id!(SvgLoader);
+
+    /// Update image uses with `end_pass` and evict sizes that no viewport uses.
+    /// Keep a single cached size for a URI even if unused.
+    fn evict(&self, mut end_pass: impl FnMut(&mut ViewportUses)) {
+        self.state.lock().cache.retain(|_key, bucket| {
+            // If there are multiple images of the same URI (e.g. SVGs of different scales),
+            // this could be because someone has an SVG in a resizable container,
+            // and so we get a lot of different sizes of it.
+            // This could waste RAM, so we remove the ones that no viewport uses.
+            let is_only_size = bucket.len() < 2;
+            bucket.retain(|_, entry| {
+                end_pass(&mut entry.uses);
+                is_only_size || !entry.uses.is_empty()
+            });
+            !bucket.is_empty()
+        });
+    }
 }
 
 fn is_supported(uri: &str) -> bool {
@@ -43,7 +65,6 @@ impl Default for SvgLoader {
 
         Self {
             state: Mutex::new(State {
-                pass_index: 0,
                 cache: HashMap::default(),
                 options,
             }),
@@ -61,17 +82,15 @@ impl ImageLoader for SvgLoader {
             return Err(LoadError::NotSupported);
         }
 
+        let viewport_id = ctx.viewport_id();
+
         let mut state = self.state.lock();
-        let State {
-            pass_index,
-            cache,
-            options,
-        } = &mut *state;
+        let State { cache, options } = &mut *state;
 
         let bucket = cache.entry(uri.to_owned()).or_default();
 
         if let Some(entry) = bucket.get_mut(&size_hint) {
-            entry.last_used = *pass_index;
+            entry.uses.mark(viewport_id);
 
             match entry.result.clone() {
                 Ok(image) => Ok(ImagePoll::Ready { image }),
@@ -85,10 +104,12 @@ impl ImageLoader for SvgLoader {
                         .map(Arc::new);
 
                     log::trace!("Finished loading {uri:?}");
+                    let mut uses = ViewportUses::default();
+                    uses.mark(viewport_id);
                     bucket.insert(
                         size_hint,
                         Entry {
-                            last_used: *pass_index,
+                            uses,
                             result: result.clone(),
                         },
                     );
@@ -124,21 +145,17 @@ impl ImageLoader for SvgLoader {
             .sum()
     }
 
-    fn end_pass(&self, pass_index: u64) {
-        let mut state = self.state.lock();
+    fn end_pass(&self, _pass_index: u64) {
+        self.evict(ViewportUses::end_all_passes);
+    }
 
-        state.pass_index = pass_index;
-
-        state.cache.retain(|_key, bucket| {
-            if 2 <= bucket.len() {
-                // There are multiple images of the same URI (e.g. SVGs of different scales).
-                // This could be because someone has an SVG in a resizable container,
-                // and so we get a lot of different sizes of it.
-                // This could wast RAM, so we remove the ones that are not used in this frame.
-                bucket.retain(|_, texture| pass_index <= texture.last_used + 1);
-            }
-            !bucket.is_empty()
-        });
+    fn end_viewport_pass(
+        &self,
+        viewport_id: ViewportId,
+        _pass_index: u64,
+        live_viewports: &ViewportIdSet,
+    ) {
+        self.evict(|uses| uses.end_pass(viewport_id, live_viewports));
     }
 }
 

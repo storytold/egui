@@ -1,4 +1,5 @@
-use super::CacheTrait;
+use super::{CacheTrait, ViewportUses};
+use crate::{ViewportId, ViewportIdSet};
 
 /// Something that does an expensive computation that we want to cache
 /// to save us from recomputing it each frame.
@@ -9,10 +10,13 @@ pub trait ComputerMut<Key, Value>: 'static + Send + Sync {
 /// Caches the results of a computation for one frame.
 /// If it is still used next frame, it is not recomputed.
 /// If it is not used next frame, it is evicted from the cache to save memory.
+///
+/// In [`crate::Memory::caches`], a result is kept until every viewport that used it
+/// has run a pass without using it, or has closed.
 pub struct FrameCache<Value, Computer> {
-    generation: u32,
+    viewport_id: ViewportId,
     computer: Computer,
-    cache: nohash_hasher::IntMap<u64, (u32, Value)>,
+    cache: nohash_hasher::IntMap<u64, (ViewportUses, Value)>,
 }
 
 impl<Value, Computer> Default for FrameCache<Value, Computer>
@@ -25,27 +29,30 @@ where
 }
 
 impl<Value, Computer> FrameCache<Value, Computer> {
+    /// Create an empty cache with the given computer.
     pub fn new(computer: Computer) -> Self {
         Self {
-            generation: 0,
+            viewport_id: ViewportId::ROOT,
             computer,
             cache: Default::default(),
         }
     }
 
-    /// Must be called once per frame to clear the cache.
+    /// Call once per frame for a standalone cache.
+    /// Keeps entries used since the last call.
+    /// egui handles eviction for caches in [`crate::Memory::caches`].
     pub fn evict_cache(&mut self) {
-        let current_generation = self.generation;
-        self.cache.retain(|_key, cached| {
-            cached.0 == current_generation // only keep those that were used this frame
+        self.cache.retain(|_key, (uses, _)| {
+            uses.end_all_passes();
+            !uses.is_empty() // only keep those that were used this frame
         });
-        self.generation = self.generation.wrapping_add(1);
     }
 }
 
 impl<Value, Computer> FrameCache<Value, Computer> {
-    /// Get from cache (if the same key was used last frame)
-    /// or recompute and store in the cache.
+    /// Get the cached value or compute and store it on a miss.
+    ///
+    /// Marks the key as used by the current viewport.
     pub fn get<Key>(&mut self, key: Key) -> &Value
     where
         Key: Copy + core::hash::Hash,
@@ -53,18 +60,12 @@ impl<Value, Computer> FrameCache<Value, Computer> {
     {
         let hash = crate::util::hash(key);
 
-        match self.cache.entry(hash) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let cached = entry.into_mut();
-                cached.0 = self.generation;
-                &cached.1
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let value = self.computer.compute(key);
-                let inserted = entry.insert((self.generation, value));
-                &inserted.1
-            }
-        }
+        let (uses, value) = self
+            .cache
+            .entry(hash)
+            .or_insert_with(|| (ViewportUses::default(), self.computer.compute(key)));
+        uses.mark(self.viewport_id);
+        value
     }
 }
 
@@ -73,6 +74,17 @@ impl<Value: 'static + Send + Sync, Computer: 'static + Send + Sync> CacheTrait
 {
     fn update(&mut self) {
         self.evict_cache();
+    }
+
+    fn set_viewport_id(&mut self, viewport_id: ViewportId) {
+        self.viewport_id = viewport_id;
+    }
+
+    fn end_viewport_pass(&mut self, ended_viewport: ViewportId, live_viewports: &ViewportIdSet) {
+        self.cache.retain(|_key, (uses, _)| {
+            uses.end_pass(ended_viewport, live_viewports);
+            !uses.is_empty()
+        });
     }
 
     fn len(&self) -> usize {

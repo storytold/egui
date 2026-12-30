@@ -79,12 +79,17 @@ impl WebPainter for WebPainterGlow {
             }
         }
 
+        self.free_textures(textures_delta);
+
+        Ok(())
+    }
+
+    fn free_textures(&mut self, textures_delta: &mut egui::TexturesDelta) {
+        textures_delta.discard_freed();
         #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
         for id in textures_delta.free.drain() {
             self.painter.free_texture(id);
         }
-
-        Ok(())
     }
 
     fn destroy(&mut self) {
