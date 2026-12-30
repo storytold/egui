@@ -1,11 +1,15 @@
 use core::hash::Hash;
 
-use super::CacheTrait;
+use super::{CacheTrait, ViewportUses};
+use crate::{ViewportId, ViewportIdSet};
 
 /// Stores a key:value pair for the duration of this frame and the next.
+///
+/// In [`crate::Memory::caches`], a value is kept until every viewport that published it
+/// has run a pass without publishing it, or has closed.
 pub struct FramePublisher<Key: Eq + Hash, Value> {
-    generation: u32,
-    cache: ahash::HashMap<Key, (u32, Value)>,
+    viewport_id: ViewportId,
+    cache: ahash::HashMap<Key, (ViewportUses, Value)>,
 }
 
 impl<Key: Eq + Hash, Value> Default for FramePublisher<Key, Value> {
@@ -15,30 +19,43 @@ impl<Key: Eq + Hash, Value> Default for FramePublisher<Key, Value> {
 }
 
 impl<Key: Eq + Hash, Value> FramePublisher<Key, Value> {
+    /// Create an empty publisher.
     pub fn new() -> Self {
         Self {
-            generation: 0,
+            viewport_id: ViewportId::ROOT,
             cache: Default::default(),
         }
     }
 
-    /// Publish the value. It will be available for the duration of this and the next frame.
+    /// Publish the value for the current viewport, replacing any value for this key.
+    ///
+    /// Other viewports' uses of the key are kept.
     pub fn set(&mut self, key: Key, value: Value) {
-        self.cache.insert(key, (self.generation, value));
+        // A value that replaces another one keeps the uses of the other viewports.
+        let mut uses = self
+            .cache
+            .remove(&key)
+            .map(|(uses, _)| uses)
+            .unwrap_or_default();
+        uses.mark(self.viewport_id);
+        self.cache.insert(key, (uses, value));
     }
 
-    /// Retrieve a value if it was published this or the previous frame.
+    /// Get the published value while it is still cached.
+    ///
+    /// Use [`Self::set`] to renew it for the current viewport.
     pub fn get(&self, key: &Key) -> Option<&Value> {
         self.cache.get(key).map(|(_, value)| value)
     }
 
-    /// Must be called once per frame to clear the cache.
+    /// Call once per frame for a standalone cache.
+    /// Keeps entries published since the last call.
+    /// egui handles eviction for caches in [`crate::Memory::caches`].
     pub fn evict_cache(&mut self) {
-        let current_generation = self.generation;
-        self.cache.retain(|_key, cached| {
-            cached.0 == current_generation // only keep those that were published this frame
+        self.cache.retain(|_key, (uses, _)| {
+            uses.end_all_passes();
+            !uses.is_empty() // only keep those that were published this frame
         });
-        self.generation = self.generation.wrapping_add(1);
     }
 }
 
@@ -49,6 +66,17 @@ where
 {
     fn update(&mut self) {
         self.evict_cache();
+    }
+
+    fn set_viewport_id(&mut self, viewport_id: ViewportId) {
+        self.viewport_id = viewport_id;
+    }
+
+    fn end_viewport_pass(&mut self, ended_viewport: ViewportId, live_viewports: &ViewportIdSet) {
+        self.cache.retain(|_key, (uses, _)| {
+            uses.end_pass(ended_viewport, live_viewports);
+            !uses.is_empty()
+        });
     }
 
     fn len(&self) -> usize {

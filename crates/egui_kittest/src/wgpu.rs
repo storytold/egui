@@ -1,7 +1,7 @@
 use core::{iter::once, time::Duration};
 use std::sync::Arc;
 
-use egui::TexturesDelta;
+use egui::{TextureId, TexturesDelta};
 use egui_wgpu::{RenderState, ScreenDescriptor, WgpuSetup, wgpu};
 use image::RgbaImage;
 
@@ -80,6 +80,7 @@ pub fn create_render_state(
 /// Utility to render snapshots from a [`crate::Harness`] using [`egui_wgpu`].
 pub struct WgpuTestRenderer {
     render_state: RenderState,
+    textures_to_free: Vec<TextureId>,
 }
 
 impl Default for WgpuTestRenderer {
@@ -91,18 +92,14 @@ impl Default for WgpuTestRenderer {
 impl WgpuTestRenderer {
     /// Create a new [`WgpuTestRenderer`] with the default setup.
     pub fn new() -> Self {
-        Self {
-            render_state: create_render_state(
-                default_wgpu_setup(),
-                egui_wgpu::RendererOptions::PREDICTABLE,
-            ),
-        }
+        Self::from_setup(default_wgpu_setup())
     }
 
     /// Create a new [`WgpuTestRenderer`] with the given setup.
     pub fn from_setup(setup: WgpuSetup) -> Self {
         Self {
             render_state: create_render_state(setup, egui_wgpu::RendererOptions::PREDICTABLE),
+            textures_to_free: Vec::new(),
         }
     }
 
@@ -119,13 +116,17 @@ impl WgpuTestRenderer {
                 .is_none(),
             "The RenderState passed in has been used before, pass in a fresh RenderState instead."
         );
-        Self { render_state }
+        Self {
+            render_state,
+            textures_to_free: Vec::new(),
+        }
     }
 
     /// Create a new [`WgpuTestRenderer`] with custom render options.
     pub fn with_render_options(options: egui_wgpu::RendererOptions) -> Self {
         Self {
             render_state: create_render_state(default_wgpu_setup(), options),
+            textures_to_free: Vec::new(),
         }
     }
 }
@@ -139,6 +140,11 @@ impl crate::TestRenderer for WgpuTestRenderer {
 
     fn handle_delta(&mut self, delta: &mut TexturesDelta) {
         let mut renderer = self.render_state.renderer.write();
+        // The new step replaces the previous step's shapes.
+        for id in self.textures_to_free.drain(..) {
+            renderer.free_texture(&id);
+        }
+
         #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
         for (id, images) in delta.set.drain() {
             for image in images {
@@ -151,10 +157,7 @@ impl crate::TestRenderer for WgpuTestRenderer {
             }
         }
 
-        #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
-        for id in delta.free.drain() {
-            renderer.free_texture(&id);
-        }
+        self.textures_to_free.extend(delta.free.drain());
     }
 
     /// Render the [`crate::Harness`] and return the resulting image.

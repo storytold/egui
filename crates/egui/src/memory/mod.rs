@@ -878,7 +878,7 @@ impl Memory {
     pub(crate) fn begin_pass(&mut self, new_raw_input: &RawInput, viewports: &ViewportIdSet) {
         profiling::function_scope!();
 
-        self.viewport_id = new_raw_input.viewport_id;
+        self.set_viewport_id(new_raw_input.viewport_id);
 
         let current = self
             .press_swallowing_layers_current_pass
@@ -913,8 +913,13 @@ impl Memory {
             .begin_pass(new_raw_input);
     }
 
-    pub(crate) fn end_pass(&mut self, used_ids: &IdMap<Rect>, widgets: &WidgetRects) {
-        self.caches.update();
+    pub(crate) fn end_pass(
+        &mut self,
+        used_ids: &IdMap<Rect>,
+        widgets: &WidgetRects,
+        viewports: &ViewportIdSet,
+    ) {
+        self.caches.end_viewport_pass(self.viewport_id, viewports);
         self.areas_mut().end_pass();
         let areas = &self.areas[&self.viewport_id];
         let to_global = &self.to_global;
@@ -937,6 +942,7 @@ impl Memory {
 
     pub(crate) fn set_viewport_id(&mut self, viewport_id: ViewportId) {
         self.viewport_id = viewport_id;
+        self.caches.set_viewport_id(viewport_id);
     }
 
     /// The [`Areas`] of `viewport`, if it has run.

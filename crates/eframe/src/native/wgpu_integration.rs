@@ -33,7 +33,8 @@ use crate::{
     native::{
         epi_integration::EpiIntegration,
         winit_integration::{
-            EventResult, PassMode, paints_immediate_viewport, sleep_if_invisible_or_minimized,
+            EventResult, PassMode, paint_without_freeing, paints_immediate_viewport,
+            sleep_if_invisible_or_minimized,
         },
     },
 };
@@ -649,6 +650,7 @@ impl WinitApp for WgpuWinitApp<'_> {
             return Ok(EventResult::Wait);
         };
         let result = running.run_logical_root(mode);
+        running.free_unpainted_textures();
         if mode == PassMode::Full && matches!(result, EventResult::Wait) {
             self.initialized_all_windows(event_loop);
         }
@@ -708,7 +710,9 @@ impl WinitApp for WgpuWinitApp<'_> {
         self.initialized_all_windows(event_loop);
 
         if let Some(running) = &mut self.running {
-            running.run_ui_and_paint(window_id, event_loop, mode)
+            let result = running.run_ui_and_paint(window_id, event_loop, mode);
+            running.free_unpainted_textures();
+            result
         } else {
             Ok(EventResult::Wait)
         }
@@ -855,6 +859,22 @@ impl WinitApp for WgpuWinitApp<'_> {
 }
 
 impl WgpuWinitRunning<'_> {
+    /// Frees the textures the last outermost pass left to free: those of its immediate viewports
+    /// when its own window was not painted, and those the app's logic freed while its ui did not
+    /// run. No shape that is still to be painted uses them.
+    fn free_unpainted_textures(&self) {
+        let SharedState {
+            egui_ctx,
+            viewports,
+            painter,
+            pending_delta,
+            ..
+        } = &mut *self.shared.borrow_mut();
+        let made_outside_ui = egui_ctx.tex_manager().write().take_delta();
+        queue_textures(pending_delta, made_outside_ui, viewports);
+        painter.free_textures(pending_delta);
+    }
+
     /// Saves the application state
     fn save(&mut self) {
         let shared = self.shared.borrow();
@@ -2194,15 +2214,17 @@ fn render_immediate_viewport(
         let mut screenshot_callbacks = take_paint_requests(&mut viewport.actions_requested);
         let clipped_primitives = egui_ctx.tessellate(painting.shapes.clone(), pixels_per_point);
         // A paint that presented nothing leaves the window showing what it showed before.
-        let presented = painter.paint_and_update_textures(
-            ids.this,
-            pixels_per_point,
-            [0.0, 0.0, 0.0, 0.0],
-            &clipped_primitives,
-            pending_delta,
-            &mut screenshot_callbacks,
-            window,
-        );
+        let presented = paint_without_freeing(pending_delta, |textures_delta| {
+            painter.paint_and_update_textures(
+                ids.this,
+                pixels_per_point,
+                [0.0, 0.0, 0.0, 0.0],
+                &clipped_primitives,
+                textures_delta,
+                &mut screenshot_callbacks,
+                window,
+            )
+        });
         keep_unanswered(&mut viewport.actions_requested, screenshot_callbacks);
         viewport.last_paint = presented.filter(|_| !hidden).map(|_| painting);
     }

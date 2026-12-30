@@ -318,19 +318,40 @@ impl TexturesDelta {
         self.free.insert(id);
     }
 
+    /// Adds the changes made after these.
+    ///
+    /// If the newer shapes replace the older shapes, call [`Self::discard_freed`] before appending
+    /// to drop the images of textures the older changes free. If the newer shapes will also go
+    /// unpainted, call it after appending to drop the images of textures either change frees.
     #[expect(clippy::iter_over_hash_type)]
     pub fn append(&mut self, mut newer: Self) {
-        // Only clear previous entries on append, not on set, since within a frame a texture might
-        // be created and immediately removed again.
-        for id in &newer.free {
-            self.set.remove(id);
-        }
         for (id, deltas) in newer.set.drain() {
             for delta in deltas {
                 self.push(id, delta);
             }
         }
         self.free.extend(mem::take(&mut newer.free));
+    }
+
+    /// Drops the waiting images of the textures in [`Self::free`], and keeps their ids there,
+    /// since the painter may hold an older image of them.
+    ///
+    /// Call this before [`Self::append`] when the newer shapes replace the older shapes. This drops
+    /// images of textures the older changes free. Calling it after appending also drops images of
+    /// textures the newer changes free, for when the newer shapes will also go unpainted.
+    pub fn discard_freed(&mut self) {
+        if self.free.is_empty() || self.set.is_empty() {
+            return;
+        }
+
+        if self.free.len() < self.set.len() {
+            #[expect(clippy::iter_over_hash_type)]
+            for id in &self.free {
+                self.set.remove(id);
+            }
+        } else {
+            self.set.retain(|id, _| !self.free.contains(id));
+        }
     }
 
     pub fn clear(&mut self) {
@@ -385,6 +406,48 @@ impl core::fmt::Debug for TexturesDelta {
             debug_struct.field("free", &self.free);
         }
         debug_struct.finish()
+    }
+}
+
+#[cfg(test)]
+mod append_tests {
+    use super::{TextureManager, TextureOptions};
+    use crate::{Color32, ColorImage};
+
+    fn image() -> crate::ImageData {
+        ColorImage::filled([1, 1], Color32::RED).into()
+    }
+
+    /// A pass that is not painted makes a texture, and the next pass draws and frees it.
+    #[test]
+    fn append_keeps_the_image_of_a_texture_the_newer_pass_frees() {
+        let mut textures = TextureManager::default();
+        let id = textures.alloc("drawn".to_owned(), image(), TextureOptions::default());
+        let mut pending = textures.take_delta();
+        textures.free(id);
+        pending.append(textures.take_delta());
+
+        assert!(pending.set.contains_key(&id));
+        assert!(pending.free.contains(&id));
+        pending.clear();
+    }
+
+    #[test]
+    fn unpainted_passes_keep_only_the_images_of_live_textures() {
+        let mut textures = TextureManager::default();
+        let live = textures.alloc("live".to_owned(), image(), TextureOptions::default());
+        let mut pending = textures.take_delta();
+        for _ in 0..100 {
+            let id = textures.alloc("dropped".to_owned(), image(), TextureOptions::default());
+            textures.free(id);
+            pending.discard_freed();
+            pending.append(textures.take_delta());
+        }
+        assert!(pending.set.len() <= 2, "the live one and the last pass's");
+        pending.discard_freed();
+        assert_eq!(pending.set.keys().collect::<Vec<_>>(), [&live]);
+        assert_eq!(pending.free.len(), 100, "the painter is told of every free");
+        pending.clear();
     }
 }
 
