@@ -71,7 +71,41 @@ struct DependentFontData<'a> {
     charmap: skrifa::charmap::Charmap<'a>,
     outline_glyphs: skrifa::outline::OutlineGlyphCollection<'a>,
     metrics: skrifa::metrics::Metrics,
+
+    /// See [`hinting_engine`].
+    hinting_engine: skrifa::outline::Engine,
+
     hinting_instance: Option<skrifa::outline::HintingInstance>,
+}
+
+/// Picks what hints the outlines of this font: its own instructions, or the auto-hinter.
+///
+/// `skrifa` runs the TrueType interpreter for any font with a `prep` table, but many unhinted fonts
+/// ship a few bytes of `prep` that only set rasterizer flags. `prep` runs before any glyph is loaded,
+/// so without glyph instructions, and without functions in `fpgm`, the interpreter moves no point.
+/// The auto-hinter handles such a font as if it had no `prep`.
+fn hinting_engine(
+    font: &skrifa::FontRef<'_>,
+    outlines: &skrifa::outline::OutlineGlyphCollection<'_>,
+) -> skrifa::outline::Engine {
+    use skrifa::{
+        outline::{Engine, OutlineGlyphFormat},
+        raw::TableProvider as _,
+    };
+
+    let is_true_type = outlines.format() == Some(OutlineGlyphFormat::Glyf);
+    let no_functions = font
+        .table_data(skrifa::Tag::new(b"fpgm"))
+        .is_none_or(|fpgm| fpgm.is_empty());
+    let no_glyph_instructions = font
+        .maxp()
+        .is_ok_and(|maxp| maxp.max_size_of_instructions() == Some(0));
+
+    if is_true_type && no_functions && no_glyph_instructions {
+        Engine::Auto(None)
+    } else {
+        Engine::AutoFallback
+    }
 }
 
 self_cell! {
@@ -152,8 +186,12 @@ impl FontCell {
                         || hinting_instance.location().coords() != location.coords()
                         || hinting_instance.target() != hinting_target
                     {
+                        let options = skrifa::outline::HintingOptions {
+                            engine: font_data.hinting_engine.clone(),
+                            target: hinting_target,
+                        };
                         hinting_instance
-                            .reconfigure(&font_data.outline_glyphs, size, location, hinting_target)
+                            .reconfigure(&font_data.outline_glyphs, size, location, options)
                             .ok()?;
                     }
                     let draw_settings =
@@ -402,6 +440,7 @@ impl FontFace {
                 skrifa::instance::LocationRef::default(),
             );
 
+            let hinting_engine = hinting_engine(&skrifa_font, &glyphs);
             let hinting_enabled = tweak.hinting.unwrap_or(options.font_hinting);
             let hinting_instance = hinting_enabled
                 .then(|| {
@@ -435,6 +474,7 @@ impl FontFace {
                 charmap,
                 outline_glyphs: glyphs,
                 metrics,
+                hinting_engine,
                 hinting_instance,
             })
         })?;
@@ -783,4 +823,88 @@ fn glyph_render_context(width: u16, height: u16) -> vello_cpu::RenderContext {
             ..Default::default()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A font without hinting: no `fpgm`, no `prep` and no glyph instructions.
+    const UNHINTED_FONT: &[u8] = include_bytes!("../../tests/fonts/NotoSansDevanagari-Mixed.ttf");
+
+    /// `font` with its last table, `post`, replaced by a `prep` that only turns on dropout control.
+    fn with_prep_stub(font: &[u8]) -> Vec<u8> {
+        // PUSHW[0] 511, SCANCTRL, PUSHB[0] 4, SCANTYPE
+        const PREP_STUB: [u8; 7] = [0xb8, 0x01, 0xff, 0x85, 0xb0, 0x04, 0x8d];
+        const HEADER_LEN: usize = 12;
+        const RECORD_LEN: usize = 16;
+
+        let mut font = font.to_vec();
+        let num_tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+        let record = HEADER_LEN + (num_tables - 1) * RECORD_LEN;
+        assert_eq!(&font[record..record + 4], b"post");
+
+        // `post` was the last tag, so the table directory stays sorted.
+        // The record is: tag, checksum, offset, length.
+        let offset = font.len() as u32;
+        font[record..record + 4].copy_from_slice(b"prep");
+        font[record + 8..record + 12].copy_from_slice(&offset.to_be_bytes());
+        font[record + 12..record + 16].copy_from_slice(&(PREP_STUB.len() as u32).to_be_bytes());
+        font.extend(PREP_STUB);
+        font
+    }
+
+    fn face(font: Vec<u8>, font_hinting: bool) -> FontFace {
+        let options = TextOptions {
+            font_hinting,
+            ..Default::default()
+        };
+        let blob: Blob = alloc::sync::Arc::new(font);
+        FontFace::new(options, "test".to_owned(), blob, 0, FontTweak::default()).unwrap()
+    }
+
+    /// Some letters at a fractional pixel size.
+    fn rasterize_letters(mut face: FontFace) -> Vec<(ColorImage, emath::Vec2)> {
+        let metrics = face.styled_metrics(1.5, 15.0, &VariationCoords::default());
+        "ACIPSU"
+            .chars()
+            .map(|letter| {
+                let glyph_id = face.font.borrow_dependent().charmap.map(letter).unwrap();
+                let bitmap = face
+                    .rasterize_glyph(&metrics, glyph_id, SubpixelBin::Zero)
+                    .unwrap();
+                (bitmap.image, bitmap.offset_px)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prep_stub_does_not_turn_off_the_auto_hinter() {
+        let auto_hinted = rasterize_letters(face(UNHINTED_FONT.to_vec(), true));
+        let with_stub = with_prep_stub(UNHINTED_FONT);
+
+        assert!(
+            auto_hinted != rasterize_letters(face(with_stub.clone(), false)),
+            "hinting should change how the letters look at this size"
+        );
+        assert!(
+            auto_hinted == rasterize_letters(face(with_stub, true)),
+            "a font with a stub `prep` should look the same as without it"
+        );
+    }
+
+    #[cfg(feature = "default_fonts")]
+    #[test]
+    fn fonts_with_instructions_are_not_auto_hinted() {
+        for font in [
+            epaint_default_fonts::HACK_REGULAR,
+            epaint_default_fonts::UBUNTU_LIGHT,
+        ] {
+            let face = face(font.to_vec(), true);
+            assert!(matches!(
+                face.font.borrow_dependent().hinting_engine,
+                skrifa::outline::Engine::AutoFallback
+            ));
+        }
+    }
 }
