@@ -420,6 +420,24 @@ mod tests {
                 None
             ]
         );
+        let mut clusters = Vec::new();
+        fonts_with(Arc::new(two_fonts), None)
+            .with_pixels_per_point(1.0)
+            .faces_of_text(
+                &FontFamily::Proportional,
+                "aƁ\u{301}한",
+                |cluster, face| {
+                    clusters.push((cluster.to_owned(), face.map(|face| face.name.to_owned())));
+                },
+            );
+        assert_eq!(
+            clusters,
+            [
+                ("a".to_owned(), Some("Hack".to_owned())),
+                ("Ɓ\u{301}".to_owned(), Some("big".to_owned())),
+                (HANGUL.to_string(), None)
+            ]
+        );
         for order in [
             ["Ɓ", "Ə", "Ɓ\u{301}", "aƏƁ"],
             ["Ɓ\u{301}", "aƏƁ", "Ə", "Ɓ"],

@@ -524,6 +524,19 @@ impl FontsView<'_> {
         self.fonts.face_of_cluster(family, cluster)
     }
 
+    /// [`Self::face_of_cluster`] for each grapheme cluster of `text`, as text layout splits it.
+    pub fn faces_of_text(
+        &mut self,
+        family: &FontFamily,
+        text: &str,
+        mut visit: impl FnMut(&str, Option<ClusterFace<'_>>),
+    ) {
+        *self.used_since_begin_pass = true;
+        for cluster in unicode_segmentation::UnicodeSegmentation::graphemes(text, true) {
+            visit(cluster, self.fonts.face_of_cluster(family, cluster));
+        }
+    }
+
     /// Layout some text.
     ///
     /// This is the most advanced layout function.
