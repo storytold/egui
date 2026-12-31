@@ -97,6 +97,10 @@ pub(crate) struct FontProviders {
 
     /// Fonts discovered so far, in the order they were found.
     discovered: Vec<FontInsert>,
+
+    /// The fingerprints of [`Self::added`] when one of them was first asked for a cluster.
+    /// The answers are kept from then on, also if a provider can answer better later.
+    asked_as: Option<Vec<Option<u64>>>,
 }
 
 impl FontProviders {
@@ -104,7 +108,16 @@ impl FontProviders {
         Self {
             providers,
             discovered: Vec::new(),
+            asked_as: None,
         }
+    }
+
+    /// The [`FontProvider::fingerprint`]s of [`Self::added`] that hold for every answer kept so far.
+    pub fn fingerprints(&self) -> Vec<Option<u64>> {
+        self.asked_as.clone().unwrap_or_else(|| {
+            let added = self.added().iter();
+            added.map(|provider| provider.fingerprint()).collect()
+        })
     }
 
     /// Fonts discovered so far, in the order they were found.
@@ -140,6 +153,9 @@ impl FontProviders {
             return None;
         }
 
+        if self.asked_as.is_none() {
+            self.asked_as = Some(self.fingerprints());
+        }
         let request = FallbackRequest { cluster, family };
 
         // The configured definitions, which come first, find nothing on demand.
@@ -415,6 +431,33 @@ mod tests {
                 "{order:?}"
             );
         }
+    }
+
+    /// A provider that gets its fonts late says so with its fingerprint. The misses before that stay.
+    #[test]
+    fn fingerprint_is_the_one_the_kept_answers_were_given_with() {
+        struct Late(Mutex<Option<u64>>);
+        impl FontProvider for Late {
+            fn fingerprint(&self) -> Option<u64> {
+                *self.0.lock()
+            }
+        }
+
+        let late = Arc::new(Late(Mutex::new(None)));
+        let mut fonts = fonts_with(Arc::clone(&late) as _, None);
+        let font_id = FontId::proportional(14.0);
+        let mut known = |ask: Option<char>| {
+            if let Some(c) = ask {
+                fonts.has_glyph(&font_id, c);
+            }
+            fonts.with_pixels_per_point(1.0).provider_fingerprints()
+        };
+        assert_eq!(known(Some('a')), [None]);
+        *late.0.lock() = Some(1);
+        assert_eq!(known(None), [Some(1)], "nothing was asked yet");
+        assert_eq!(known(Some(HANGUL)), [Some(1)]);
+        *late.0.lock() = Some(2);
+        assert_eq!(known(None), [Some(1)]);
     }
 
     #[test]

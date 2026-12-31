@@ -493,6 +493,14 @@ impl FontsView<'_> {
         self.fonts.font_providers.added()
     }
 
+    /// The [`FontProvider::fingerprint`] of each of [`Self::font_providers`],
+    /// as it was when the first of them was asked for a cluster.
+    ///
+    /// A provider that can find more fonts later has to be installed again to be asked again.
+    pub fn provider_fingerprints(&self) -> Vec<Option<u64>> {
+        self.fonts.font_providers.fingerprints()
+    }
+
     /// The [`GlyphRasterizer`]s, in the order they were added.
     pub fn glyph_rasterizers(&self) -> &[GlyphRasterizer] {
         &self.fonts.glyph_rasterizers
