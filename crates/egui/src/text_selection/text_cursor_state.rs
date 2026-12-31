@@ -3,7 +3,7 @@
 use epaint::text::{ByteIndex, ByteRangeExt as _, CharIndex, Galley, cursor::CCursor, grapheme};
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use crate::{NumExt as _, Rect, Response, Ui, epaint};
+use crate::{NumExt as _, PointerButton, Rect, Response, Ui, epaint, input_state::PointerEvent};
 
 use super::CCursorRange;
 
@@ -40,7 +40,12 @@ pub(crate) struct GranularDragSelect {
 impl SelectGranularity {
     /// The granularity of the current press: by characters, words, or lines.
     pub(crate) fn of_press(ui: &Ui) -> Self {
-        match ui.input(|i| i.pointer.press_click_count()) {
+        Self::of_click_count(ui.input(|i| i.pointer.press_click_count()))
+    }
+
+    /// Characters for a single click, words for a double-click, lines for a triple-click.
+    fn of_click_count(count: u32) -> Self {
+        match count {
             0 | 1 => Self::Char,
             2 => Self::Word,
             _ => Self::Line,
@@ -164,42 +169,7 @@ impl TextCursorState {
                 // Clicks are counted on release, but for double-click-and-drag
                 // we need to select the word (or line) already on the second (or third) press:
                 let granularity = SelectGranularity::of_press(ui);
-                let existing_range = if shift { self.range(galley) } else { None };
-
-                if let Some(mut cursor_range) = existing_range {
-                    // Shift-click: extend the selection, by characters, words, or lines.
-                    // If the selection started with a double- or triple-click,
-                    // the clicked word/line stays selected, even if we now extend the selection
-                    // in the other direction (like on macOS).
-                    // Otherwise the far end (secondary) of the selection stays fixed.
-                    let anchor = self
-                        .anchor_range_within(cursor_range, text)
-                        .unwrap_or_else(|| CCursorRange::one(cursor_range.secondary));
-
-                    if granularity == SelectGranularity::Char && anchor.is_empty() {
-                        // Plain shift-click of a plain selection:
-                        self.granular_drag = None;
-                        cursor_range.primary = cursor_at_pointer;
-                        self.ccursor_range = Some(cursor_range);
-                    } else {
-                        // A subsequent drag continues extending by the same granularity:
-                        self.granular_drag = Some(GranularDragSelect {
-                            granularity,
-                            anchor,
-                        });
-                        self.ccursor_range = Some(extend_granular_select(
-                            granularity,
-                            anchor,
-                            text,
-                            cursor_at_pointer,
-                        ));
-                    }
-                } else if granularity == SelectGranularity::Char {
-                    self.granular_drag = None;
-                    self.ccursor_range = Some(CCursorRange::one(cursor_at_pointer));
-                } else {
-                    self.begin_granular_drag(granularity, text, cursor_at_pointer);
-                }
+                self.begin_selection(granularity, shift, cursor_at_pointer, galley);
                 true
             } else if is_being_dragged {
                 // Drag to select text:
@@ -222,6 +192,96 @@ impl TextCursorState {
             }
         } else {
             false
+        }
+    }
+
+    /// Handle clicking text that senses clicks but not drags.
+    ///
+    /// [`Self::pointer_interaction`] selects on press, when the click may still become a drag
+    /// that belongs to another widget. This selects the same text, but on the finished click.
+    ///
+    /// Returns `true` if there was interaction.
+    pub(crate) fn click_interaction(
+        &mut self,
+        ui: &Ui,
+        response: &Response,
+        cursor_at_pointer: CCursor,
+        galley: &Galley,
+    ) -> bool {
+        if !response.clicked() {
+            return false;
+        }
+
+        // Use the modifiers of the click itself: Shift may be pressed or released
+        // later in the same frame.
+        let click = ui.input(|i| {
+            i.pointer
+                .pointer_events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    PointerEvent::Released {
+                        click: Some(click),
+                        button: PointerButton::Primary,
+                    } => Some((click.count, click.modifiers.shift)),
+                    _ => None,
+                })
+        });
+        let Some((count, shift)) = click else {
+            return false;
+        };
+
+        let granularity = SelectGranularity::of_click_count(count);
+        self.begin_selection(granularity, shift, cursor_at_pointer, galley);
+        true
+    }
+
+    /// Place the cursor, or select the word or line at the pointer.
+    ///
+    /// With `extend` (a shift-click), extend the existing selection, if any, instead.
+    fn begin_selection(
+        &mut self,
+        granularity: SelectGranularity,
+        extend: bool,
+        cursor_at_pointer: CCursor,
+        galley: &Galley,
+    ) {
+        let text = galley.text();
+        let existing_range = if extend { self.range(galley) } else { None };
+
+        if let Some(mut cursor_range) = existing_range {
+            // Shift-click: extend the selection, by characters, words, or lines.
+            // If the selection started with a double- or triple-click,
+            // the clicked word/line stays selected, even if we now extend the selection
+            // in the other direction (like on macOS).
+            // Otherwise the far end (secondary) of the selection stays fixed.
+            let anchor = self
+                .anchor_range_within(cursor_range, text)
+                .unwrap_or_else(|| CCursorRange::one(cursor_range.secondary));
+
+            if granularity == SelectGranularity::Char && anchor.is_empty() {
+                // Plain shift-click of a plain selection:
+                self.granular_drag = None;
+                cursor_range.primary = cursor_at_pointer;
+                self.ccursor_range = Some(cursor_range);
+            } else {
+                // A subsequent drag continues extending by the same granularity:
+                self.granular_drag = Some(GranularDragSelect {
+                    granularity,
+                    anchor,
+                });
+                self.ccursor_range = Some(extend_granular_select(
+                    granularity,
+                    anchor,
+                    text,
+                    cursor_at_pointer,
+                ));
+            }
+        } else if granularity == SelectGranularity::Char {
+            self.granular_drag = None;
+            self.ccursor_range = Some(CCursorRange::one(cursor_at_pointer));
+        } else {
+            self.begin_granular_drag(granularity, text, cursor_at_pointer);
         }
     }
 

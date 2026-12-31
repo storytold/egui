@@ -927,29 +927,20 @@ impl<'t> TextEdit<'t> {
                 text_selection::visuals::paint_cursor_end(&painter, ui.visuals(), cursor_rect);
             }
 
-            let is_being_dragged = ui.is_being_dragged(response.id);
-            let mut did_interact = state.cursor.pointer_interaction(
-                ui,
-                &response,
-                cursor_at_pointer,
-                &galley,
-                is_being_dragged,
-            );
-
-            if !drag_to_select && !did_interact && response.clicked() {
-                // Without drag sensing, `pointer_interaction` only handles double- and
-                // triple-clicks, so place the cursor (or extend the selection) on a click here:
-                let shift = ui.input(|i| i.modifiers.shift);
-                let new_range = match state.cursor.range(&galley) {
-                    Some(mut range) if shift => {
-                        range.primary = cursor_at_pointer;
-                        range
-                    }
-                    _ => CCursorRange::one(cursor_at_pointer),
-                };
-                state.cursor.set_char_range(Some(new_range));
-                did_interact = true;
-            }
+            let did_interact = if drag_to_select {
+                let is_being_dragged = ui.is_being_dragged(response.id);
+                state.cursor.pointer_interaction(
+                    ui,
+                    &response,
+                    cursor_at_pointer,
+                    &galley,
+                    is_being_dragged,
+                )
+            } else {
+                state
+                    .cursor
+                    .click_interaction(ui, &response, cursor_at_pointer, &galley)
+            };
 
             if did_interact || response.clicked() {
                 // The caret moves, so a composition in progress must end even
