@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use winit::{
     application::ApplicationHandler,
+    error::EventLoopError,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::WindowId,
 };
@@ -121,6 +122,17 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         log::error!("Exiting because of error: {err}");
         if self.return_result.is_ok() {
             self.return_result = Err(err);
+        }
+    }
+
+    /// The error of a run whose event loop failed with `err`: the eframe error that came before it,
+    /// if there is one, otherwise `err`.
+    fn event_loop_error(self, err: EventLoopError) -> crate::Error {
+        if let Err(first_error) = self.return_result {
+            log::error!("winit event loop returned an error: {err}");
+            first_error
+        } else {
+            err.into()
         }
     }
 
@@ -752,7 +764,9 @@ fn run_and_return(event_loop: &mut EventLoop<UserEvent>, winit_app: impl WinitAp
     log::trace!("Entering the winit event loop (run_app_on_demand)…");
 
     let mut app = WinitAppWrapper::new(winit_app, true);
-    event_loop.run_app_on_demand(&mut app)?;
+    if let Err(err) = event_loop.run_app_on_demand(&mut app) {
+        return Err(app.event_loop_error(err));
+    }
     log::debug!("eframe window closed");
     app.return_result
 }
@@ -762,7 +776,9 @@ fn run_and_exit(event_loop: EventLoop<UserEvent>, winit_app: impl WinitApp) -> R
 
     // When to repaint what window
     let mut app = WinitAppWrapper::new(winit_app, false);
-    event_loop.run_app(&mut app)?;
+    event_loop
+        .run_app(&mut app)
+        .map_err(|err| app.event_loop_error(err))?;
 
     log::debug!("winit event loop unexpectedly returned");
     Ok(())
@@ -930,7 +946,7 @@ impl<'a> EframeWinitApplication<'a> {
         }
     }
 
-    /// Takes the eframe error that ended the run. [`crate::run_native`] returns such an error.
+    /// Takes the eframe error that ended the run.
     ///
     /// Call it after the event loop has returned, or after `pump_eframe_app` has returned
     /// `EframePumpStatus::Exit`. The exit code there is 0 also after an eframe error.
@@ -995,7 +1011,7 @@ mod tests {
     use egui::ViewportId;
 
     use super::{Duration, EventResult, Instant, PassMode};
-    use super::{EframeWinitApplication, WinitAppWrapper};
+    use super::{EframeHandler as _, EframeWinitApplication, WinitAppWrapper};
     use super::{
         WindowRoute, after_skipping_document_redraw, carry_over_repaints,
         paint_due_logical_root_from_native_callback, route_window, take_quit_documents,
@@ -1082,6 +1098,31 @@ mod tests {
     }
 
     #[test]
+    fn an_event_loop_error_returns_the_recorded_error_if_present() {
+        use winit::error::EventLoopError;
+
+        let app = WinitAppWrapper::new(NoWindows::default(), true);
+        let error = app.event_loop_error(EventLoopError::ExitFailure(2));
+        assert!(
+            matches!(
+                &error,
+                crate::Error::WinitEventLoop(EventLoopError::ExitFailure(2))
+            ),
+            "{error:?}"
+        );
+
+        let mut app = WinitAppWrapper::new(NoWindows::default(), true);
+        app.record_error(crate::Error::UnsupportedConfiguration(
+            "the renderer".to_owned(),
+        ));
+        let error = app.event_loop_error(EventLoopError::ExitFailure(2));
+        assert!(
+            matches!(&error, crate::Error::UnsupportedConfiguration(reason) if reason == "the renderer"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn the_first_error_of_a_run_on_an_external_event_loop_can_be_taken_once() {
         let mut wrapper = WinitAppWrapper::new(NoWindows::default(), true);
         assert_eq!(wrapper.exit_code(), 0);
@@ -1090,13 +1131,25 @@ mod tests {
         }
         assert_eq!(wrapper.exit_code(), 1, "an error is no success");
 
-        let mut app = EframeWinitApplication::new(wrapper);
-        let error = app.take_error();
+        let error = wrapper.take_error();
         assert!(
             matches!(&error, Some(crate::Error::UnsupportedConfiguration(reason)) if reason == "the renderer"),
             "{error:?}"
         );
-        assert!(app.take_error().is_none(), "the error was already taken");
+        assert!(
+            wrapper.take_error().is_none(),
+            "the error was already taken"
+        );
+
+        wrapper.record_error(crate::Error::UnsupportedConfiguration(
+            "a new error".to_owned(),
+        ));
+        let mut app = EframeWinitApplication::new(wrapper);
+        let error = app.take_error();
+        assert!(
+            matches!(&error, Some(crate::Error::UnsupportedConfiguration(reason)) if reason == "a new error"),
+            "{error:?}"
+        );
     }
 
     #[test]
