@@ -371,7 +371,13 @@ pub fn run_native_ext(
 ///         &eventloop,
 ///     );
 ///
-///     eventloop.run_app(&mut winit_app)?;
+///     let result = eventloop.run_app(&mut winit_app);
+///
+///     // The event loop does not return the errors of eframe, such as a renderer that failed to start.
+///     if let Some(err) = winit_app.take_error() {
+///         return Err(err);
+///     }
+///     result?;
 ///
 ///     Ok(())
 /// }

@@ -369,7 +369,12 @@ pub struct NativeOptions {
     /// This controls what happens when you close the main eframe window.
     ///
     /// If `true`, execution will continue after the eframe window is closed.
-    /// If `false`, the app will close once the eframe window is closed.
+    /// If `false`, the app will close once the eframe window is closed. An eframe error in the
+    /// running event loop causes the process to exit with code 1.
+    /// On iOS, the app always behaves as if this option were `false`.
+    ///
+    /// `create_native` ignores this option. Your own code decides what happens after the
+    /// event loop.
     ///
     /// This is `true` by default, and the `false` option is only there
     /// so we can revert if we find any bugs.
