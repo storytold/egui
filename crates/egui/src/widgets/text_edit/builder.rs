@@ -911,7 +911,10 @@ impl<'t> TextEdit<'t> {
                 text_selection::visuals::paint_cursor_end(&painter, ui.visuals(), cursor_rect);
             }
 
-            let is_being_dragged = ui.is_being_dragged(response.id);
+            // The active drag owner is cleared on release, but the stopped
+            // owner still receives the final pointer position for that gesture.
+            let is_being_dragged = ui.is_being_dragged(response.id)
+                || response.drag_stopped_by(PointerButton::Primary);
             let did_interact = state.cursor.pointer_interaction(
                 ui,
                 &response,
@@ -921,14 +924,16 @@ impl<'t> TextEdit<'t> {
             );
 
             // A completed context click can place an unselected caret without starting a
-            // selection drag or disturbing the range that Copy will use.
+            // selection drag or disturbing the range that Copy will use. An IME
+            // preedit range is marked input, not a user selection.
             let secondary_caret = !did_interact
                 && allow_drag_to_select
                 && response.clicked_by(PointerButton::Secondary)
-                && state
-                    .cursor
-                    .range(&galley)
-                    .is_none_or(|range| range.is_empty());
+                && (state.cursor_purpose.is_ime_composition()
+                    || state
+                        .cursor
+                        .range(&galley)
+                        .is_none_or(|range| range.is_empty()));
             if secondary_caret {
                 state
                     .cursor

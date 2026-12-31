@@ -131,7 +131,7 @@ fn text_edit_harness_with_width(
                     .desired_width(desired_width)
                     .show(ui);
                 output.response.response.clone().labelled_by(label.id);
-                *char_pos_clone.borrow_mut() = (0..text.chars().count())
+                *char_pos_clone.borrow_mut() = (0..=text.chars().count())
                     .map(|i| {
                         output.galley_pos
                             + output
@@ -146,6 +146,21 @@ fn text_edit_harness_with_width(
         );
     harness.run();
     (harness, char_pos)
+}
+
+#[test]
+fn primary_drag_release_extends_selection_to_the_release_position() {
+    let (mut harness, char_pos) = text_edit_harness("alpha");
+    let pos = |index: usize| char_pos.borrow()[index];
+
+    press(&mut harness, pos(0));
+    drag_to(&mut harness, pos(3));
+    assert_eq!(copied_text(&mut harness).as_deref(), Some("alp"));
+
+    // No PointerMoved event at the last character: the release itself supplies
+    // that position, even though the current drag owner is no longer set.
+    release(&mut harness, pos(5));
+    assert_eq!(copied_text(&mut harness).as_deref(), Some("alpha"));
 }
 
 #[test]

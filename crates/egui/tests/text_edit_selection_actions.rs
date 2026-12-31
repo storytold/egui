@@ -26,6 +26,7 @@ struct Observed {
     focus_after_read: bool,
     selected_action_text: Option<String>,
     copied_text: Vec<String>,
+    ime_interrupt: bool,
     passes: usize,
 }
 
@@ -161,6 +162,11 @@ impl Fixture {
             },
         );
         observed.passes = output.platform_output.num_completed_passes;
+        observed.ime_interrupt = output
+            .platform_output
+            .ime
+            .as_ref()
+            .is_some_and(|ime| ime.should_interrupt_composition);
         output.textures_delta.clear();
         for command in output.platform_output.commands {
             if let egui::OutputCommand::CopyText(text) = command {
@@ -263,6 +269,51 @@ fn secondary_click_without_a_selection_places_the_caret_and_keeps_focus() {
             egui::text::CharIndex(2)..egui::text::CharIndex(2),
             "{policy:?}"
         );
+    }
+}
+
+#[test]
+fn secondary_click_during_preedit_interrupts_composition_and_places_caret() {
+    for policy in [
+        egui::SurrenderFocusOn::Presses,
+        egui::SurrenderFocusOn::Clicks,
+    ] {
+        let mut fixture = Fixture::new(policy);
+        let end = fixture.text.chars().count();
+        let mut state = TextEdit::load_state(&fixture.ctx, fixture.field).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(end))));
+        state.store(&fixture.ctx, fixture.field);
+
+        fixture.frame(vec![Event::Ime(egui::ImeEvent::Preedit {
+            text: "marked".to_owned(),
+            active_range_chars: Some(6..6),
+        })]);
+        let state = TextEdit::load_state(&fixture.ctx, fixture.field).unwrap();
+        assert_eq!(state.preedit(), Some((end..end + 6, "marked")));
+        assert_eq!(
+            state.cursor.char_range().unwrap().slice_str(&fixture.text),
+            "marked"
+        );
+
+        // A marked range is not a Copy selection. A completed secondary click
+        // must interrupt composition and place the caret at the clicked position.
+        let pos = fixture.selection_pos;
+        fixture.frame(Fixture::pointer_at(pos, PointerButton::Secondary, true));
+        let state = TextEdit::load_state(&fixture.ctx, fixture.field).unwrap();
+        assert!(state.preedit().is_some(), "{policy:?}: press alone");
+        let observed = fixture.frame(Fixture::pointer_at(pos, PointerButton::Secondary, false));
+        let state = TextEdit::load_state(&fixture.ctx, fixture.field).unwrap();
+        assert!(observed.ime_interrupt, "{policy:?}");
+        assert!(state.preedit().is_none(), "{policy:?}");
+        assert_eq!(
+            state.cursor.char_range().unwrap().as_sorted_char_range(),
+            egui::text::CharIndex(2)..egui::text::CharIndex(2),
+            "{policy:?}"
+        );
+        assert_eq!(fixture.text, "alpha betamarked", "{policy:?}");
+        assert!(fixture.ctx.memory(|memory| memory.has_focus(fixture.field)));
     }
 }
 

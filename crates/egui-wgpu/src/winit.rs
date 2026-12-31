@@ -874,8 +874,61 @@ impl Painter {
     /// without a size), so the caller can pass them to the next paint.
     /// Completed readbacks request a repaint and are queued until [`Self::wait_for_screenshots`]
     /// calls their callbacks.
+    ///
+    /// The textures in [`epaint::textures::TexturesDelta::free`] are freed also when nothing was
+    /// drawn. Leave out those that shapes still to be painted use, such as the shapes of the
+    /// viewport whose pass shows this one.
     #[expect(clippy::too_many_arguments)]
     pub fn paint_and_update_textures(
+        &mut self,
+        viewport_id: ViewportId,
+        pixels_per_point: f32,
+        clear_color: [f32; 4],
+        clipped_primitives: &[epaint::ClippedPrimitive],
+        textures_delta: &mut epaint::textures::TexturesDelta,
+        capture_data: &mut Vec<egui::ScreenshotCallback>,
+        window: &Arc<winit::window::Window>,
+    ) -> Option<f32> {
+        self.paint_then_free(textures_delta, |painter, textures_delta| {
+            painter.paint(
+                viewport_id,
+                pixels_per_point,
+                clear_color,
+                clipped_primitives,
+                textures_delta,
+                capture_data,
+                window,
+            )
+        })
+    }
+
+    /// Runs `paint`, and frees the textures it left to free because it returned before it drew.
+    fn paint_then_free<R>(
+        &mut self,
+        textures_delta: &mut epaint::textures::TexturesDelta,
+        paint: impl FnOnce(&mut Self, &mut epaint::textures::TexturesDelta) -> R,
+    ) -> R {
+        let result = paint(self, textures_delta);
+        self.free_textures(textures_delta);
+        result
+    }
+
+    /// Frees the textures in [`epaint::textures::TexturesDelta::free`] after a pass that is not
+    /// painted. See [`RenderState::free_textures`].
+    pub fn free_textures(&self, textures_delta: &mut epaint::textures::TexturesDelta) {
+        if let Some(render_state) = &self.render_state {
+            render_state.free_textures(textures_delta);
+        } else {
+            // No texture was uploaded yet.
+            textures_delta.discard_freed();
+            textures_delta.free.clear();
+        }
+    }
+
+    /// Paints for [`Self::paint_and_update_textures`]. Leaves the textures to free in
+    /// `textures_delta` when it returns before it submits the drawing.
+    #[expect(clippy::too_many_arguments)]
+    fn paint(
         &mut self,
         viewport_id: ViewportId,
         pixels_per_point: f32,
@@ -1461,6 +1514,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn free_textures_without_a_render_state_keeps_live_images() {
+        let painter = new_painter(false);
+        let mut textures = epaint::textures::TextureManager::default();
+        let image = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
+        let live = textures.alloc("live".to_owned(), image.clone().into(), Default::default());
+        let freed = textures.alloc("freed".to_owned(), image.into(), Default::default());
+        textures.free(freed);
+        let mut delta = textures.take_delta();
+
+        painter.free_textures(&mut delta);
+
+        assert!(delta.set.contains_key(&live));
+        assert!(!delta.set.contains_key(&freed));
+        assert!(delta.free.is_empty());
+        delta.clear();
+    }
+
     /// A painter with the noop backend's device, and no surface.
     fn painter_with_noop_device() -> super::Painter {
         let mut config = crate::WgpuConfiguration::default();
@@ -1485,6 +1556,56 @@ mod tests {
         )
         .expect("the noop backend creates a render state");
         painter
+    }
+
+    /// Each pass frees a texture that was uploaded and one that was not, and has no frame to
+    /// draw. The device is lost before the last pass.
+    #[test]
+    fn passes_without_a_frame_leave_only_live_textures() {
+        let mut painter = painter_with_noop_device();
+        let render_state = painter.render_state.clone().expect("created above");
+        let mut textures = epaint::textures::TextureManager::default();
+        let mut pending = epaint::textures::TexturesDelta::default();
+        let alloc = |textures: &mut epaint::textures::TextureManager| {
+            let image = egui::ColorImage::filled([4, 4], egui::Color32::RED);
+            textures.alloc("test".to_owned(), image.into(), Default::default())
+        };
+
+        let live = alloc(&mut textures);
+        let mut freed = Vec::new();
+        for pass in 1..=100 {
+            let uploaded = alloc(&mut textures);
+            pending.append(textures.take_delta());
+            #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
+            for (id, deltas) in pending.set.drain() {
+                for delta in deltas {
+                    render_state.renderer.write().update_texture(
+                        &render_state.device,
+                        &render_state.queue,
+                        id,
+                        &delta,
+                    );
+                }
+            }
+            assert!(render_state.renderer.read().texture(&uploaded).is_some());
+
+            let not_uploaded = alloc(&mut textures);
+            textures.free(uploaded);
+            textures.free(not_uploaded);
+            pending.append(textures.take_delta());
+            if pass == 100 {
+                render_state.device.destroy();
+            }
+            // The noop backend has no surface to paint to.
+            let presented: Option<f32> = painter.paint_then_free(&mut pending, |_, _| None);
+            assert!(presented.is_none());
+            assert!(pending.is_empty(), "pass {pass} left {pending:?}");
+            freed.extend([uploaded, not_uploaded]);
+        }
+
+        let renderer = render_state.renderer.read();
+        assert!(renderer.texture(&live).is_some());
+        assert!(freed.iter().all(|id| renderer.texture(id).is_none()));
     }
 
     /// Readbacks finished by the wait, by the recheck after a timed-out wait or by another

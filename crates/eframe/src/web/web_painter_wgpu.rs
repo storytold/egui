@@ -269,6 +269,8 @@ impl WebPainter for WebPainterWgpu {
                         }
                         SurfaceErrorAction::SkipFrame => {}
                     }
+                    render_state.queue.submit([]);
+                    render_state.free_textures(textures_delta);
                     return Ok(());
                 }
             };
@@ -388,6 +390,12 @@ impl WebPainter for WebPainterWgpu {
         }
 
         Ok(())
+    }
+
+    fn free_textures(&mut self, textures_delta: &mut egui::TexturesDelta) {
+        if let Some(render_state) = &self.render_state {
+            render_state.free_textures(textures_delta);
+        }
     }
 
     fn destroy(&mut self) {

@@ -573,7 +573,8 @@ pub(crate) struct Focus {
     /// The top-most modal layer from the current frame.
     top_modal_layer_current_frame: Option<LayerId>,
 
-    /// A cache of widget IDs that are interested in focus with their layers and rectangles.
+    /// A cache of widget IDs that are interested in focus with their layers and rectangles. It can hold some widgets
+    /// that are gone.
     focus_widgets_cache: IdMap<(LayerId, Rect)>,
 
     /// The widgets interested in focus in this pass, in the order they first registered (the Tab order).
@@ -719,6 +720,18 @@ impl Focus {
                 // Dead-mans-switch: the widget with focus has disappeared!
                 self.focused_widget = None;
             }
+        }
+
+        // Drop the widgets that are gone once they could be most of the cache, so that most passes scan nothing.
+        // A replayed widget (`Context::replay_pass_records`) shows without registering its interest again.
+        let cache = &mut self.focus_widgets_cache;
+        if cache.len() > 2 * used_ids.len() + 64 {
+            let registered = &self.candidate_index;
+            cache.retain(|id, _| used_ids.contains_key(id) || registered.contains_key(id));
+        }
+        // An arrow key press scans the whole table, also the room of a much larger earlier view.
+        if cache.capacity() > 4 * cache.len() + 256 {
+            cache.shrink_to_fit();
         }
 
         self.top_modal_layer = self.top_modal_layer_current_frame.take();
@@ -878,7 +891,7 @@ impl Memory {
     pub(crate) fn begin_pass(&mut self, new_raw_input: &RawInput, viewports: &ViewportIdSet) {
         profiling::function_scope!();
 
-        self.viewport_id = new_raw_input.viewport_id;
+        self.set_viewport_id(new_raw_input.viewport_id);
 
         let current = self
             .press_swallowing_layers_current_pass
@@ -913,8 +926,13 @@ impl Memory {
             .begin_pass(new_raw_input);
     }
 
-    pub(crate) fn end_pass(&mut self, used_ids: &IdMap<Rect>, widgets: &WidgetRects) {
-        self.caches.update();
+    pub(crate) fn end_pass(
+        &mut self,
+        used_ids: &IdMap<Rect>,
+        widgets: &WidgetRects,
+        viewports: &ViewportIdSet,
+    ) {
+        self.caches.end_viewport_pass(self.viewport_id, viewports);
         self.areas_mut().end_pass();
         let areas = &self.areas[&self.viewport_id];
         let to_global = &self.to_global;
@@ -924,6 +942,17 @@ impl Memory {
             .end_pass(used_ids, |layer, pos| {
                 areas.covers(layer, pos, widgets, to_global)
             });
+
+        // Drop what is kept for viewports that closed in this pass.
+        self.focus.retain(|id, _| viewports.contains(id));
+        self.press_swallowing_layers
+            .retain(|id, _| viewports.contains(id));
+        self.press_swallowing_layers_current_pass
+            .retain(|id, _| viewports.contains(id));
+        self.press_allowed_rects
+            .retain(|id, _| viewports.contains(id));
+        self.press_allowed_rects_current_pass
+            .retain(|id, _| viewports.contains(id));
 
         // Clean up abandoned popups.
         if let Some(popup) = self.popups.get_mut(&self.viewport_id) {
@@ -937,6 +966,7 @@ impl Memory {
 
     pub(crate) fn set_viewport_id(&mut self, viewport_id: ViewportId) {
         self.viewport_id = viewport_id;
+        self.caches.set_viewport_id(viewport_id);
     }
 
     /// The [`Areas`] of `viewport`, if it has run.
@@ -1157,6 +1187,14 @@ impl Memory {
             return;
         }
         self.focus_mut().interested_in_focus(id, layer_id);
+    }
+
+    /// A replayed widget can get focus by an arrow key or an accessibility request again. It is no focus candidate.
+    pub(crate) fn replay_focusable(&mut self, id: Id, layer_id: LayerId, rect: Rect) {
+        if self.allows_interaction(layer_id) {
+            let cache = &mut self.focus_mut().focus_widgets_cache;
+            cache.insert(id, (layer_id, rect));
+        }
     }
 
     /// The widgets interested in keyboard focus in this pass of the running viewport, in the order they first
@@ -1808,6 +1846,187 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Memory>();
 };
+
+/// How many widgets the focus cache holds.
+#[cfg(test)]
+fn cached_focus_widgets(ctx: &crate::Context) -> usize {
+    ctx.memory(|mem| {
+        mem.focus()
+            .map_or(0, |focus| focus.focus_widgets_cache.len())
+    })
+}
+
+/// The widgets of documents that never show again do not add up in the focus cache.
+#[test]
+fn focus_cache_drops_widgets_that_are_gone() {
+    let ctx = crate::Context::default();
+    let mut most = 0;
+    for document in 0..500 {
+        ctx.run_ui(Default::default(), |ui| {
+            ui.push_id(document, |ui| {
+                let _ = ui.button("first");
+                let _ = ui.button("second");
+            });
+        })
+        .drop_without_applying_deltas();
+        most = most.max(cached_focus_widgets(&ctx));
+    }
+    assert!(
+        most < 100,
+        "the cache stays small: {most} for 1000 widgets that showed"
+    );
+}
+
+/// A pass drops widgets that are gone only once they could be most of the cache. One that registers without a rect
+/// stays.
+#[test]
+fn focus_cache_drops_many_widgets_at_once() {
+    let layer = LayerId::background();
+    for (gone, kept) in [(10, 11), (100, 1)] {
+        let mut focus = Focus::default();
+        focus.begin_pass(&RawInput::default());
+        for index in 0..gone {
+            focus.interested_in_focus(Id::unique(("gone", index)), layer);
+        }
+        let used = (0..gone).map(|index| (Id::unique(("gone", index)), Rect::ZERO));
+        focus.end_pass(&used.collect(), |_, _| false);
+        assert_eq!(focus.focus_widgets_cache.len(), gone);
+
+        let shown = Id::unique("shown");
+        focus.begin_pass(&RawInput::default());
+        focus.interested_in_focus(shown, layer);
+        focus.end_pass(&IdMap::default(), |_, _| false);
+        assert_eq!(focus.focus_widgets_cache.len(), kept, "after {gone} left");
+        assert!(focus.focus_widgets_cache.contains_key(&shown));
+    }
+}
+
+/// The pass that closes a viewport drops its focus and its press filters.
+#[test]
+fn state_of_closed_viewports_is_dropped() {
+    let ctx = crate::Context::default();
+    let kept = || {
+        ctx.memory(|mem| {
+            [
+                mem.focus.len(),
+                mem.press_swallowing_layers.len(),
+                mem.press_allowed_rects.len(),
+            ]
+        })
+    };
+    let run = |document: Option<usize>| {
+        ctx.run_ui(Default::default(), |ui| {
+            if let Some(document) = document {
+                let id = ViewportId::from_hash_of(document);
+                let builder = crate::ViewportBuilder::default();
+                ui.ctx().show_viewport_immediate(id, builder, |_, _| {});
+            }
+        })
+        .drop_without_applying_deltas();
+    };
+    ctx.set_embed_viewports(false);
+    crate::Context::set_immediate_viewport_renderer(|ctx, viewport| {
+        let mut input = RawInput {
+            viewport_id: viewport.ids.this,
+            ..Default::default()
+        };
+        for ids in [viewport.ids, crate::ViewportIdPair::ROOT] {
+            let info = crate::ViewportInfo {
+                parent: Some(ids.parent),
+                ..Default::default()
+            };
+            input.viewports.insert(ids.this, info);
+        }
+        let mut show = viewport.viewport_ui_cb;
+        ctx.run_ui(input, |ui| show(ui))
+            .drop_without_applying_deltas();
+    });
+    for document in 0..10 {
+        run(Some(document));
+        assert_eq!(kept(), [2; 3], "the root and the open one");
+    }
+    run(None);
+    assert_eq!(kept(), [1; 3], "the root alone");
+}
+
+/// A replayed widget that did not show for some passes can get focus by an arrow key again.
+#[test]
+fn a_replayed_widget_that_returns_takes_arrow_keys() {
+    replays_after_a_large_view(2, true);
+}
+
+/// A replayed widget registers no interest in focus, and an arrow key still finds it after a much larger view is gone.
+#[test]
+fn focus_cache_keeps_replayed_widgets() {
+    replays_after_a_large_view(2, false);
+}
+
+/// An arrow key in the first pass after a much larger view drops its widgets and their room too.
+#[test]
+fn focus_cache_shrinks_after_an_arrow_key() {
+    replays_after_a_large_view(0, false);
+}
+
+/// Shows a large view, then replays its first two widgets alone, `idle` times before the pass with an arrow key. With
+/// `hidden`, a pass that shows nothing comes first.
+#[cfg(test)]
+fn replays_after_a_large_view(idle: usize, hidden: bool) {
+    let ctx = crate::Context::default();
+    let arrow = crate::Event::Key {
+        key: crate::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: crate::Modifiers::NONE,
+    };
+    let mut kept = None;
+    let mut ids = [Id::NULL; 2];
+    ctx.run_ui(Default::default(), |ui| {
+        let mark = ui.ctx().pass_mark();
+        ids = [ui.button("first").id, ui.button("second").id];
+        kept = Some(ui.ctx().pass_records_since(&mark));
+        for _ in 0..1000 {
+            let _ = ui.button("gone");
+        }
+    })
+    .drop_without_applying_deltas();
+    let kept = kept.expect("the pass ran");
+    assert!(cached_focus_widgets(&ctx) > 1000, "every button is cached");
+    if hidden {
+        ctx.run_ui(Default::default(), |_| {})
+            .drop_without_applying_deltas();
+        assert_eq!(cached_focus_widgets(&ctx), 0, "no button shows");
+    }
+
+    ctx.memory_mut(|mem| mem.request_focus(ids[0]));
+    for pass in 0..=idle {
+        let events = if pass == idle {
+            vec![arrow.clone()]
+        } else {
+            vec![]
+        };
+        let input = crate::RawInput {
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            let shift = crate::RecordShift::none(ui.clip_rect());
+            ui.ctx().replay_pass_records(&kept, &shift);
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(
+            cached_focus_widgets(&ctx),
+            2,
+            "the buttons that are gone are dropped"
+        );
+        let room = ctx.memory(|mem| {
+            mem.focus()
+                .map_or(0, |focus| focus.focus_widgets_cache.capacity())
+        });
+        assert!(room < 100, "their room is freed: {room}");
+    }
+    assert_eq!(ctx.memory(|mem| mem.focused()), Some(ids[1]));
+}
 
 // Regression test for https://github.com/emilk/egui/issues/2142.
 #[test]

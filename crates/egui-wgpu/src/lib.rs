@@ -375,6 +375,33 @@ impl RenderState {
         self.device_lost.load(Ordering::Acquire)
     }
 
+    /// Frees the textures in [`epaint::textures::TexturesDelta::free`] after a pass that is not
+    /// painted, for instance because its window is hidden or its surface has no frame.
+    ///
+    /// The waiting images of those textures are dropped. The images of other textures stay in
+    /// `textures_delta` for the next paint.
+    ///
+    /// Do not call it while shapes that use the freed textures are still to be painted.
+    pub fn free_textures(&self, textures_delta: &mut epaint::textures::TexturesDelta) {
+        textures_delta.discard_freed();
+        if textures_delta.free.is_empty() {
+            return;
+        }
+        let mut destroyed = false;
+        {
+            let mut renderer = self.renderer.write();
+            #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
+            for id in textures_delta.free.drain() {
+                destroyed |= renderer.texture(&id).is_some();
+                renderer.free_texture(&id);
+            }
+        }
+        if destroyed {
+            // wgpu releases the memory of destroyed textures during a submission.
+            self.queue.submit([]);
+        }
+    }
+
     /// Calls `callback` when [`Self::device`] is lost, after setting [`Self::is_device_lost`].
     ///
     /// On wgpu-core backends (native and WebGL), this replaces the device's earlier callback, like
