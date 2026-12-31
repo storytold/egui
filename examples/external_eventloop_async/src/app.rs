@@ -59,6 +59,11 @@ pub fn run() -> io::Result<()> {
                     if let Some(err) = winit_app.take_error() {
                         return Err(io::Error::other(err.to_string()));
                     }
+                    if code != 0 {
+                        return Err(io::Error::other(format!(
+                            "the event loop failed with exit code {code}"
+                        )));
+                    }
                     break;
                 }
             }

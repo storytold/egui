@@ -369,8 +369,11 @@ pub struct NativeOptions {
     /// This controls what happens when you close the main eframe window.
     ///
     /// If `true`, execution will continue after the eframe window is closed.
-    /// If `false`, the app will close once the eframe window is closed. If an error ended the run,
-    /// the exit code of the process is 1.
+    /// If `false`, the app will close once the eframe window is closed. If an eframe error ended the
+    /// running event loop, the exit code of the process is 1.
+    ///
+    /// [`crate::create_native`] ignores this option: your own code decides what happens after the
+    /// event loop.
     ///
     /// This is `true` by default, and the `false` option is only there
     /// so we can revert if we find any bugs.

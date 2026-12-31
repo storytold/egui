@@ -930,7 +930,7 @@ impl<'a> EframeWinitApplication<'a> {
         }
     }
 
-    /// Takes the eframe error that ended the run, which [`crate::run_native`] returns.
+    /// Takes the eframe error that ended the run. [`crate::run_native`] returns such an error.
     ///
     /// Call it after the event loop has returned, or after `pump_eframe_app` has returned
     /// `EframePumpStatus::Exit`. The exit code there is 0 also after an eframe error.
@@ -939,8 +939,11 @@ impl<'a> EframeWinitApplication<'a> {
     /// forwards the events to this application can call it after each event.
     ///
     /// Returns `None` when the run ended without an eframe error, and when the error was already
-    /// taken. If there were several errors, this is the first one; all of them are logged.
-    /// Errors of the event loop itself are returned by the event loop and not here.
+    /// taken. If there were several errors since the last call, this is the first one; all of them
+    /// are logged.
+    ///
+    /// Errors of the event loop itself are not included: the event loop returns them, or
+    /// `pump_eframe_app` returns an exit code other than 0.
     pub fn take_error(&mut self) -> Option<crate::Error> {
         self.wrapper.take_error()
     }
@@ -1001,10 +1004,10 @@ mod tests {
     use crate::native::{windowless_root::RootDeadline, winit_integration::WinitApp};
     use winit::window::WindowId;
 
-    /// A [`WinitApp`] without windows.
-    #[derive(Default)]
+    /// A [`WinitApp`] without windows. Its run ends at the start.
+    #[derive(Clone, Copy, Default)]
     struct NoWindows {
-        /// Why the start fails, if it does.
+        /// The error that ends the run, if one does.
         start_error: Option<&'static str>,
     }
 
@@ -1047,7 +1050,7 @@ mod tests {
         ) -> crate::Result<EventResult> {
             match self.start_error {
                 Some(reason) => Err(crate::Error::UnsupportedConfiguration(reason.to_owned())),
-                None => Ok(EventResult::Wait),
+                None => Ok(EventResult::Exit),
             }
         }
 
@@ -1102,8 +1105,9 @@ mod tests {
         assert!(app.take_error().is_none());
     }
 
-    /// The start fails in a real event loop: `take_error` returns the error after the loop, and a
-    /// process that ends with the run (a child process of this test) has exit code 1.
+    /// The start fails in a real event loop. `run_and_return` returns the error, `take_error` does
+    /// after the event loop was pumped and after it was run, and a process that ends with the run
+    /// (a child process of this test) has exit code 1. It has exit code 0 without an error.
     #[cfg(all(target_os = "linux", feature = "x11"))]
     #[test]
     #[ignore = "requires an X11 display, for example `xvfb-run`"]
@@ -1111,8 +1115,42 @@ mod tests {
         use winit::platform::x11::EventLoopBuilderExtX11 as _;
 
         const CHILD: &str = "EFRAME_FAILED_START_CHILD";
+        // The test harness exits with 0 if no test runs and 101 if a test fails.
+        const ERROR_CHECKED: i32 = 42;
 
-        let event_loop = winit::event_loop::EventLoop::<super::UserEvent>::with_user_event()
+        #[track_caller]
+        fn assert_no_renderer(error: Option<&crate::Error>) {
+            assert!(
+                matches!(error, Some(crate::Error::UnsupportedConfiguration(reason)) if reason == "no renderer"),
+                "{error:?}"
+            );
+        }
+
+        // X11 retains the exit code, so each case needs its own process and event loop.
+        let Some(child) = std::env::var_os(CHILD) else {
+            let test_exe = std::env::current_exe().expect("this test's path");
+            for (child, code) in [
+                ("run_and_return", ERROR_CHECKED),
+                ("pump", ERROR_CHECKED),
+                ("run_app", ERROR_CHECKED),
+                ("fails", 1),
+                ("ends", 0),
+            ] {
+                let status = std::process::Command::new(&test_exe)
+                    .args([
+                        "--exact",
+                        "native::run::tests::a_failed_start_ends_the_event_loop_with_its_error",
+                        "--ignored",
+                    ])
+                    .env(CHILD, child)
+                    .status()
+                    .expect("the child process starts");
+                assert_eq!(status.code(), Some(code), "the child {child}");
+            }
+            return Ok(());
+        };
+
+        let mut event_loop = winit::event_loop::EventLoop::<super::UserEvent>::with_user_event()
             .with_x11()
             .with_any_thread(true)
             .build()?;
@@ -1120,31 +1158,35 @@ mod tests {
             start_error: Some("no renderer"),
         };
 
-        if std::env::var_os(CHILD).is_some() {
-            super::run_and_exit(event_loop, failing)?;
-            unreachable!("the process ends with the run");
+        match child.to_str().expect("a UTF-8 child case") {
+            "run_and_return" => {
+                let result = super::run_and_return(&mut event_loop, failing);
+                assert_no_renderer(result.as_ref().err());
+            }
+            "pump" => {
+                let mut app = EframeWinitApplication::new(WinitAppWrapper::new(failing, true));
+                let status = app.pump_eframe_app(&mut event_loop, Some(Duration::ZERO));
+                assert!(matches!(status, super::EframePumpStatus::Exit(0)));
+                assert_no_renderer(app.take_error().as_ref());
+            }
+            "run_app" => {
+                let mut app = EframeWinitApplication::new(WinitAppWrapper::new(failing, true));
+                event_loop.run_app(&mut app)?;
+                assert_no_renderer(app.take_error().as_ref());
+            }
+            "fails" | "ends" => {
+                let app = if child == "fails" {
+                    failing
+                } else {
+                    NoWindows::default()
+                };
+                super::run_and_exit(event_loop, app)?;
+                unreachable!("the process ends with the run");
+            }
+            _ => panic!("unknown child case {child:?}"),
         }
-
-        let mut app = EframeWinitApplication::new(WinitAppWrapper::new(failing, true));
-        event_loop.run_app(&mut app)?;
-        let error = app.take_error();
-        assert!(
-            matches!(&error, Some(crate::Error::UnsupportedConfiguration(reason)) if reason == "no renderer"),
-            "{error:?}"
-        );
-
-        let child = std::process::Command::new(std::env::current_exe().expect("this test's path"))
-            .args([
-                "--exact",
-                "native::run::tests::a_failed_start_ends_the_event_loop_with_its_error",
-                "--ignored",
-            ])
-            .env(CHILD, "1")
-            .status()
-            .expect("the child process starts");
-        // A failed test exits with 101.
-        assert_eq!(child.code(), Some(1));
-        Ok(())
+        #[expect(clippy::exit)]
+        std::process::exit(ERROR_CHECKED);
     }
 
     #[test]
