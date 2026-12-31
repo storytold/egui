@@ -105,6 +105,15 @@ pub trait LineBreaker: Send + Sync {
     ///
     /// The breaks may come in any order. A break that isn't on a char boundary is ignored.
     fn line_breaks(&self, text: &str, language: Option<&str>, out: &mut Vec<LineBreak>);
+
+    /// Names the rules, with their version and that of any language data, for code that keeps the
+    /// sizes of laid out text: two breakers with one name give the same breaks,
+    /// also in different runs of the program.
+    ///
+    /// `None` (the default) if the breaker cannot tell.
+    fn name(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// The default [`LineBreaker`]: a few rules that work for most European languages and
@@ -123,6 +132,10 @@ pub trait LineBreaker: Send + Sync {
 pub struct SimpleLineBreaker;
 
 impl LineBreaker for SimpleLineBreaker {
+    fn name(&self) -> Option<&str> {
+        Some("epaint::SimpleLineBreaker 1")
+    }
+
     fn line_breaks(&self, text: &str, _language: Option<&str>, out: &mut Vec<LineBreak>) {
         const NON_BREAKING_SPACE: char = '\u{A0}';
         let mut chars = text.char_indices().peekable();

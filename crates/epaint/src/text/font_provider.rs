@@ -3,14 +3,14 @@ use alloc::sync::Arc;
 use crate::text::{
     FontFamily, FontInsert, FontPriority, InsertFontFamily,
     face_store::{FaceStore, FontFaceKey},
-    unicode::is_combining_mark,
 };
 
 /// Input to a [`FontProvider`].
 pub struct FallbackRequest<'a> {
-    /// A grapheme cluster that no installed font can render.
+    /// A grapheme cluster that no configured font can render.
     ///
-    /// The returned font must have a glyph for its first character.
+    /// The returned font must have a glyph for its first character, which can be a combining mark
+    /// that follows no letter.
     pub cluster: &'a str,
 
     /// The requested font family.
@@ -25,8 +25,10 @@ pub struct FallbackRequest<'a> {
 /// * *Configured* fonts are known up front, and form the head of every family's fallback chain.
 ///   [`FontDefinitions`](crate::text::FontDefinitions) is itself such a provider,
 ///   and is always the first one asked.
-/// * *Discovered* fonts are found on demand for a character no installed font has,
-///   e.g. among the system fonts. They are appended to the family's fallback chain.
+/// * *Discovered* fonts are found on demand for a grapheme cluster no configured font has,
+///   e.g. among the system fonts. Each draws just the clusters it was found for:
+///   the providers are asked for every other cluster too, also if a font found before has it.
+///   So how a text looks does not depend on the texts that were shown before it.
 ///
 /// A provider can do either or both. Providers are asked in order, and the first answer wins.
 ///
@@ -44,15 +46,26 @@ pub trait FontProvider: Send + Sync {
     }
 
     /// Find a font with a glyph for the first character of `request.cluster`,
-    /// after every installed font of the family missed.
+    /// after every configured font of the family missed.
     ///
-    /// Called at most once per (family, character), also when returning `None`.
+    /// Called once per (family, cluster), also when returning `None`:
+    /// the answer is remembered, unless very many clusters came after it.
+    /// It must depend on the request only, not on the requests before it.
     ///
-    /// The font is appended to the fallback chain of `request.family`
-    /// and of the families in [`FontInsert::families`].
-    /// The [`FontPriority`] is ignored: discovered fonts always come after the configured ones.
+    /// A font is installed once per [`FontInsert::name`]: use another name for other data.
+    /// Its [`FontInsert::families`] and their [`FontPriority`] do not matter:
+    /// the font is for this cluster in `request.family`.
     fn font_for(&self, request: &FallbackRequest<'_>) -> Option<FontInsert> {
         let _ = request;
+        None
+    }
+
+    /// A number that stands for every answer of this provider, for code that keeps the sizes of
+    /// laid out text: two providers with one number give the same fonts for the same requests,
+    /// also in different runs of the program.
+    ///
+    /// `None` (the default) if the provider cannot tell, or not yet.
+    fn fingerprint(&self) -> Option<u64> {
         None
     }
 }
@@ -64,6 +77,15 @@ where
     fn font_for(&self, request: &FallbackRequest<'_>) -> Option<FontInsert> {
         self(request)
     }
+}
+
+/// A face a provider found for a cluster.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FoundFace {
+    pub key: FontFaceKey,
+
+    /// The place of the provider in [`FontProviders::added`].
+    pub provider: usize,
 }
 
 /// The installed [`FontProvider`]s, in the order they are asked.
@@ -90,6 +112,11 @@ impl FontProviders {
         &self.discovered
     }
 
+    /// The providers but for the configured [`FontDefinitions`](crate::text::FontDefinitions).
+    pub fn added(&self) -> &[Arc<dyn FontProvider>] {
+        self.providers.get(1..).unwrap_or_default()
+    }
+
     /// The fonts every provider wants installed for `family` up front, in priority order.
     pub fn fonts_for_family(&self, family: &FontFamily) -> Vec<FontInsert> {
         self.providers
@@ -101,21 +128,22 @@ impl FontProviders {
     /// Ask the providers for a font with a glyph for the first char of `cluster`,
     /// and install it into `faces`.
     ///
-    /// The caller caches the result, so each provider is asked at most once per (family, char).
+    /// The caller caches the result, so each provider is asked once per (family, cluster).
     pub fn discover(
         &mut self,
         faces: &mut FaceStore,
         family: &FontFamily,
         cluster: &str,
-    ) -> Option<FontFaceKey> {
+    ) -> Option<FoundFace> {
         let base_char = cluster.chars().next()?;
-        if base_char.is_control() || is_combining_mark(base_char) {
+        if base_char.is_control() {
             return None;
         }
 
         let request = FallbackRequest { cluster, family };
 
-        for provider in &self.providers {
+        // The configured definitions, which come first, find nothing on demand.
+        for (provider_index, provider) in self.providers.iter().skip(1).enumerate() {
             let Some(mut insert) = provider.font_for(&request) else {
                 continue;
             };
@@ -140,14 +168,26 @@ impl FontProviders {
                 continue;
             }
 
-            if !insert.families.iter().any(|f| f.family == *family) {
-                insert.families.push(InsertFontFamily {
-                    family: family.clone(),
-                    priority: FontPriority::Lowest,
-                });
+            let known = self.discovered.iter_mut().find(|i| i.name == insert.name);
+            let families = match &known {
+                Some(known) => &known.families,
+                None => &insert.families,
+            };
+            let missing = !families.iter().any(|f| f.family == *family);
+            let this_family = missing.then(|| InsertFontFamily {
+                family: family.clone(),
+                priority: FontPriority::Lowest,
+            });
+            if let Some(known) = known {
+                known.families.extend(this_family);
+            } else {
+                insert.families.extend(this_family);
+                self.discovered.push(insert);
             }
-            self.discovered.push(insert);
-            return Some(key);
+            return Some(FoundFace {
+                key,
+                provider: provider_index,
+            });
         }
 
         None
@@ -295,14 +335,113 @@ mod tests {
     }
 
     #[test]
-    fn provider_is_not_asked_for_control_chars_and_combining_marks() {
+    fn provider_is_asked_for_lone_combining_marks_but_not_for_control_chars() {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let mut fonts = fonts_with(recording_provider(&requests, true), None);
         let font_id = FontId::proportional(14.0);
 
         fonts.has_glyph(&font_id, '\n');
-        fonts.has_glyph(&font_id, '\u{1AB0}'); // COMBINING DOUBLED CIRCUMFLEX ACCENT
         assert!(requests.lock().is_empty());
+
+        let mark = '\u{1AB0}'; // COMBINING DOUBLED CIRCUMFLEX ACCENT
+        fonts.has_glyph(&font_id, mark);
+        assert_eq!(
+            *requests.lock(),
+            vec![(FontFamily::Proportional, mark.to_string())]
+        );
+    }
+
+    /// Another letter that is in `Ubuntu-Light`, but not in `Hack`.
+    const SMALL_HOOK: char = 'Ɓ';
+
+    /// The provider knows a big font for one letter and a small one for the other, and each font has both letters.
+    #[test]
+    fn font_of_a_cluster_does_not_depend_on_what_was_laid_out_before() {
+        let two_fonts = |request: &FallbackRequest<'_>| {
+            let (name, scale) = if request.cluster.starts_with(SCHWA) {
+                ("small", 1.0)
+            } else {
+                ("big", 2.0)
+            };
+            let data = FontData::from_static(UBUNTU_LIGHT).tweak(crate::text::FontTweak {
+                scale,
+                ..Default::default()
+            });
+            Some(FontInsert::new(name, data, vec![]))
+        };
+        let laid_out = |texts: &[&str]| {
+            let mut fonts = fonts_with(Arc::new(two_fonts), None);
+            let mut sizes: Vec<_> = texts
+                .iter()
+                .map(|text| {
+                    let galley = fonts.with_pixels_per_point(1.0).layout_no_wrap(
+                        (*text).to_owned(),
+                        FontId::proportional(14.0),
+                        Color32::WHITE,
+                    );
+                    ((*text).to_owned(), galley.size())
+                })
+                .collect();
+            sizes.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let mut view = fonts.with_pixels_per_point(1.0);
+            let family = FontFamily::Proportional;
+            let mut faces = Vec::new();
+            for c in [SCHWA, SMALL_HOOK, 'a', HANGUL] {
+                let face = view.face_of_cluster(&family, &c.to_string());
+                faces.push(face.map(|face| (face.name.to_owned(), face.found_by)));
+            }
+            (sizes, faces)
+        };
+
+        let (sizes, faces) = laid_out(&["Ə", "Ɓ", "aƏƁ", "Ɓ\u{301}"]);
+        assert_eq!(
+            faces,
+            [
+                Some(("small".to_owned(), Some(0))),
+                Some(("big".to_owned(), Some(0))),
+                Some(("Hack".to_owned(), None)),
+                None
+            ]
+        );
+        for order in [
+            ["Ɓ", "Ə", "Ɓ\u{301}", "aƏƁ"],
+            ["Ɓ\u{301}", "aƏƁ", "Ə", "Ɓ"],
+            ["aƏƁ", "Ɓ", "Ɓ\u{301}", "Ə"],
+        ] {
+            assert_eq!(
+                laid_out(&order),
+                (sizes.clone(), faces.clone()),
+                "{order:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn font_found_for_many_clusters_is_listed_once() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut fonts = fonts_with(recording_provider(&requests, true), None);
+
+        assert!(fonts.has_glyph(&FontId::proportional(14.0), SCHWA));
+        assert!(fonts.has_glyph(&FontId::proportional(14.0), SMALL_HOOK));
+        assert!(fonts.has_glyph(&FontId::monospace(14.0), SCHWA));
+        assert_eq!(requests.lock().len(), 3);
+
+        let families: Vec<_> = fonts
+            .discovered_fonts()
+            .iter()
+            .map(|insert| {
+                insert
+                    .families
+                    .iter()
+                    .map(|f| f.family.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            families,
+            [[FontFamily::Proportional, FontFamily::Monospace]]
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@ use alloc::collections::BTreeMap;
 use crate::text::{
     FontFamily,
     face_store::{FaceStore, FontFaceKey},
-    font_provider::FontProviders,
+    font_provider::{FontProviders, FoundFace},
 };
 
 /// Index of a [`Family`] in `FontsImpl`.
@@ -12,25 +12,40 @@ use crate::text::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FamilyKey(pub(crate) usize);
 
+/// The most clusters a [`Family`] remembers the provider's answer for.
+///
+/// Only a bound on the memory: a cluster that was forgotten gets the same answer again.
+const MAX_FOUND_CLUSTERS: usize = 1 << 16;
+
 /// The fallback chain of one [`FontFamily`], and the caches for resolving chars against it.
 ///
-/// This is the only place that decides which face renders a given char:
+/// This is the only place that decides which face renders a given grapheme cluster:
 /// first the fonts the [`FontProviders`] install up front (the configured fonts),
-/// then fonts they discover on demand, then the `.notdef` glyph ("tofu") of the primary face.
+/// then the font they find for this very cluster, then the `.notdef` glyph ("tofu") of the primary face.
+///
+/// A font found for one cluster is never used for another one because it is there already:
+/// the choice depends on the cluster and the configuration only,
+/// so text is laid out the same whatever was laid out before it.
 #[derive(Debug)]
 pub(crate) struct Family {
     name: FontFamily,
 
-    /// Faces in priority order: the primary first, then the fallbacks.
-    ///
-    /// Configured fonts first, then any discovered by the [`FontProviders`].
+    /// The configured faces in priority order: the primary first, then the fallbacks.
     chain: Vec<FontFaceKey>,
 
-    /// Cache: `char → which face in the fallback chain owns this char`.
+    /// The faces the [`FontProviders`] have found for clusters, in the order they were found.
+    ///
+    /// Only for listing them: see [`Self::found`] for what each one draws.
+    found_faces: Vec<FontFaceKey>,
+
+    /// Cache: `char → which face in the configured chain owns this char`, `None` if none does.
     ///
     /// Location-independent (fallback choice depends only on charmap support,
     /// not on variation coordinates).
-    face_cache: ahash::HashMap<char, FontFaceKey>,
+    face_cache: ahash::HashMap<char, Option<FontFaceKey>>,
+
+    /// Cache: what the providers found for a cluster whose first char no configured face has.
+    found: ahash::HashMap<Box<str>, Option<FoundFace>>,
 
     /// Lazily calculated: every supported char, and the names of the faces that have it.
     characters: Option<BTreeMap<char, Vec<String>>>,
@@ -68,7 +83,9 @@ impl Family {
         Self {
             name: name.clone(),
             chain,
+            found_faces: Vec::new(),
             face_cache: Default::default(),
+            found: Default::default(),
             characters: None,
         }
     }
@@ -84,10 +101,10 @@ impl Family {
         self.chain.first().copied()
     }
 
-    /// Find which face in the fallback chain owns `c`.
+    /// Find which face draws `c`.
     ///
     /// Location-independent: fallback choice depends only on charmap support.
-    /// Asks the [`FontProviders`] when no face has `c`,
+    /// Asks the [`FontProviders`] when no configured face has `c`,
     /// and falls back to the primary face (whose `.notdef` glyph we then render)
     /// when they have no font for it either.
     #[inline]
@@ -111,38 +128,39 @@ impl Family {
         providers: &mut FontProviders,
         cluster: &str,
     ) -> FontFaceKey {
-        let Some(base_char) = cluster.chars().next() else {
-            return self.notdef_face();
-        };
-        if let Some(font_key) = self.face_cache.get(&base_char) {
-            return *font_key;
-        }
-        self.resolve_slow(faces, providers, cluster, base_char)
+        self.find_cluster(faces, providers, cluster)
+            .map_or_else(|| self.notdef_face(), |(font_key, _)| font_key)
     }
 
-    #[cold]
-    fn resolve_slow(
+    /// The face that has the first char of `cluster`,
+    /// and the index of the provider that found it, or `None` for a configured face.
+    ///
+    /// Returns `None` if no font has the char, so we will render the `.notdef` glyph ("tofu").
+    #[inline]
+    pub fn find_cluster(
         &mut self,
         faces: &mut FaceStore,
         providers: &mut FontProviders,
         cluster: &str,
-        c: char,
-    ) -> FontFaceKey {
-        let font_key = self
-            // All the installed fonts, i.e. the configured ones
-            // and then the ones we have already discovered…
-            .find_face_for_char(c, faces)
-            // …and if none of them has the char, ask the providers for a new font:
-            .or_else(|| self.discover(faces, providers, cluster))
-            // No font has the char, so we will render the `.notdef` glyph ("tofu"):
-            .unwrap_or_else(|| {
-                log::debug!(
-                    "No font for {c:?} (U+{:04X}) in {:?}: rendering the tofu glyph instead",
-                    c as u32,
-                    self.name
-                );
-                self.notdef_face()
-            });
+    ) -> Option<(FontFaceKey, Option<usize>)> {
+        let base_char = cluster.chars().next()?;
+        let configured = match self.face_cache.get(&base_char) {
+            Some(cached) => *cached,
+            None => self.find_configured(faces, base_char),
+        };
+        if let Some(font_key) = configured {
+            return Some((font_key, None));
+        }
+        let found = match self.found.get(cluster) {
+            Some(cached) => *cached,
+            None => self.discover(faces, providers, cluster),
+        };
+        found.map(|FoundFace { key, provider }| (key, Some(provider)))
+    }
+
+    #[cold]
+    fn find_configured(&mut self, faces: &mut FaceStore, c: char) -> Option<FontFaceKey> {
+        let font_key = Self::find_face_for_char_in(&self.chain, c, faces);
         self.face_cache.insert(c, font_key);
         font_key
     }
@@ -153,24 +171,31 @@ impl Family {
         self.primary().unwrap_or(FontFaceKey::INVALID)
     }
 
-    /// Ask the providers for a new font with the first char of `cluster`, and append it to the chain.
+    /// Ask the providers for a font for `cluster`, and remember the answer.
+    #[cold]
     fn discover(
         &mut self,
         faces: &mut FaceStore,
         providers: &mut FontProviders,
         cluster: &str,
-    ) -> Option<FontFaceKey> {
-        let key = providers.discover(faces, &self.name, cluster)?;
-        if !self.chain.contains(&key) {
-            self.chain.push(key);
-            self.characters = None;
+    ) -> Option<FoundFace> {
+        let found = providers.discover(faces, &self.name, cluster);
+        if let Some(FoundFace { key, .. }) = found {
+            if !self.chain.contains(&key) && !self.found_faces.contains(&key) {
+                self.found_faces.push(key);
+                self.characters = None;
+            }
+        } else {
+            log::debug!(
+                "No font for {cluster:?} in {:?}: rendering the tofu glyph instead",
+                self.name
+            );
         }
-        Some(key)
-    }
-
-    /// The first face in the whole chain whose charmap supports `c`.
-    fn find_face_for_char(&self, c: char, faces: &mut FaceStore) -> Option<FontFaceKey> {
-        Self::find_face_for_char_in(&self.chain, c, faces)
+        if self.found.len() >= MAX_FOUND_CLUSTERS {
+            self.found.clear();
+        }
+        self.found.insert(cluster.into(), found);
+        found
     }
 
     /// The first of `chain` whose charmap supports `c`.
@@ -188,10 +213,14 @@ impl Family {
         })
     }
 
-    /// The names of the faces in the fallback chain, in priority order.
+    /// The configured faces in priority order, then those found so far.
+    fn all_faces(&self) -> impl Iterator<Item = &FontFaceKey> {
+        core::iter::chain(&self.chain, &self.found_faces)
+    }
+
+    /// The names of the configured faces in priority order, then of those found so far.
     pub fn face_names(&self, faces: &FaceStore) -> Vec<String> {
-        self.chain
-            .iter()
+        self.all_faces()
             .filter_map(|key| faces.get(*key))
             .map(|face| face.name().to_owned())
             .collect()
@@ -199,9 +228,9 @@ impl Family {
 
     /// All supported characters, and in which faces they are available.
     pub fn characters(&mut self, faces: &FaceStore) -> &BTreeMap<char, Vec<String>> {
-        self.characters.get_or_insert_with(|| {
+        if self.characters.is_none() {
             let mut characters: BTreeMap<char, Vec<String>> = Default::default();
-            for key in &self.chain {
+            for key in self.all_faces() {
                 let Some(face) = faces.get(*key) else {
                     continue;
                 };
@@ -212,7 +241,8 @@ impl Family {
                         .push(face.name().to_owned());
                 }
             }
-            characters
-        })
+            self.characters = Some(characters);
+        }
+        self.characters.get_or_insert_default()
     }
 }

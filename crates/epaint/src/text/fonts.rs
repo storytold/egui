@@ -372,6 +372,17 @@ impl Fonts {
 
 // ----------------------------------------------------------------------------
 
+/// The face that draws a grapheme cluster. See [`FontsView::face_of_cluster`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClusterFace<'a> {
+    /// The name of the font.
+    pub name: &'a str,
+
+    /// The place in [`FontsView::font_providers`] of the provider that found the font for this cluster,
+    /// or `None` if it is one of the family's configured fonts.
+    pub found_by: Option<usize>,
+}
+
 /// The context's collection of fonts, with this context's `pixels_per_point`. This is what you use to do text layout.
 pub struct FontsView<'a> {
     fonts: &'a mut FontsImpl,
@@ -475,6 +486,34 @@ impl FontsView<'_> {
     /// These are not part of [`Self::definitions`].
     pub fn discovered_fonts(&self) -> &[FontInsert] {
         self.fonts.discovered_fonts()
+    }
+
+    /// The [`FontProvider`]s asked after [`Self::definitions`], in the order they are asked.
+    pub fn font_providers(&self) -> &[Arc<dyn FontProvider>] {
+        self.fonts.font_providers.added()
+    }
+
+    /// The [`GlyphRasterizer`]s, in the order they were added.
+    pub fn glyph_rasterizers(&self) -> &[GlyphRasterizer] {
+        &self.fonts.glyph_rasterizers
+    }
+
+    /// See [`Fonts::set_line_breaker`].
+    pub fn line_breaker(&self) -> &Arc<dyn LineBreaker> {
+        &self.fonts.line_breaker
+    }
+
+    /// The face that draws the grapheme cluster `cluster`,
+    /// or `None` if no font has its first character.
+    ///
+    /// This does not consult the [`GlyphRasterizer`]s.
+    pub fn face_of_cluster(
+        &mut self,
+        family: &FontFamily,
+        cluster: &str,
+    ) -> Option<ClusterFace<'_>> {
+        *self.used_since_begin_pass = true;
+        self.fonts.face_of_cluster(family, cluster)
     }
 
     /// Layout some text.
@@ -709,6 +748,18 @@ impl FontsImpl {
     #[inline]
     pub fn resolve_cluster_face(&mut self, family: FamilyKey, cluster: &str) -> FontFaceKey {
         self.families[family.0].resolve_cluster(&mut self.faces, &mut self.font_providers, cluster)
+    }
+
+    /// See [`FontsView::face_of_cluster`].
+    fn face_of_cluster(&mut self, family: &FontFamily, cluster: &str) -> Option<ClusterFace<'_>> {
+        let family = self.family_key(family);
+        let (key, found_by) = self.families[family.0].find_cluster(
+            &mut self.faces,
+            &mut self.font_providers,
+            cluster,
+        )?;
+        let name = self.faces.get(key)?.name();
+        Some(ClusterFace { name, found_by })
     }
 
     /// Resolve `c` to its (face, [`GlyphInfo`]) at the given face's location.
