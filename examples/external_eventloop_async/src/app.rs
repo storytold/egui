@@ -56,6 +56,9 @@ pub fn run() -> io::Result<()> {
                 EframePumpStatus::Continue(next) => control_flow = next,
                 EframePumpStatus::Exit(code) => {
                     log::info!("exit code: {code}");
+                    if let Some(err) = winit_app.take_error() {
+                        return Err(io::Error::other(err.to_string()));
+                    }
                     break;
                 }
             }
