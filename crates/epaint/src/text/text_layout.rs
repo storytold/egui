@@ -1879,7 +1879,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "default_fonts")]
     /// Each test rasterizer needs its own [`GlyphRasterizer::key`], or they would replace each other.
     fn unique_test_key() -> String {
         static COUNTER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -2189,6 +2188,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default_fonts")]
     // No bundled font has CJK glyphs, so the line breaks depend on
     // the width of the `.notdef` glyph of the primary font.
     fn test_cjk() {
@@ -2207,6 +2207,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default_fonts")]
     // No bundled font has CJK glyphs, so the line breaks depend on
     // the width of the `.notdef` glyph of the primary font.
     fn test_pre_cjk() {
@@ -2222,6 +2223,37 @@ mod tests {
             galley.rows.iter().map(|row| row.text()).collect::<Vec<_>>(),
             vec!["日本語とEnglishの混在した", "文章"]
         );
+    }
+
+    #[test]
+    fn mixed_cjk_and_latin_wraps_at_script_boundaries() {
+        // Every glyph is 10 pixels wide, so the line breaks do not depend on a font.
+        let rasterizer =
+            GlyphRasterizer::new(unique_test_key(), |_: &GlyphRasterizerRequest<'_>| {
+                Some(white_raster_glyph())
+            })
+            .with_priority(FontPriority::Highest);
+        let mut fonts = test_fonts().with_glyph_rasterizer(rasterizer);
+
+        for (max_width, expected) in [
+            // After a CJK character, and never inside of the Latin word:
+            (85.0, vec!["日本語と", "Englishの", "混在した文章"]),
+            // Between the Latin word and the CJK character after it:
+            (115.0, vec!["日本語とEnglish", "の混在した文章"]),
+            (135.0, vec!["日本語とEnglishの混", "在した文章"]),
+        ] {
+            let mut job = LayoutJob::single_section(
+                "日本語とEnglishの混在した文章".into(),
+                TextFormat::default(),
+            );
+            job.wrap.max_width = max_width;
+            let galley = layout(&mut fonts, 1.0, job.into());
+            assert_eq!(
+                galley.rows.iter().map(|row| row.text()).collect::<Vec<_>>(),
+                expected,
+                "max_width: {max_width}"
+            );
+        }
     }
 
     #[test]
@@ -2335,6 +2367,20 @@ mod tests {
             )
             .row_height;
 
+        let job = LayoutJob::simple(
+            "Hi!".to_owned(),
+            font_id.clone(),
+            Color32::WHITE,
+            f32::INFINITY,
+        );
+        let text_width = layout(&mut fonts, pixels_per_point, job.into())
+            .size()
+            .x
+            .round();
+        assert!(text_width > 0.0, "Expected the text to have a width");
+        #[cfg(feature = "default_fonts")]
+        assert_eq!(text_width, 17.0, "Unexpected width of the bundled font");
+
         let job = LayoutJob::simple("Hi!\n".to_owned(), font_id, Color32::WHITE, f32::INFINITY);
 
         let galley = layout(&mut fonts, pixels_per_point, job.into());
@@ -2347,12 +2393,12 @@ mod tests {
         );
         assert_eq!(
             galley.size().round(),
-            Vec2::new(17.0, font_height.round() * 2.0),
+            Vec2::new(text_width, font_height.round() * 2.0),
             "Unexpected galley size"
         );
         assert_eq!(
             galley.intrinsic_size().round(),
-            Vec2::new(17.0, font_height.round() * 2.0),
+            Vec2::new(text_width, font_height.round() * 2.0),
             "Unexpected intrinsic size"
         );
     }
@@ -2555,6 +2601,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default_fonts")] // Needs a font with a GPOS table
     fn test_gpos_kerning() {
         // GPOS kerning: pairs like "AV", "VA", "AT" should be tighter than
         // the sum of individual character widths. Without text shaping, egui
@@ -2698,6 +2745,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "default_fonts")]
     fn measure_text(
         fonts: &mut FontsImpl,
         text: &str,
