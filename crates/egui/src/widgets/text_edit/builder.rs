@@ -1958,13 +1958,18 @@ fn check_for_mac_control_key_press(
     }
 }
 
+/// Whether the grapheme `cluster` is a line break; `\r\n` is a single one.
+fn is_line_break(cluster: &str) -> bool {
+    matches!(cluster, "\n" | "\r\n" | "\r")
+}
+
 /// Swaps the characters before and after `cursor` and moves past them; at the end of a line,
 /// swaps the two before it. Does nothing at the start of a line or of the text.
 fn transpose_characters(text: &mut dyn TextBuffer, cursor: CCursor) -> Option<CCursor> {
     let s = text.as_str();
     let at = cursor.index;
-    let len = CharIndex(s.chars().count());
-    let at_line_end = at == len || text.char_range(at..at.saturating_add(1)) == "\n";
+    let next = epaint::text::grapheme::next_boundary(s, at);
+    let at_line_end = at == next || is_line_break(text.char_range(at..next));
     let mid = if at_line_end {
         epaint::text::grapheme::previous_boundary(s, at)
     } else {
@@ -1977,7 +1982,7 @@ fn transpose_characters(text: &mut dyn TextBuffer, cursor: CCursor) -> Option<CC
     }
     let first = text.char_range(start..mid).to_owned();
     let second = text.char_range(mid..end).to_owned();
-    if first == "\n" || second == "\n" {
+    if is_line_break(&first) || is_line_break(&second) {
         return None;
     }
     text.delete_char_range(start..end);

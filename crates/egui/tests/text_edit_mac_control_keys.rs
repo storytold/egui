@@ -101,9 +101,21 @@ fn ctrl_t_swaps_the_characters_around_the_caret() {
     field.ctrl(Key::T);
     assert_eq!(field.text, "Porto", "at the end, the last two swap");
 
-    let mut field = Field::new(OperatingSystem::Mac, "ab\ncd", true, 3);
-    field.ctrl(Key::T);
-    assert_eq!(field.text, "ab\ncd", "nothing at the start of a line");
+    for line_break in ["\n", "\r\n"] {
+        let text = format!("ab{line_break}cd");
+        let line_start = text.chars().count() - 2;
+        let mut field = Field::new(OperatingSystem::Mac, &text, true, line_start);
+        field.ctrl(Key::T);
+        assert_eq!(field.text, text, "nothing at the start of a line");
+
+        field.select(2, 2);
+        field.ctrl(Key::T);
+        assert_eq!(
+            field.text,
+            format!("ba{line_break}cd"),
+            "at the end of a line, the last two swap"
+        );
+    }
 }
 
 #[test]
