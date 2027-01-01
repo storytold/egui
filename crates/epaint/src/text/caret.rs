@@ -421,36 +421,40 @@ impl Galley {
             // their own grapheme stop. If that stop maps back to the same shaping
             // cluster edge, keep walking in visual order instead of moving the
             // drawn caret against the arrow direction.
+            let mut found_forward_stop = true;
             while (rightward && next_x < current_x) || (!rightward && next_x > current_x) {
                 let Some(next_target) = (if rightward {
                     (target < clusters.len()).then_some(target + 1)
                 } else {
                     target.checked_sub(1)
                 }) else {
-                    return *cursor;
+                    found_forward_stop = false;
+                    break;
                 };
                 target = next_target;
                 next_caret = caret_at_stop(&clusters, target, rightward);
                 next_x = self.rows[row]
                     .x_offset_with_affinity(CharIndex(next_caret.column), next_caret.downstream);
             }
-            let caret = next_caret;
-            let end_of_row = if self.rows[row].rtl_paragraph {
-                0
-            } else {
-                clusters.len()
-            };
-            if target == end_of_row
-                && caret.column == self.rows[row].glyphs.len()
-                && self.wraps(row)
-            {
-                // The end of a wrapped row is the start of the next row; show it there.
-                return CCursor {
-                    index: CharIndex(self.row_start(row) + caret.column),
-                    prefer_next_row: true,
+            if found_forward_stop {
+                let caret = next_caret;
+                let end_of_row = if self.rows[row].rtl_paragraph {
+                    0
+                } else {
+                    clusters.len()
                 };
+                if target == end_of_row
+                    && caret.column == self.rows[row].glyphs.len()
+                    && self.wraps(row)
+                {
+                    // The end of a wrapped row is the start of the next row; show it there.
+                    return CCursor {
+                        index: CharIndex(self.row_start(row) + caret.column),
+                        prefer_next_row: true,
+                    };
+                }
+                return self.cursor_from_row_caret(row, caret);
             }
-            return self.cursor_from_row_caret(row, caret);
         }
 
         let next_row = if forward {
@@ -1031,6 +1035,34 @@ mod tests {
                     glyph.bidi_level
                 ))
                 .collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "default_fonts")]
+    fn visual_right_crosses_row_after_rtl_ligature_and_pdf() {
+        let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
+        let galley = fonts
+            .with_pixels_per_point(1.0)
+            .layout_job(LayoutJob::simple(
+                "a\u{202e}ff\u{202c}\nb".to_owned(),
+                FontId::proportional(24.0),
+                Color32::WHITE,
+                f32::INFINITY,
+            ));
+        let from = CCursor {
+            index: CharIndex(3),
+            prefer_next_row: true,
+        };
+        let cursors = presses(&galley, from, |cursor| galley.cursor_right_visually(cursor));
+        assert_eq!(
+            cursors.get(1).map(|cursor| cursor.index),
+            Some(CharIndex(6))
+        );
+        assert_eq!(
+            cursors.last().map(|cursor| cursor.index),
+            Some(CharIndex(7)),
+            "Right should cross the hard break and reach the end of the next row: {cursors:?}"
         );
     }
 
