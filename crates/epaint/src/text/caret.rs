@@ -176,7 +176,17 @@ impl Row {
         {
             let before = &self.glyphs[c - 1];
             return if before.is_rtl() {
-                self.rtl_end_x(c - 1)
+                // This boundary sticks to the preceding grapheme. Keep that legacy
+                // contract for rows without a trustworthy shaping-cluster map.
+                let has_cluster_map = self.cluster_starts.as_deref().is_some_and(|starts| {
+                    starts.len() == self.glyphs.len() && starts.first().copied() == Some(true)
+                });
+                if has_cluster_map {
+                    self.rtl_end_x(c - 1)
+                } else {
+                    let grapheme_start = grapheme::previous_boundary(&self.text(), column).0;
+                    self.glyphs.get(grapheme_start).unwrap_or(before).pos.x
+                }
             } else {
                 self.glyphs[grapheme::previous_boundary(&self.text(), column).0].max_x()
             };
@@ -190,7 +200,20 @@ impl Row {
             .rev()
             .find(|&index| !is_bidi_control(self.glyphs[index].chr))?;
         if self.glyphs[index].is_rtl() {
-            return Some(self.rtl_end_x(index));
+            let has_cluster_map = self.cluster_starts.as_deref().is_some_and(|starts| {
+                starts.len() == self.glyphs.len() && starts.first().copied() == Some(true)
+            });
+            if has_cluster_map {
+                return Some(self.rtl_end_x(index));
+            }
+            let grapheme_start = grapheme::previous_boundary(&self.text(), CharIndex(index + 1)).0;
+            return Some(
+                self.glyphs
+                    .get(grapheme_start)
+                    .unwrap_or(&self.glyphs[index])
+                    .pos
+                    .x,
+            );
         }
 
         let cluster_start = self
@@ -815,6 +838,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "default_fonts")]
     fn separate_zero_width_same_level_keeps_its_shaping_cluster_anchor() {
         for text in ["ب\u{200b}", "ב\u{200b}"] {
             let galley = auto(text);

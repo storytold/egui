@@ -3609,6 +3609,146 @@ mod tests {
     }
 
     #[test]
+    fn rtl_cluster_end_caret_uses_visual_left_edge_of_all_advancing_glyphs() {
+        let galley = layout_without_fonts("ab", MissingGlyphPolicy::Tofu);
+        let mut row = (*galley.rows[0].row).clone();
+        row.glyphs[0].bidi_level = 1;
+        row.glyphs[0].pos.x = 6.0;
+        row.glyphs[0].advance_width = 4.0;
+        row.glyphs[1].bidi_level = 1;
+        row.glyphs[1].pos.x = 0.0;
+        row.glyphs[1].advance_width = 6.0;
+        row.cluster_starts = Some(vec![true, false]);
+        row.visual_order = vec![1, 0];
+
+        assert_eq!(
+            row.x_ranges(CharIndex(0)..CharIndex(1)).as_slice(),
+            [Rangef::new(6.0, 10.0)]
+        );
+        assert_eq!(
+            row.x_ranges(CharIndex(1)..CharIndex(2)).as_slice(),
+            [Rangef::new(0.0, 6.0)]
+        );
+        assert_eq!(
+            row.x_ranges(CharIndex(0)..CharIndex(2)).as_slice(),
+            [Rangef::new(0.0, 10.0)]
+        );
+        assert_eq!(row.x_offset(CharIndex(2)), 0.0);
+    }
+
+    #[test]
+    fn rtl_cluster_end_caret_ignores_zero_width_mark_position() {
+        let galley = layout_without_fonts("ab", MissingGlyphPolicy::Tofu);
+        let mut row = (*galley.rows[0].row).clone();
+        row.glyphs[0].bidi_level = 1;
+        row.glyphs[0].pos.x = 0.0;
+        row.glyphs[0].advance_width = 10.0;
+        row.glyphs[1].bidi_level = 1;
+        row.glyphs[1].pos.x = -4.0;
+        row.glyphs[1].advance_width = 0.0;
+        row.cluster_starts = Some(vec![true, false]);
+        row.visual_order = vec![1, 0];
+
+        assert_eq!(
+            row.x_ranges(CharIndex(0)..CharIndex(2)).as_slice(),
+            [Rangef::new(0.0, 10.0)]
+        );
+        assert_eq!(row.x_offset(CharIndex(2)), 0.0);
+    }
+
+    #[test]
+    fn rtl_upstream_affinity_uses_grapheme_for_legacy_rows() {
+        for metadata in [None, Some(vec![]), Some(vec![true]), Some(vec![false; 3])] {
+            let galley = layout_without_fonts("ב\u{05b0}a", MissingGlyphPolicy::Tofu);
+            let mut row = (*galley.rows[0].row).clone();
+            row.glyphs[0].bidi_level = 1;
+            row.glyphs[0].pos.x = 0.0;
+            row.glyphs[0].advance_width = 10.0;
+            row.glyphs[1].bidi_level = 1;
+            row.glyphs[1].pos.x = 10.0;
+            row.glyphs[1].advance_width = 0.0;
+            row.glyphs[2].bidi_level = 0;
+            row.glyphs[2].pos.x = 20.0;
+            row.glyphs[2].advance_width = 5.0;
+            row.cluster_starts = metadata;
+
+            assert_eq!(row.x_offset_with_affinity(CharIndex(2), false), 0.0);
+            assert_eq!(row.x_offset_with_affinity(CharIndex(2), true), 20.0);
+        }
+    }
+
+    #[test]
+    fn rtl_cluster_before_bidi_control_uses_advance_edge() {
+        let galley = layout_without_fonts("ב\u{05b0}\u{202c}a", MissingGlyphPolicy::Tofu);
+        let mut row = (*galley.rows[0].row).clone();
+        row.glyphs[0].bidi_level = 1;
+        row.glyphs[0].pos.x = 0.0;
+        row.glyphs[0].advance_width = 10.0;
+        row.glyphs[1].bidi_level = 1;
+        row.glyphs[1].pos.x = -4.0;
+        row.glyphs[1].advance_width = 0.0;
+        row.glyphs[2].pos.x = 10.0;
+        row.glyphs[3].bidi_level = 0;
+        row.glyphs[3].pos.x = 20.0;
+        row.glyphs[3].advance_width = 5.0;
+        row.cluster_starts = Some(vec![true, false, true, true]);
+
+        assert_eq!(row.x_offset_with_affinity(CharIndex(2), false), 0.0);
+    }
+
+    #[test]
+    fn rtl_cluster_before_bidi_control_uses_grapheme_for_legacy_row() {
+        for metadata in [None, Some(vec![]), Some(vec![false; 4])] {
+            let galley = layout_without_fonts("ב\u{05b0}\u{202c}a", MissingGlyphPolicy::Tofu);
+            let mut row = (*galley.rows[0].row).clone();
+            row.glyphs[0].bidi_level = 1;
+            row.glyphs[0].pos.x = 0.0;
+            row.glyphs[0].advance_width = 10.0;
+            row.glyphs[1].bidi_level = 1;
+            row.glyphs[1].pos.x = 10.0;
+            row.glyphs[1].advance_width = 0.0;
+            row.glyphs[2].pos.x = 10.0;
+            row.glyphs[3].bidi_level = 0;
+            row.glyphs[3].pos.x = 20.0;
+            row.glyphs[3].advance_width = 5.0;
+            row.cluster_starts = metadata;
+
+            assert_eq!(row.x_offset_with_affinity(CharIndex(2), false), 0.0);
+        }
+    }
+
+    #[test]
+    fn rtl_all_zero_width_cluster_uses_requested_glyph_anchor() {
+        let galley = layout_without_fonts("ab", MissingGlyphPolicy::Tofu);
+        let mut row = (*galley.rows[0].row).clone();
+        row.glyphs[0].bidi_level = 1;
+        row.glyphs[0].pos.x = 10.0;
+        row.glyphs[0].advance_width = 0.0;
+        row.glyphs[1].bidi_level = 1;
+        row.glyphs[1].pos.x = 7.0;
+        row.glyphs[1].advance_width = 0.0;
+        row.cluster_starts = Some(vec![true, false]);
+
+        assert!(row.x_ranges(CharIndex(0)..CharIndex(2)).is_empty());
+        assert_eq!(row.x_offset(CharIndex(2)), 7.0);
+    }
+
+    #[test]
+    fn rtl_row_without_cluster_metadata_keeps_legacy_end_caret() {
+        let galley = layout_without_fonts("ab", MissingGlyphPolicy::Tofu);
+        let mut row = (*galley.rows[0].row).clone();
+        row.glyphs[0].bidi_level = 1;
+        row.glyphs[0].pos.x = 20.0;
+        row.glyphs[0].advance_width = 3.0;
+        row.glyphs[1].bidi_level = 1;
+        row.glyphs[1].pos.x = 7.0;
+        row.glyphs[1].advance_width = 0.0;
+        row.cluster_starts = None;
+
+        assert_eq!(row.x_offset(CharIndex(2)), 7.0);
+    }
+
+    #[test]
     #[cfg(feature = "default_fonts")]
     fn shaped_rtl_ligature_places_upstream_caret_at_its_left_edge() {
         let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());

@@ -1223,31 +1223,35 @@ impl Row {
         }
     }
 
-    /// The left edge of the shaping cluster containing the specified glyph.
+    /// The left edge of the advancing glyphs in the shaping cluster containing the specified glyph.
     pub(super) fn rtl_end_x(&self, glyph_index: usize) -> f32 {
         let Some(glyph) = self.glyphs.get(glyph_index) else {
             return self.size.x;
         };
 
-        let cluster_start = match self.cluster_starts.as_deref() {
-            Some(starts) if starts.len() == self.glyphs.len() => starts[..=glyph_index]
-                .iter()
-                .rposition(|&is_start| is_start)
-                .unwrap_or(glyph_index),
+        let Some(starts) = self.cluster_starts.as_deref().filter(|starts| {
+            starts.len() == self.glyphs.len() && starts.first().copied() == Some(true)
+        }) else {
             // Older serialized rows have no cluster map. Preserve their previous behavior.
-            _ => (0..=glyph_index)
-                .rev()
-                .take_while(|&index| self.glyphs[index].bidi_level == glyph.bidi_level)
-                .find(|&index| self.glyphs[index].advance_width > 0.0)
-                .unwrap_or(glyph_index),
+            return glyph.pos.x;
+        };
+        let Some(cluster_start) = starts[..=glyph_index]
+            .iter()
+            .rposition(|&is_start| is_start)
+        else {
+            // A malformed map with no initial boundary cannot identify this cluster.
+            return glyph.pos.x;
         };
 
-        self.glyphs[cluster_start..=glyph_index]
+        let mut advancing_left = self.glyphs[cluster_start..=glyph_index]
             .iter()
-            .find(|glyph| glyph.advance_width > 0.0)
-            .unwrap_or(glyph)
-            .pos
-            .x
+            .filter(|glyph| glyph.advance_width > 0.0)
+            .map(|glyph| glyph.pos.x)
+            .min_by(f32::total_cmp);
+
+        // A cluster without advancing glyphs has no advance edge. Retain the requested
+        // glyph's anchor, matching the old single-glyph and all-zero-width behavior.
+        advancing_left.take().unwrap_or(glyph.pos.x)
     }
 
     /// The x ranges covered by the chars in `chars`, from left to right, in row-relative coordinates.
