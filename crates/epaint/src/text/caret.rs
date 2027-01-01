@@ -163,10 +163,17 @@ impl Row {
         if 0 < c
             && c <= self.glyphs.len()
             && is_bidi_control(self.glyphs[c - 1].chr)
+            && self.glyphs[c - 1].chr != '\u{2069}'
             && !downstream
             && let Some(x) = self.previous_cluster_end_x(c - 1)
         {
             return x;
+        }
+        if 0 < c && c < self.glyphs.len() && self.glyphs[c - 1].chr == '\u{2069}' && !downstream {
+            // PDI closes the RTL isolate before the following LTR text. Keep its
+            // upstream stop at that following text's edge so visual navigation and
+            // caret drawing agree on the same column.
+            return self.x_offset(column);
         }
 
         if !downstream
@@ -216,12 +223,15 @@ impl Row {
             );
         }
 
+        let grapheme_start = grapheme::previous_boundary(&self.text(), CharIndex(index + 1)).0;
         let cluster_start = self
             .cluster_starts
             .as_deref()
-            .filter(|starts| starts.len() == self.glyphs.len())
+            .filter(|starts| {
+                starts.len() == self.glyphs.len() && starts.first().copied() == Some(true)
+            })
             .and_then(|starts| starts[..=index].iter().rposition(|&start| start))
-            .unwrap_or(index);
+            .unwrap_or(grapheme_start);
         Some(
             self.glyphs[cluster_start..=index]
                 .iter()
@@ -929,7 +939,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             row.cluster_starts
         );
-        assert_eq!(x(&galley, CCursor::new(4)), hebrew.pos.x);
+        let before_pdi = CCursor {
+            index: CharIndex(2),
+            prefer_next_row: true,
+        };
+        let after_pdi = galley.cursor_right_visually(&before_pdi);
+        assert_eq!(after_pdi.index, CharIndex(4));
+        assert!(x(&galley, after_pdi) >= x(&galley, before_pdi));
+        assert_eq!(x(&galley, after_pdi), digit.pos.x);
+        assert_eq!(x(&galley, CCursor::new(4)), digit.pos.x);
         assert_eq!(
             x(
                 &galley,
@@ -940,6 +958,32 @@ mod tests {
             ),
             digit.pos.x
         );
+    }
+
+    #[test]
+    fn legacy_ltr_grapheme_upstream_affinity_uses_advancing_glyph() {
+        let galley = auto("q\u{0301}\u{2067}ב\u{2069}1");
+        let original = &galley.rows[0];
+        let mut row = (*original.row).clone();
+        assert_eq!(row.glyphs.len(), 6);
+        row.glyphs[0].pos.x = 0.0;
+        row.glyphs[0].advance_width = 10.0;
+        row.glyphs[1].pos.x = 6.0;
+        row.glyphs[1].advance_width = 0.0;
+        row.glyphs[3].pos.x = 20.0;
+        row.cluster_starts = None;
+        assert_eq!(row.x_offset_with_affinity(CharIndex(3), false), 10.0);
+
+        for starts in [
+            Some(vec![]),
+            Some(vec![true]),
+            Some(vec![false; 6]),
+            Some(vec![false, true, false, false, false, false]),
+            Some(vec![true, false, true, true, true, true]),
+        ] {
+            row.cluster_starts = starts;
+            assert_eq!(row.x_offset_with_affinity(CharIndex(3), false), 10.0);
+        }
     }
 
     #[test]
