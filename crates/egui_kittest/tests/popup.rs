@@ -212,6 +212,29 @@ fn harness_builder<State>() -> egui_kittest::HarnessBuilder<State> {
         .with_step_dt(1.0 / 60.0)
 }
 
+#[test]
+fn context_menu_moves_on_second_right_click() {
+    let mut harness = harness_builder().build_ui(|ui| {
+        ui.allocate_response(ui.available_size(), Sense::click())
+            .context_menu(|ui| {
+                ui.label("Menu item");
+            });
+    });
+    harness.run();
+
+    let left = Pos2::new(50.0, 50.0);
+    let right = Pos2::new(250.0, 50.0);
+    slow_click(&mut harness, left, PointerButton::Secondary);
+    let first = harness.get_by_label("Menu item").rect();
+
+    slow_click(&mut harness, right, PointerButton::Secondary);
+    let second = harness.get_by_label("Menu item").rect();
+    assert!(second.left() > first.right());
+
+    slow_click(&mut harness, left, PointerButton::Primary);
+    assert!(harness.query_by_label("Menu item").is_none());
+}
+
 /// A popup opened on a pointer *press* should not close on the following *release*.
 ///
 /// See <https://github.com/emilk/egui/pull/7624>
