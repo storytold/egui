@@ -35,3 +35,4 @@ unicode-script.workspace = true
 
 [dev-dependencies]
 egui.workspace = true
+epaint_default_fonts.workspace = true

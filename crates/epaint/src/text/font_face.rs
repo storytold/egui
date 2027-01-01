@@ -13,13 +13,49 @@ use vello_cpu::{color, kurbo};
 use crate::{
     ColorImage, TextOptions,
     text::{
-        FontTweak, GlyphBitmap, VariationCoords,
+        FontTweak, GlyphBitmap, MAX_GLYPH_SIZE, VariationCoords,
         font_data::Blob,
         glyph_atlas::SubpixelBin,
         styled_metrics::{LocationHash, StyledMetrics},
         unicode::invisible_char,
     },
 };
+
+/// The values of `unitsPerEm` (in the `head` table of a font file) that text can be laid out with.
+///
+/// This is the range that the OpenType specification allows.
+/// A font with another value, or without a `head` table, is not installed.
+pub const SUPPORTED_UNITS_PER_EM: core::ops::RangeInclusive<u16> = 16..=16384;
+
+/// The `unitsPerEm` of a font is outside [`SUPPORTED_UNITS_PER_EM`].
+///
+/// The value is `0` if the font has no readable `head` table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnsupportedUnitsPerEm(pub u16);
+
+impl core::fmt::Display for UnsupportedUnitsPerEm {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "unitsPerEm is {}, but must be from {} to {}",
+            self.0,
+            SUPPORTED_UNITS_PER_EM.start(),
+            SUPPORTED_UNITS_PER_EM.end()
+        )
+    }
+}
+
+impl core::error::Error for UnsupportedUnitsPerEm {}
+
+/// The width and height in pixels of the bitmap for a glyph outline with these bounds.
+///
+/// Returns `None` if the bounds are empty, not finite,
+/// or wider or higher than [`MAX_GLYPH_SIZE`], which is the most the font atlas takes.
+fn bitmap_size(bounds: kurbo::Rect) -> Option<(u16, u16)> {
+    let allowed = 1.0..=MAX_GLYPH_SIZE as f64;
+    let (width, height) = (bounds.width(), bounds.height());
+    (allowed.contains(&width) && allowed.contains(&height)).then_some((width as u16, height as u16))
+}
 
 /// A glyph id and its advance, as resolved from a `char` in one [`FontFace`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -92,7 +128,8 @@ impl FontCell {
 
     /// Render a glyph to a bitmap: a color glyph if the font has one, else the outline as coverage.
     ///
-    /// Returns `None` if the glyph has neither (e.g. a space).
+    /// Returns `None` if the glyph has neither (e.g. a space),
+    /// or if its outline is larger than [`MAX_GLYPH_SIZE`].
     fn rasterize_glyph(
         &mut self,
         metrics: &StyledMetrics,
@@ -146,11 +183,7 @@ impl FontCell {
         })?;
 
         let bounds = path.control_box().expand();
-        let width = bounds.width() as u16;
-        let height = bounds.height() as u16;
-        if width == 0 || height == 0 {
-            return None;
-        }
+        let (width, height) = bitmap_size(bounds)?;
 
         let mut ctx = vello_cpu::RenderContext::new(width, height);
         ctx.set_transform(kurbo::Affine::translate((-bounds.x0, -bounds.y0)));
@@ -215,7 +248,7 @@ impl FontCell {
         // canvas with room for one em on each side of the em box, then crop.
         let canvas_size = (3.0 * font_size_px)
             .ceil()
-            .clamp(1.0, crate::text::MAX_GLYPH_SIZE as f32) as u16;
+            .clamp(1.0, MAX_GLYPH_SIZE as f32) as u16;
         let origin_x = font_size_px as f64;
         let origin_y = 2.0 * font_size_px as f64;
 
@@ -370,6 +403,11 @@ impl FontFace {
                 skrifa::instance::Size::unscaled(),
                 skrifa::instance::LocationRef::default(),
             );
+            if !SUPPORTED_UNITS_PER_EM.contains(&metrics.units_per_em) {
+                return Err(Box::<dyn core::error::Error>::from(UnsupportedUnitsPerEm(
+                    metrics.units_per_em,
+                )));
+            }
 
             let hinting_enabled = tweak.hinting.unwrap_or(options.font_hinting);
             let hinting_instance = hinting_enabled
@@ -685,4 +723,113 @@ pub(crate) struct ShapedGlyph {
 
     /// CJK glyphs skip subpixel positioning to save atlas space.
     pub is_cjk: bool,
+}
+
+/// A copy of `font` with another `unitsPerEm` in its `head` table.
+#[cfg(all(test, feature = "default_fonts"))]
+pub(crate) fn font_with_units_per_em(font: &[u8], units_per_em: u16) -> Vec<u8> {
+    let mut font = font.to_vec();
+    let num_tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+    let record = (0..num_tables)
+        .map(|i| 12 + 16 * i)
+        .find(|&record| font[record..record + 4] == *b"head")
+        .expect("the font has a head table");
+    let head = u32::from_be_bytes([
+        font[record + 8],
+        font[record + 9],
+        font[record + 10],
+        font[record + 11],
+    ]) as usize;
+    font[head + 18..head + 20].copy_from_slice(&units_per_em.to_be_bytes());
+    font
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitmap_size_is_limited_to_what_the_atlas_takes() {
+        let max = MAX_GLYPH_SIZE as f64;
+        for (width, height, expected) in [
+            (0.0, 10.0, None),
+            (10.0, 0.0, None),
+            (1.0, 1.0, Some((1, 1))),
+            (max - 1.0, max, Some((1023, 1024))),
+            (max, max - 1.0, Some((1024, 1023))),
+            (max + 1.0, 10.0, None),
+            (10.0, max + 1.0, None),
+            (65533.0, 10.0, None),
+            (10.0, 65535.0, None),
+            (1e12, 1e12, None),
+            (f64::INFINITY, 10.0, None),
+            (f64::NAN, 10.0, None),
+            (10.0, f64::NAN, None),
+        ] {
+            // The size does not depend on where the glyph is:
+            for origin in [0.0, -300.0] {
+                let bounds = kurbo::Rect::new(origin, origin, origin + width, origin + height);
+                assert_eq!(
+                    bitmap_size(bounds),
+                    expected,
+                    "{width} x {height} at {origin}"
+                );
+            }
+        }
+    }
+
+    /// The outline of `_` is about half as many pixels wide as the font size.
+    #[cfg(feature = "default_fonts")]
+    #[test]
+    fn outline_larger_than_the_atlas_takes_is_not_rendered() {
+        let options = TextOptions {
+            font_hinting: false,
+            ..Default::default()
+        };
+        let mut face = FontFace::new(
+            options,
+            "Hack".to_owned(),
+            alloc::sync::Arc::new(epaint_default_fonts::HACK_REGULAR),
+            0,
+            FontTweak::default(),
+        )
+        .expect("the bundled font is valid");
+        for (font_size, is_rendered) in [(1900.0, true), (2100.0, false)] {
+            let metrics = face.styled_metrics(1.0, font_size, &VariationCoords::default());
+            let glyph_id = face
+                .glyph_info('_', &metrics)
+                .and_then(|info| info.id)
+                .expect("the font has an underscore");
+            let bitmap = face.rasterize_glyph(&metrics, glyph_id, SubpixelBin::Zero);
+            assert_eq!(bitmap.is_some(), is_rendered, "font size {font_size}");
+        }
+    }
+
+    #[cfg(feature = "default_fonts")]
+    #[test]
+    fn units_per_em_outside_the_supported_range_is_refused() {
+        for (units_per_em, is_supported) in [
+            (0, false),
+            (15, false),
+            (16, true),
+            (1000, true),
+            (16384, true),
+            (16385, false),
+            (u16::MAX, false),
+        ] {
+            let font = font_with_units_per_em(epaint_default_fonts::HACK_REGULAR, units_per_em);
+            let result = FontFace::new(
+                TextOptions::default(),
+                "Hack".to_owned(),
+                alloc::sync::Arc::new(font),
+                0,
+                FontTweak::default(),
+            );
+            let refused = result
+                .err()
+                .map(|err| err.downcast_ref::<UnsupportedUnitsPerEm>().copied());
+            let expected = (!is_supported).then_some(Some(UnsupportedUnitsPerEm(units_per_em)));
+            assert_eq!(refused, expected, "unitsPerEm {units_per_em}");
+        }
+    }
 }
