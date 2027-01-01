@@ -411,8 +411,30 @@ impl Galley {
         } else {
             stop.checked_sub(1)
         };
-        if let Some(target) = target {
-            let caret = caret_at_stop(&clusters, target, rightward);
+        if let Some(mut target) = target {
+            let current_x =
+                self.rows[row].x_offset_with_affinity(CharIndex(caret.column), caret.downstream);
+            let mut next_caret = caret_at_stop(&clusters, target, rightward);
+            let mut next_x = self.rows[row]
+                .x_offset_with_affinity(CharIndex(next_caret.column), next_caret.downstream);
+            // Bidi controls can share a shaping cluster's bidi level while having
+            // their own grapheme stop. If that stop maps back to the same shaping
+            // cluster edge, keep walking in visual order instead of moving the
+            // drawn caret against the arrow direction.
+            while (rightward && next_x < current_x) || (!rightward && next_x > current_x) {
+                let Some(next_target) = (if rightward {
+                    (target < clusters.len()).then_some(target + 1)
+                } else {
+                    target.checked_sub(1)
+                }) else {
+                    return *cursor;
+                };
+                target = next_target;
+                next_caret = caret_at_stop(&clusters, target, rightward);
+                next_x = self.rows[row]
+                    .x_offset_with_affinity(CharIndex(next_caret.column), next_caret.downstream);
+            }
+            let caret = next_caret;
             let end_of_row = if self.rows[row].rtl_paragraph {
                 0
             } else {
@@ -984,6 +1006,32 @@ mod tests {
             row.cluster_starts = starts;
             assert_eq!(row.x_offset_with_affinity(CharIndex(3), false), 10.0);
         }
+    }
+
+    #[test]
+    fn visual_right_does_not_reverse_at_pdf_after_rtl_ligature() {
+        let galley = auto("a\u{202e}ff\u{202c}1");
+        let from = CCursor {
+            index: CharIndex(3),
+            prefer_next_row: true,
+        };
+        let to = galley.cursor_right_visually(&from);
+        assert!(
+            x(&galley, to) >= x(&galley, from),
+            "from={from:?} ({}) to={to:?} ({}), glyphs={:?}",
+            x(&galley, from),
+            x(&galley, to),
+            galley.rows[0]
+                .glyphs
+                .iter()
+                .map(|glyph| (
+                    glyph.chr,
+                    glyph.pos.x,
+                    glyph.advance_width,
+                    glyph.bidi_level
+                ))
+                .collect::<Vec<_>>(),
+        );
     }
 
     #[test]
