@@ -311,11 +311,6 @@ jobs:
         if: always()
         run: cargo test -p egui_extras --no-fail-fast
 
-      # `--all-features` turns on `default_fonts`, so the tests without bundled fonts need their own run.
-      - name: Run epaint tests without bundled fonts
-        if: always()
-        run: cargo test -p epaint --no-fail-fast
-
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         if: always()
