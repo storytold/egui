@@ -314,9 +314,10 @@ mod tests {
         for height in [300, 700, highest] {
             let mut atlas = new_atlas();
             for i in 0..5 {
-                let ((x, y), image) = atlas.allocate((700, height));
+                // Too wide for the free space next to the discs:
+                let ((x, y), image) = atlas.allocate((1000, height));
                 assert!(
-                    x + 700 <= image.width() && y + height <= image.height(),
+                    x + 1000 <= image.width() && y + height <= image.height(),
                     "rectangle {i} of height {height} is at {x}, {y} in {:?}",
                     image.resolution()
                 );
