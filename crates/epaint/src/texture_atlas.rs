@@ -189,7 +189,7 @@ impl TextureAtlas {
 
     /// Is there room for a rectangle of this height below the white pixel and the discs?
     pub(crate) fn fits_height(&self, height: usize) -> bool {
-        self.reserved_height + height <= self.max_height()
+        self.reserved_height.saturating_add(height) <= self.max_height()
     }
 
     /// When this get high, it might be time to clear and start over!
@@ -236,6 +236,7 @@ impl TextureAtlas {
     /// # Panics
     /// If the rect is wider than the atlas, or too high for the rows that are still free
     /// and for the rows below the white pixel and the discs.
+    /// The atlas is then the same as before the call.
     pub fn allocate(&mut self, (w, h): (usize, usize)) -> ((usize, usize), &mut ColorImage) {
         assert!(
             w <= self.image.width(),
@@ -243,16 +244,13 @@ impl TextureAtlas {
             w,
             self.image.width()
         );
-        if self.cursor.0 + w > self.image.width() {
+        let (cursor, row_height) = if self.cursor.0 + w > self.image.width() {
             // New row:
-            self.cursor.0 = 0;
-            self.cursor.1 += self.row_height + PADDING;
-            self.row_height = 0;
-        }
-
-        self.row_height = self.row_height.max(h);
-
-        let required_height = self.cursor.1 + self.row_height;
+            ((0, self.cursor.1 + self.row_height + PADDING), h)
+        } else {
+            (self.cursor, self.row_height.max(h))
+        };
+        let required_height = cursor.1.saturating_add(row_height);
 
         let max_height = self.max_height();
         if required_height > max_height {
@@ -276,8 +274,12 @@ impl TextureAtlas {
             if self.image.grow_to_min_height(y + h, max_height) {
                 self.dirty = Rectu::EVERYTHING;
             }
-        } else if self.image.grow_to_min_height(required_height, max_height) {
-            self.dirty = Rectu::EVERYTHING;
+        } else {
+            self.cursor = cursor;
+            self.row_height = row_height;
+            if self.image.grow_to_min_height(required_height, max_height) {
+                self.dirty = Rectu::EVERYTHING;
+            }
         }
 
         let pos = self.cursor;
@@ -343,5 +345,44 @@ mod tests {
     fn a_rectangle_without_a_place_is_refused() {
         // Too wide for the free space next to the discs:
         TextureAtlas::new([1024, 32], TextOptions::default()).allocate((1024, 1024));
+    }
+
+    /// After the atlas refused a rectangle, the next one still fits beside the one before.
+    #[test]
+    fn a_refused_rectangle_takes_no_space() {
+        // The narrow ones have room beside the first rectangle, the wide ones need a new row:
+        for (width, height) in [
+            (1024, 1024),
+            (1024, usize::MAX),
+            (400, 1025),
+            (400, usize::MAX),
+        ] {
+            let mut atlas = TextureAtlas::new([1024, 32], TextOptions::default());
+            let ((first_x, first_y), _) = atlas.allocate((400, 700));
+            // In a thread of its own, so that the test goes on after the panic:
+            let refused = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .name("refused rectangle".to_owned())
+                    .spawn_scoped(scope, || {
+                        atlas.allocate((width, height));
+                    })
+                    .expect("the thread starts")
+                    .join()
+            });
+            let message = refused.expect_err("the rectangle has no place");
+            let message = message.downcast_ref::<String>().expect("a text");
+            assert!(
+                message.starts_with(&format!("Tried to allocate a {height} high glyph")),
+                "{message}"
+            );
+
+            let (pos, _) = atlas.allocate((400, 400));
+            assert_eq!(
+                pos,
+                (first_x + 400 + PADDING, first_y),
+                "{width} x {height}"
+            );
+            assert!(!atlas.overflowed, "{width} x {height}");
+        }
     }
 }
