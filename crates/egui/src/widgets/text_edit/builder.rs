@@ -6,9 +6,9 @@ use epaint::text::{Galley, LayoutJob, TextWrapMode, cursor::CCursor};
 use crate::{
     Align, Align2, AsIdSalt, AtomExt as _, AtomKind, Atoms, Color32, Context, CursorIcon, Event,
     EventFilter, FontSelection, Frame, IMEPurpose, Id, IdSalt, ImeEvent, IntoAtoms,
-    IntoSizedResult, Key, KeyboardShortcut, Margin, Modifiers, NumExt as _, Response, Sense,
-    SizedAtomKind, TextBuffer, TextStyle, Ui, Vec2, Widget, WidgetAtom, WidgetInfo,
-    WidgetWithState,
+    IntoSizedResult, Key, KeyboardShortcut, Margin, Modifiers, NumExt as _, PointerButton,
+    Response, Sense, SizedAtomKind, TextBuffer, TextStyle, Ui, Vec2, Widget, WidgetAtom,
+    WidgetInfo, WidgetWithState,
     class::{ClassName, Classes, HasClasses},
     epaint,
     os::OperatingSystem,
@@ -911,7 +911,10 @@ impl<'t> TextEdit<'t> {
                 text_selection::visuals::paint_cursor_end(&painter, ui.visuals(), cursor_rect);
             }
 
-            let is_being_dragged = ui.is_being_dragged(response.id);
+            // The active drag owner is cleared on release, but the stopped
+            // owner still receives the final pointer position for that gesture.
+            let is_being_dragged = ui.is_being_dragged(response.id)
+                || response.drag_stopped_by(PointerButton::Primary);
             let did_interact = state.cursor.pointer_interaction(
                 ui,
                 &response,
@@ -920,7 +923,24 @@ impl<'t> TextEdit<'t> {
                 is_being_dragged,
             );
 
-            if did_interact || response.clicked() {
+            // A completed context click can place an unselected caret without starting a
+            // selection drag or disturbing the range that Copy will use. An IME
+            // preedit range is marked input, not a user selection.
+            let secondary_caret = !did_interact
+                && allow_drag_to_select
+                && response.clicked_by(PointerButton::Secondary)
+                && (state.cursor_purpose.is_ime_composition()
+                    || state
+                        .cursor
+                        .range(&galley)
+                        .is_none_or(|range| range.is_empty()));
+            if secondary_caret {
+                state
+                    .cursor
+                    .set_char_range(Some(CCursorRange::one(cursor_at_pointer)));
+            }
+
+            if did_interact || secondary_caret || response.clicked() {
                 // The caret moves, so a composition in progress must end even
                 // when this field already has focus.
                 ui.memory_mut(|mem| {
