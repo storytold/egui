@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn a_software_rasterizer_gets_all_the_time_it_needs() {
         for elapsed in [WAIT_STEP / 2, WAIT_STEP, 2 * WAIT_TIMEOUT] {
-            let answers = timeouts(1000, elapsed).chain([DONE]);
+            let answers = core::iter::chain(timeouts(1000, elapsed), [DONE]);
             let (result, polls) = wait(DeviceType::Cpu, answers);
             assert!(result.is_ok(), "{elapsed:?}: {result:?}");
             assert_eq!(polls, 1001, "{elapsed:?}");
@@ -359,7 +359,8 @@ mod tests {
             DeviceType::VirtualGpu,
         ] {
             // It finishes in the last poll before the limit:
-            let (result, polls) = wait(device_type, timeouts(9, WAIT_STEP).chain([DONE]));
+            let answers = core::iter::chain(timeouts(9, WAIT_STEP), [DONE]);
+            let (result, polls) = wait(device_type, answers);
             assert!(result.is_ok(), "{device_type:?}: {result:?}");
             assert_eq!(polls, 10, "{device_type:?}");
 
@@ -382,7 +383,7 @@ mod tests {
         let rest = Duration::from_millis(550);
         for last in [(Err(PollError::Timeout), rest), DONE] {
             let finishes = last.0.is_ok();
-            let answers = timeouts(9, Duration::from_millis(1050)).chain([last]);
+            let answers = core::iter::chain(timeouts(9, Duration::from_millis(1050)), [last]);
             let (result, polls) = wait_timeouts(DeviceType::DiscreteGpu, answers);
             assert_eq!(result.is_ok(), finishes, "{result:?}");
             assert_eq!(polls.len(), 10);
