@@ -473,7 +473,9 @@ impl GlyphAtlas {
 
     /// Copy a bitmap into the atlas.
     ///
-    /// Returns `None` for empty and oversized bitmaps.
+    /// Returns `None` for empty and oversized bitmaps. Oversized is a bitmap above [`MAX_GLYPH_SIZE`],
+    /// or one that is too high for the rows below the white pixel and the discs. The second limit also
+    /// holds while there is room beside the discs, so that it does not depend on the glyphs drawn before.
     ///
     /// Never fails for lack of space: the [`TextureAtlas`] grows in height as needed,
     /// and once it hits its maximum it logs a warning and starts overwriting old glyphs
@@ -487,6 +489,9 @@ impl GlyphAtlas {
     ) -> Option<UvRect> {
         let [width, height] = bitmap.image.size;
         if width == 0 || height == 0 || MAX_GLYPH_SIZE < width || MAX_GLYPH_SIZE < height {
+            return None;
+        }
+        if !atlas.fits_height(height) {
             return None;
         }
         let (glyph_pos, image) = atlas.allocate((width, height));

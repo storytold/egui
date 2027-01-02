@@ -3,6 +3,7 @@ use alloc::collections::BTreeMap;
 use crate::text::{
     FontFamily,
     face_store::{FaceStore, FontFaceKey},
+    font_face::UnsupportedUnitsPerEm,
     font_provider::FontProviders,
 };
 
@@ -38,6 +39,9 @@ pub(crate) struct Family {
 
 impl Family {
     /// Install the fonts the providers want for `name` up front, in provider order.
+    ///
+    /// A font with an unsupported `unitsPerEm` is logged as an error and left out.
+    /// Any other font that cannot be parsed panics.
     pub fn new(name: &FontFamily, faces: &mut FaceStore, providers: &FontProviders) -> Self {
         let mut chain: Vec<FontFaceKey> = Vec::new();
         for insert in providers.fonts_for_family(name) {
@@ -46,6 +50,12 @@ impl Family {
                     if !chain.contains(&key) {
                         chain.push(key);
                     }
+                }
+                Err(err) if err.is::<UnsupportedUnitsPerEm>() => {
+                    log::error!(
+                        "Left font {:?} out of FontFamily::{name:?}: {err}",
+                        insert.name
+                    );
                 }
                 Err(err) => {
                     panic!("Error parsing {:?} TTF/OTF font file: {err}", insert.name);

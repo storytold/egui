@@ -239,6 +239,26 @@ impl ColorImage {
         self.size[1]
     }
 
+    /// Double the height until it is at least `required_height`,
+    /// filling new rows with transparent pixels.
+    ///
+    /// The image grows beyond `max_height` only if `required_height` is larger than that.
+    ///
+    /// Returns `true` if the image grew.
+    pub(crate) fn grow_to_min_height(&mut self, required_height: usize, max_height: usize) -> bool {
+        while self.height() < required_height {
+            self.size[1] = (2 * self.height()).min(max_height).max(required_height);
+        }
+
+        let num_pixels = self.width() * self.height();
+        if self.pixels.len() < num_pixels {
+            self.pixels.resize(num_pixels, Color32::TRANSPARENT);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Create a new image from a patch of the current image.
     ///
     /// This method is especially convenient for screenshotting a part of the app

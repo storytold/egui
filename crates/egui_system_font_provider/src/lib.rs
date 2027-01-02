@@ -13,7 +13,7 @@ use epaint::{
     mutex::Mutex,
     text::{
         FallbackRequest, FontData, FontFamily, FontInsert, FontPriority, FontProvider,
-        InsertFontFamily,
+        InsertFontFamily, SUPPORTED_UNITS_PER_EM,
     },
 };
 use fontique::{
@@ -246,12 +246,24 @@ fn can_render(font: &QueryFont, c: char) -> bool {
     let Ok(font_ref) = skrifa::FontRef::from_index(font.blob.as_ref(), font.index) else {
         return false;
     };
-    font_ref.outline_glyphs().get(glyph_id).is_some()
-        || font_ref.color_glyphs().get(glyph_id).is_some()
-        || font_ref
-            .bitmap_strikes()
-            .glyph_for_size(skrifa::instance::Size::unscaled(), glyph_id)
-            .is_some()
+    has_supported_units_per_em(&font_ref)
+        && (font_ref.outline_glyphs().get(glyph_id).is_some()
+            || font_ref.color_glyphs().get(glyph_id).is_some()
+            || font_ref
+                .bitmap_strikes()
+                .glyph_for_size(skrifa::instance::Size::unscaled(), glyph_id)
+                .is_some())
+}
+
+/// Is the `unitsPerEm` of the font one that epaint installs fonts with?
+fn has_supported_units_per_em(font: &skrifa::FontRef<'_>) -> bool {
+    use skrifa::MetadataProvider as _;
+
+    let metrics = font.metrics(
+        skrifa::instance::Size::unscaled(),
+        skrifa::instance::LocationRef::default(),
+    );
+    SUPPORTED_UNITS_PER_EM.contains(&metrics.units_per_em)
 }
 
 #[cfg(test)]
@@ -293,6 +305,63 @@ mod tests {
             };
             println!("{script} {c:?}: {}", insert.name);
             assert!(insert.name.starts_with("system:"));
+        }
+    }
+
+    /// `Hack` with another `unitsPerEm` in its `head` table.
+    fn hack_with_units_per_em(units_per_em: u16) -> Vec<u8> {
+        let mut font = epaint_default_fonts::HACK_REGULAR.to_vec();
+        let num_tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+        let record = (0..num_tables)
+            .map(|i| 12 + 16 * i)
+            .find(|&record| font[record..record + 4] == *b"head")
+            .expect("the font has a head table");
+        let head = u32::from_be_bytes([
+            font[record + 8],
+            font[record + 9],
+            font[record + 10],
+            font[record + 11],
+        ]) as usize;
+        font[head + 18..head + 20].copy_from_slice(&units_per_em.to_be_bytes());
+        font
+    }
+
+    /// Both fonts have the character, so only the `unitsPerEm` of the first decides.
+    #[test]
+    fn font_with_unsupported_units_per_em_is_passed_over() {
+        for (units_per_em, expected) in [
+            (0, "second"),
+            (15, "second"),
+            (16, "first"),
+            (2048, "first"),
+            (16384, "first"),
+            (16385, "second"),
+        ] {
+            let mut collection = Collection::new(CollectionOptions {
+                shared: false,
+                system_fonts: false,
+            });
+            for (name, data) in [
+                ("first", hack_with_units_per_em(units_per_em)),
+                ("second", epaint_default_fonts::UBUNTU_LIGHT.to_vec()),
+            ] {
+                let name_override = fontique::FontInfoOverride {
+                    family_name: Some(name),
+                    ..Default::default()
+                };
+                collection.register_fonts(fontique::Blob::new(Arc::new(data)), Some(name_override));
+            }
+
+            let mut source_cache = SourceCache::new(SourceCacheOptions::default());
+            let mut query = collection.query(&mut source_cache);
+            query.set_families([QueryFamily::Named("first"), QueryFamily::Named("second")]);
+            let font = find_font(&mut query, 'a').expect("both fonts have the character");
+            drop(query);
+            assert_eq!(
+                collection.family_name(font.family.0),
+                Some(expected),
+                "unitsPerEm {units_per_em}"
+            );
         }
     }
 
