@@ -186,6 +186,15 @@ impl TouchState {
         !self.active_touches.is_empty()
     }
 
+    /// Returns the active `(device_id, touch_id)` pairs on this touch device.
+    pub fn active_touch_ids(&self) -> impl Iterator<Item = (TouchDeviceId, TouchId)> + '_ {
+        let device_id = self.device_id;
+        self.active_touches
+            .keys()
+            .copied()
+            .map(move |id| (device_id, id))
+    }
+
     pub fn info(&self) -> Option<MultiTouchInfo> {
         self.gesture_state.as_ref().map(|state| {
             // state.previous can be `None` when the number of simultaneous touches has just
@@ -193,18 +202,33 @@ impl TouchState {
             // was no change for the current frame.
             let state_previous = state.previous.unwrap_or(state.current);
 
-            let zoom_delta = state.current.avg_distance / state_previous.avg_distance;
+            let zoom_delta =
+                safe_zoom_ratio(state.current.avg_distance, state_previous.avg_distance);
 
             let zoom_delta_2d = match state.pinch_type {
                 PinchType::Horizontal => Vec2::new(
-                    state.current.avg_abs_distance2.x / state_previous.avg_abs_distance2.x,
+                    safe_zoom_ratio(
+                        state.current.avg_abs_distance2.x,
+                        state_previous.avg_abs_distance2.x,
+                    ),
                     1.0,
                 ),
                 PinchType::Vertical => Vec2::new(
                     1.0,
-                    state.current.avg_abs_distance2.y / state_previous.avg_abs_distance2.y,
+                    safe_zoom_ratio(
+                        state.current.avg_abs_distance2.y,
+                        state_previous.avg_abs_distance2.y,
+                    ),
                 ),
                 PinchType::Proportional => Vec2::splat(zoom_delta),
+            };
+
+            let rotation_delta = if state.current.avg_distance > f32::EPSILON
+                && state_previous.avg_distance > f32::EPSILON
+            {
+                normalized_angle(state.current.heading - state_previous.heading)
+            } else {
+                0.0
             };
 
             let center_pos = state.current.avg_pos;
@@ -215,7 +239,7 @@ impl TouchState {
                 num_touches: self.active_touches.len(),
                 zoom_delta,
                 zoom_delta_2d,
-                rotation_delta: normalized_angle(state.current.heading - state_previous.heading),
+                rotation_delta,
                 translation_delta: state.current.avg_pos - state_previous.avg_pos,
                 force: state.current.avg_force,
                 center_pos,
@@ -229,11 +253,11 @@ impl TouchState {
                 // updating an ongoing gesture
                 state.previous = Some(state.current);
                 state.current = dyn_state;
-            } else if let Some(pointer_pos) = pointer_pos {
+            } else {
                 // starting a new gesture
                 self.gesture_state = Some(GestureState {
                     start_time: time,
-                    start_pointer_pos: pointer_pos,
+                    start_pointer_pos: pointer_pos.unwrap_or(dyn_state.avg_pos),
                     pinch_type: PinchType::classify(&self.active_touches),
                     previous: None,
                     current: dyn_state,
@@ -351,5 +375,386 @@ impl PinchType {
         } else {
             Self::Proportional
         }
+    }
+}
+
+fn safe_zoom_ratio(current: f32, previous: f32) -> f32 {
+    if current > f32::EPSILON && previous > f32::EPSILON {
+        let ratio = current / previous;
+        if ratio.is_finite() { ratio } else { 1.0 }
+    } else {
+        1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Context, Event, PointerButton, RawInput, TouchDeviceId, TouchId, TouchPhase,
+        emath::{Pos2, Vec2, pos2, vec2},
+    };
+
+    fn touch_event(id: u64, phase: TouchPhase, pos: Pos2) -> Event {
+        Event::Touch {
+            device_id: TouchDeviceId(1),
+            id: TouchId(id),
+            phase,
+            pos,
+            force: None,
+        }
+    }
+
+    fn run_frame(ctx: &Context, time: f64, events: Vec<Event>) -> Option<super::MultiTouchInfo> {
+        let mut info = None;
+        let output = ctx.run_ui(
+            RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                info = ui.input(|i| i.multi_touch());
+            },
+        );
+        output.drop_without_applying_deltas();
+        info
+    }
+
+    #[test]
+    fn pinch_starts_when_interact_pos_is_none_and_after_pointer_gone() {
+        let ctx = Context::default();
+
+        // 1. Brand-new Context where no pointer event has ever arrived (`interact_pos == None`).
+        assert_eq!(ctx.input(|i| i.pointer.interact_pos()), None);
+        let start = run_frame(
+            &ctx,
+            0.0,
+            vec![
+                touch_event(0, TouchPhase::Start, pos2(100.0, 200.0)),
+                touch_event(1, TouchPhase::Start, pos2(300.0, 200.0)),
+            ],
+        )
+        .expect("2-finger gesture must start even when interact_pos is None");
+        assert_eq!(start.num_touches, 2);
+        assert_eq!(start.start_pos, pos2(200.0, 200.0));
+        assert_eq!(start.center_pos, pos2(200.0, 200.0));
+        assert_eq!(start.zoom_delta, 1.0);
+        assert_eq!(start.translation_delta, Vec2::ZERO);
+
+        let moved = run_frame(
+            &ctx,
+            0.016,
+            vec![
+                touch_event(0, TouchPhase::Move, pos2(50.0, 200.0)),
+                touch_event(1, TouchPhase::Move, pos2(350.0, 200.0)),
+            ],
+        )
+        .expect("ongoing pinch must produce MultiTouchInfo");
+        assert!((moved.zoom_delta - 1.5).abs() < 1e-5);
+        assert_eq!(moved.center_pos, pos2(200.0, 200.0));
+
+        // End both touches and simulate `PointerGone` followed by an idle frame so `interact_pos` resets to `None`.
+        run_frame(
+            &ctx,
+            0.032,
+            vec![
+                touch_event(0, TouchPhase::End, pos2(50.0, 200.0)),
+                touch_event(1, TouchPhase::End, pos2(350.0, 200.0)),
+                Event::PointerGone,
+            ],
+        );
+        run_frame(&ctx, 0.048, vec![]);
+        assert_eq!(ctx.input(|i| i.pointer.interact_pos()), None);
+
+        // 2. Starting a new 2-finger pinch immediately after `PointerGone` must succeed on the very first gesture.
+        let second_start = run_frame(
+            &ctx,
+            0.100,
+            vec![
+                touch_event(2, TouchPhase::Start, pos2(200.0, 300.0)),
+                touch_event(3, TouchPhase::Start, pos2(400.0, 300.0)),
+            ],
+        )
+        .expect("first pinch after PointerGone must start immediately");
+        assert_eq!(second_start.start_pos, pos2(300.0, 300.0));
+        assert_eq!(second_start.center_pos, pos2(300.0, 300.0));
+        assert_eq!(second_start.zoom_delta, 1.0);
+    }
+
+    #[test]
+    fn stationary_thumb_and_moving_index_finger_pinch() {
+        let ctx = Context::default();
+
+        // Thumb at (100, 200), index finger at (300, 200): midpoint (200, 200), avg_distance 100.
+        let info0 = run_frame(
+            &ctx,
+            0.0,
+            vec![
+                touch_event(0, TouchPhase::Start, pos2(100.0, 200.0)),
+                touch_event(1, TouchPhase::Start, pos2(300.0, 200.0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(info0.center_pos, pos2(200.0, 200.0));
+        assert_eq!(info0.zoom_delta, 1.0);
+        assert_eq!(info0.translation_delta, Vec2::ZERO);
+
+        // Thumb stays stationary at (100, 200); index finger spreads to (500, 200):
+        // new midpoint (300, 200), avg_distance 200 -> zoom_delta = 2.0, translation_delta = (+100, 0).
+        let spread = run_frame(
+            &ctx,
+            0.016,
+            vec![touch_event(1, TouchPhase::Move, pos2(500.0, 200.0))],
+        )
+        .unwrap();
+        assert_eq!(spread.center_pos, pos2(300.0, 200.0));
+        assert!((spread.zoom_delta - 2.0).abs() < 1e-5);
+        assert_eq!(spread.translation_delta, vec2(100.0, 0.0));
+
+        // Thumb stays stationary at (100, 200); index finger pinches back in to (200, 200):
+        // new midpoint (150, 200), avg_distance 50 -> zoom_delta = 0.25, translation_delta = (-150, 0).
+        let shrink = run_frame(
+            &ctx,
+            0.032,
+            vec![touch_event(1, TouchPhase::Move, pos2(200.0, 200.0))],
+        )
+        .unwrap();
+        assert_eq!(shrink.center_pos, pos2(150.0, 200.0));
+        assert!((shrink.zoom_delta - 0.25).abs() < 1e-5);
+        assert_eq!(shrink.translation_delta, vec2(-150.0, 0.0));
+    }
+
+    #[test]
+    fn identical_touch_coordinates_never_produce_nan_inf_or_zero_zoom() {
+        let ctx = Context::default();
+
+        // Start with two touches at the exact same coordinates (avg_distance == 0.0).
+        let start = run_frame(
+            &ctx,
+            0.0,
+            vec![
+                touch_event(0, TouchPhase::Start, pos2(150.0, 150.0)),
+                touch_event(1, TouchPhase::Start, pos2(150.0, 150.0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(start.zoom_delta, 1.0);
+        assert_eq!(start.zoom_delta_2d, Vec2::splat(1.0));
+        assert_eq!(start.rotation_delta, 0.0);
+
+        // Separate from identical coordinates to distinct vertical positions:
+        // previous avg_distance was 0.0, so zoom_delta must remain finite (1.0), not INFINITY, and no rotation snap.
+        let separated = run_frame(
+            &ctx,
+            0.016,
+            vec![
+                touch_event(0, TouchPhase::Move, pos2(150.0, 100.0)),
+                touch_event(1, TouchPhase::Move, pos2(150.0, 200.0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(separated.zoom_delta, 1.0);
+        assert_eq!(separated.zoom_delta_2d, Vec2::splat(1.0));
+        assert_eq!(separated.rotation_delta, 0.0);
+
+        // Normal spread now computes real 2.0x zoom.
+        let spread = run_frame(
+            &ctx,
+            0.032,
+            vec![
+                touch_event(0, TouchPhase::Move, pos2(150.0, 50.0)),
+                touch_event(1, TouchPhase::Move, pos2(150.0, 250.0)),
+            ],
+        )
+        .unwrap();
+        assert!((spread.zoom_delta - 2.0).abs() < 1e-5);
+
+        // Collapsing back to identical coordinates must return 1.0 rather than 0.0 or NaN.
+        let collapsed = run_frame(
+            &ctx,
+            0.048,
+            vec![
+                touch_event(0, TouchPhase::Move, pos2(150.0, 150.0)),
+                touch_event(1, TouchPhase::Move, pos2(150.0, 150.0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(collapsed.zoom_delta, 1.0);
+        assert_eq!(collapsed.zoom_delta_2d, Vec2::splat(1.0));
+        assert_eq!(collapsed.rotation_delta, 0.0);
+    }
+
+    #[test]
+    fn multi_pass_discard_delivers_touch_deltas_once_and_resets_on_idle_frame() {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+
+        run_frame(
+            &ctx,
+            0.0,
+            vec![
+                touch_event(0, TouchPhase::Start, pos2(100.0, 200.0)),
+                touch_event(1, TouchPhase::Start, pos2(300.0, 200.0)),
+            ],
+        );
+
+        // Run a frame where pass 0 applies zoom/pan and then requests a layout discard rerun.
+        let mut accumulated_zoom = 1.0_f32;
+        let mut accumulated_pan = Vec2::ZERO;
+        let mut pass_infos = Vec::new();
+        let output = ctx.run_ui(
+            RawInput {
+                time: Some(0.016),
+                events: vec![touch_event(1, TouchPhase::Move, pos2(500.0, 200.0))],
+                ..Default::default()
+            },
+            |ui| {
+                let info = ui
+                    .input(|i| i.multi_touch())
+                    .expect("multi_touch remains active across both passes of the frame");
+                accumulated_zoom *= info.zoom_delta;
+                accumulated_pan += info.translation_delta;
+                pass_infos.push(info);
+                if ui.output(|o| o.num_completed_passes) == 0 {
+                    ui.request_discard("layout sizing rerun");
+                }
+            },
+        );
+        assert_eq!(output.platform_output.num_completed_passes, 2);
+        output.drop_without_applying_deltas();
+
+        assert_eq!(pass_infos.len(), 2);
+        assert!((pass_infos[0].zoom_delta - 2.0).abs() < 1e-5);
+        assert_eq!(pass_infos[0].translation_delta, vec2(100.0, 0.0));
+        assert_eq!(pass_infos[1].zoom_delta, 1.0);
+        assert_eq!(pass_infos[1].translation_delta, Vec2::ZERO);
+        assert_eq!(pass_infos[1].center_pos, pos2(300.0, 200.0));
+        assert!((accumulated_zoom - 2.0).abs() < 1e-5);
+        assert_eq!(accumulated_pan, vec2(100.0, 0.0));
+
+        // Next idle frame with fingers resting must also report (1.0, ZERO).
+        let idle = run_frame(&ctx, 0.032, vec![]).unwrap();
+        assert_eq!(idle.zoom_delta, 1.0);
+        assert_eq!(idle.translation_delta, Vec2::ZERO);
+    }
+
+    #[test]
+    fn multi_touch_suppresses_emulated_primary_click_while_single_tap_clicks() {
+        let ctx = Context::default();
+        let btn_pos = pos2(80.0, 40.0);
+        let rect = crate::Rect::from_center_size(btn_pos, vec2(100.0, 40.0));
+
+        // Initial layout pass so the button rect is registered in `prev_pass.widgets` for hit-testing.
+        ctx.run_ui(RawInput::default(), |ui| {
+            let _ = ui.put(rect, crate::Button::new("Tap me"));
+        })
+        .drop_without_applying_deltas();
+
+        // 1. Single-finger tap on a button MUST click normally.
+        let mut clicked = false;
+        let out = ctx.run_ui(
+            RawInput {
+                time: Some(0.0),
+                events: vec![
+                    touch_event(0, TouchPhase::Start, btn_pos),
+                    Event::PointerMoved(btn_pos),
+                    Event::PointerButton {
+                        pos: btn_pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                clicked = ui.put(rect, crate::Button::new("Tap me")).clicked();
+            },
+        );
+        out.drop_without_applying_deltas();
+        assert!(!clicked);
+
+        let out = ctx.run_ui(
+            RawInput {
+                time: Some(0.020),
+                events: vec![
+                    touch_event(0, TouchPhase::End, btn_pos),
+                    Event::PointerButton {
+                        pos: btn_pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                    Event::PointerGone,
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                clicked = ui.put(rect, crate::Button::new("Tap me")).clicked();
+            },
+        );
+        out.drop_without_applying_deltas();
+        assert!(clicked, "single-finger tap must still click");
+
+        // 2. Starting a 2-finger pinch on the same button (Finger 0 down -> Finger 1 down + Finger 0 emulated primary release)
+        // must release primary_down WITHOUT firing a click!
+        let out = ctx.run_ui(
+            RawInput {
+                time: Some(1.0),
+                events: vec![
+                    touch_event(10, TouchPhase::Start, btn_pos),
+                    Event::PointerMoved(btn_pos),
+                    Event::PointerButton {
+                        pos: btn_pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let rect = crate::Rect::from_center_size(btn_pos, vec2(100.0, 40.0));
+                clicked = ui.put(rect, crate::Button::new("Tap me")).clicked();
+            },
+        );
+        out.drop_without_applying_deltas();
+        assert!(!clicked);
+        assert!(ctx.input(|i| i.pointer.primary_down()));
+
+        let second_finger = pos2(280.0, 40.0);
+        let centroid = pos2(180.0, 40.0);
+        let out = ctx.run_ui(
+            RawInput {
+                time: Some(1.020),
+                events: vec![
+                    touch_event(11, TouchPhase::Start, second_finger),
+                    Event::PointerButton {
+                        pos: btn_pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                    Event::PointerMoved(centroid),
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let rect = crate::Rect::from_center_size(btn_pos, vec2(100.0, 40.0));
+                clicked = ui.put(rect, crate::Button::new("Tap me")).clicked();
+            },
+        );
+        out.drop_without_applying_deltas();
+        assert!(
+            !clicked,
+            "2-finger pinch start must not click the button under finger 0"
+        );
+        assert!(!ctx.input(|i| i.pointer.primary_down()));
+        assert!(!ctx.input(|i| i.pointer.primary_clicked()));
+        assert_eq!(
+            ctx.input(|i| i.multi_touch().map(|m| m.start_pos)),
+            Some(centroid),
+            "TouchState::begin_pass must see the current pass's updated pointer.interact_pos"
+        );
     }
 }
