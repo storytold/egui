@@ -4,16 +4,73 @@ use std::sync::Arc;
 use egui::TexturesDelta;
 use egui_wgpu::{RenderState, ScreenDescriptor, WgpuSetup, wgpu};
 use image::RgbaImage;
+use web_time::Instant;
 
 use crate::texture_to_image::texture_to_image;
 
-/// Timeout for waiting on the GPU to finish rendering.
+/// Timeout for waiting on a graphics driver to finish rendering.
 ///
 /// Windows will reset native drivers after 2 seconds of being stuck (known was TDR - timeout detection & recovery).
-/// However, software rasterizers like lavapipe may not do that and take longer if there's a lot of work in flight.
-/// In the end, what we really want to protect here against is undetected errors that lead to device loss
+/// What we really want to protect here against is undetected errors that lead to device loss
 /// and therefore infinite waits it happens occasionally on MacOS/Metal as of writing.
-pub(crate) const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+///
+/// Software rasterizers like lavapipe have no such limit: they have no device to lose,
+/// and on a busy computer they can take much longer.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The longest time that a single poll waits.
+///
+/// The OpenGL backend of wgpu never waits for more than 2.1 seconds, whatever the timeout is,
+/// so longer waits take several polls.
+const WAIT_STEP: Duration = Duration::from_secs(1);
+
+/// Block until the device has finished the submission.
+///
+/// Fails with [`wgpu::PollError::Timeout`] after [`WAIT_TIMEOUT`],
+/// except on a software rasterizer, which gets all the time it needs.
+pub(crate) fn wait_for_submission(
+    device: &wgpu::Device,
+    submission_index: &wgpu::SubmissionIndex,
+) -> Result<(), wgpu::PollError> {
+    wait_in_steps(device.adapter_info().device_type, |timeout| {
+        let start = Instant::now();
+        let result = device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission_index.clone()),
+            timeout: Some(timeout),
+        });
+        (result, start.elapsed())
+    })
+}
+
+/// Call `poll` with a timeout until it reports something other than a timeout.
+///
+/// `poll` returns its result and how long it took.
+fn wait_in_steps(
+    device_type: wgpu::DeviceType,
+    mut poll: impl FnMut(Duration) -> (Result<wgpu::PollStatus, wgpu::PollError>, Duration),
+) -> Result<(), wgpu::PollError> {
+    let limit = (device_type != wgpu::DeviceType::Cpu).then_some(WAIT_TIMEOUT);
+    let mut waited = Duration::ZERO;
+    loop {
+        let step = limit.map_or(WAIT_STEP, |limit| {
+            limit.saturating_sub(waited).min(WAIT_STEP)
+        });
+        let (result, elapsed) = poll(step);
+        match result {
+            Ok(_) => return Ok(()),
+            Err(wgpu::PollError::Timeout) => {}
+            Err(err) => return Err(err),
+        }
+        waited += elapsed;
+
+        // The OpenGL backend also reports a failed wait as a timeout, and does so at once.
+        // Waiting again would fail in the same way, without an end.
+        let failed = elapsed < step / 2;
+        if failed || limit.is_some_and(|limit| limit <= waited) {
+            return Err(wgpu::PollError::Timeout);
+        }
+    }
+}
 
 /// Default wgpu setup used for the wgpu renderer.
 pub fn default_wgpu_setup() -> egui_wgpu::WgpuSetup {
@@ -228,16 +285,12 @@ impl crate::TestRenderer for WgpuTestRenderer {
             renderer.render(&mut pass, &tessellated, &screen);
         }
 
-        self.render_state
+        let submission_index = self
+            .render_state
             .queue
             .submit(core::iter::chain(user_buffers, once(encoder.finish())));
 
-        self.render_state
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(WAIT_TIMEOUT),
-            })
+        wait_for_submission(&self.render_state.device, &submission_index)
             .map_err(|err| format!("PollError: {err}"))?;
 
         Ok(texture_to_image(
@@ -245,5 +298,116 @@ impl crate::TestRenderer for WgpuTestRenderer {
             &self.render_state.queue,
             &texture,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wgpu::{DeviceType, PollError, PollStatus};
+    use super::*;
+
+    type Poll = (Result<PollStatus, PollError>, Duration);
+
+    /// Runs [`wait_in_steps`] with these answers, and returns its result and the timeout of each poll.
+    ///
+    /// Panics if it polls again after the last answer.
+    fn wait_timeouts(
+        device_type: DeviceType,
+        answers: impl IntoIterator<Item = Poll>,
+    ) -> (Result<(), PollError>, Vec<Duration>) {
+        let mut answers = answers.into_iter();
+        let mut polls = vec![];
+        let result = wait_in_steps(device_type, |timeout| {
+            polls.push(timeout);
+            answers.next().expect("polled again after the last answer")
+        });
+        (result, polls)
+    }
+
+    /// Like [`wait_timeouts`] for polls that all get a full step. Returns their number.
+    fn wait(
+        device_type: DeviceType,
+        answers: impl IntoIterator<Item = Poll>,
+    ) -> (Result<(), PollError>, usize) {
+        let (result, polls) = wait_timeouts(device_type, answers);
+        assert!(polls.iter().all(|timeout| *timeout == WAIT_STEP));
+        (result, polls.len())
+    }
+
+    fn timeouts(count: usize, elapsed: Duration) -> impl Iterator<Item = Poll> {
+        (0..count).map(move |_| (Err(PollError::Timeout), elapsed))
+    }
+
+    const DONE: Poll = (Ok(PollStatus::QueueEmpty), Duration::ZERO);
+
+    #[test]
+    fn a_software_rasterizer_gets_all_the_time_it_needs() {
+        for elapsed in [WAIT_STEP / 2, WAIT_STEP, 2 * WAIT_TIMEOUT] {
+            let answers = timeouts(1000, elapsed).chain([DONE]);
+            let (result, polls) = wait(DeviceType::Cpu, answers);
+            assert!(result.is_ok(), "{elapsed:?}: {result:?}");
+            assert_eq!(polls, 1001, "{elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn a_graphics_driver_gets_ten_seconds() {
+        for device_type in [
+            DeviceType::Other,
+            DeviceType::IntegratedGpu,
+            DeviceType::DiscreteGpu,
+            DeviceType::VirtualGpu,
+        ] {
+            // It finishes in the last poll before the limit:
+            let (result, polls) = wait(device_type, timeouts(9, WAIT_STEP).chain([DONE]));
+            assert!(result.is_ok(), "{device_type:?}: {result:?}");
+            assert_eq!(polls, 10, "{device_type:?}");
+
+            // It never finishes. Polls that take longer than a step count in full:
+            for (seconds, expected_polls) in [(1, 10), (4, 3), (60, 1)] {
+                let answers = timeouts(expected_polls, Duration::from_secs(seconds));
+                let (result, polls) = wait(device_type, answers);
+                assert!(
+                    matches!(result, Err(PollError::Timeout)),
+                    "{device_type:?}, {seconds} s: {result:?}"
+                );
+                assert_eq!(polls, expected_polls, "{device_type:?}, {seconds} s");
+            }
+        }
+    }
+
+    /// Polls that take a little longer than a step leave less than a step for the last one.
+    #[test]
+    fn the_last_poll_ends_at_the_limit() {
+        let rest = Duration::from_millis(550);
+        for last in [(Err(PollError::Timeout), rest), DONE] {
+            let finishes = last.0.is_ok();
+            let answers = timeouts(9, Duration::from_millis(1050)).chain([last]);
+            let (result, polls) = wait_timeouts(DeviceType::DiscreteGpu, answers);
+            assert_eq!(result.is_ok(), finishes, "{result:?}");
+            assert_eq!(polls.len(), 10);
+            assert_eq!(polls.last(), Some(&rest));
+        }
+    }
+
+    /// The OpenGL backend reports a wait that failed as a timeout.
+    #[test]
+    fn a_failed_wait_is_not_repeated() {
+        for device_type in [DeviceType::Cpu, DeviceType::DiscreteGpu] {
+            let (result, polls) = wait(device_type, timeouts(1, Duration::ZERO));
+            assert!(
+                matches!(result, Err(PollError::Timeout)),
+                "{device_type:?}: {result:?}"
+            );
+            assert_eq!(polls, 1, "{device_type:?}");
+
+            let error = (Err(PollError::WrongSubmissionIndex(2, 1)), WAIT_STEP);
+            let (result, polls) = wait(device_type, [error]);
+            assert!(
+                matches!(result, Err(PollError::WrongSubmissionIndex(2, 1))),
+                "{device_type:?}: {result:?}"
+            );
+            assert_eq!(polls, 1, "{device_type:?}");
+        }
     }
 }
