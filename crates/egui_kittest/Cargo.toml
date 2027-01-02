@@ -21,7 +21,7 @@ rustdoc-args = ["--generate-link-to-definition"]
 
 [features]
 ## Adds a wgpu-based test renderer.
-wgpu = ["dep:egui-wgpu", "dep:pollster", "dep:image", "dep:wgpu", "eframe?/wgpu"]
+wgpu = ["dep:egui-wgpu", "dep:pollster", "dep:image", "dep:web-time", "dep:wgpu", "eframe?/wgpu"]
 
 ## Adds a dify-based image snapshot utility.
 snapshot = ["dep:dify", "dep:image", "dep:open", "dep:tempfile", "image/png"]
@@ -48,6 +48,7 @@ toml = { workspace = true, features = ["parse", "serde"] }
 egui-wgpu = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
+web-time = { workspace = true, optional = true }
 # Enable DX12 because it always comes with a software rasterizer.
 wgpu = { workspace = true, features = ["metal", "dx12", "vulkan", "gles"], optional = true }
 

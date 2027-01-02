@@ -1487,6 +1487,7 @@ dependencies = [
  "serde",
  "tempfile",
  "toml",
+ "web-time",
  "wgpu",
 ]
 
