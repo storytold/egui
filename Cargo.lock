@@ -1538,6 +1538,7 @@ version = "0.37.0"
 dependencies = [
  "egui",
  "epaint",
+ "epaint_default_fonts",
  "fontique",
  "log",
  "poll-promise",

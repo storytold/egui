@@ -25,6 +25,7 @@ mod unicode;
 pub use {
     font_data::{Blob, FontData, FontVariationAxis},
     font_definitions::{FontDefinitions, FontInsert, FontPriority, InsertFontFamily},
+    font_face::SUPPORTED_UNITS_PER_EM,
     font_id::{FontFamily, FontId},
     font_provider::{FallbackRequest, FontProvider},
     font_tweak::{FallbackAlign, FontTweak, HintingTarget, SmoothHinting},

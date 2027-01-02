@@ -239,12 +239,7 @@ mod tests {
     }
 
     fn first_glyph(fonts: &mut Fonts, c: char) -> crate::text::Glyph {
-        let galley = fonts.with_pixels_per_point(1.0).layout_no_wrap(
-            c.to_string(),
-            FontId::proportional(14.0),
-            Color32::WHITE,
-        );
-        galley.rows[0].row.glyphs[0]
+        crate::text::fonts::first_glyph(fonts, &c.to_string(), FontId::proportional(14.0))
     }
 
     #[test]
@@ -274,6 +269,30 @@ mod tests {
                 .get(&SCHWA),
             Some(&vec![DISCOVERED_FONT.to_owned()])
         );
+    }
+
+    #[test]
+    fn next_provider_is_asked_when_the_units_per_em_is_unsupported() {
+        let zero: Arc<dyn FontProvider> = Arc::new(|_: &FallbackRequest<'_>| {
+            let font = crate::text::font_face::font_with_units_per_em(UBUNTU_LIGHT, 0);
+            Some(FontInsert::new(
+                "zero",
+                FontData::from_owned(font),
+                Vec::new(),
+            ))
+        });
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut fonts = Fonts::new(TextOptions::default(), hack_only())
+            .with_font_providers(vec![zero, recording_provider(&requests, true)]);
+
+        let glyph = first_glyph(&mut fonts, SCHWA);
+        assert!(!glyph.uv_rect.is_nothing());
+        let discovered: Vec<&str> = fonts
+            .discovered_fonts()
+            .iter()
+            .map(|insert| insert.name.as_str())
+            .collect();
+        assert_eq!(discovered, [DISCOVERED_FONT]);
     }
 
     #[test]
