@@ -306,13 +306,47 @@ fn select_word_at(text: &str, ccursor: CCursor) -> CCursorRange {
     let relative_idx = ccursor.index - line_start.index;
     let relative_ccursor = CCursor::new(relative_idx);
 
-    let min = ccursor_previous_word(current_line_text, relative_ccursor);
-    let max = ccursor_next_word(current_line_text, relative_ccursor);
+    // Between a word and what is not a word, the cursor is already at one end of the word.
+    // The next boundary on that side would be the far end of the neighboring word:
+    let [word_before, word_after] = words_beside(current_line_text, relative_idx);
+    let min = if word_after && !word_before {
+        relative_ccursor
+    } else {
+        ccursor_previous_word(current_line_text, relative_ccursor)
+    };
+    let max = if word_before && !word_after {
+        relative_ccursor
+    } else {
+        ccursor_next_word(current_line_text, relative_ccursor)
+    };
 
     CCursorRange::two(
         CCursor::new(line_start.index + min.index),
         CCursor::new(line_start.index + max.index),
     )
+}
+
+/// Does a word end at the cursor, and does a word start there?
+///
+/// Neither, if the cursor is inside of a word, e.g. before the apostrophe in "don't".
+/// As in [`next_word_boundary_char_index`], a `.` is not part of a word.
+fn words_beside(text: &str, index: CharIndex) -> [bool; 2] {
+    let (before, after) = text.split_at(byte_index_from_char_index(text, index).0);
+    let is_word_boundary = before.ends_with('.')
+        || after.starts_with('.')
+        || text
+            .split_word_bound_indices()
+            .any(|(start, _)| start == before.len());
+
+    if is_word_boundary && grapheme::cluster_around(text, index).is_none() {
+        [
+            before.split_word_bounds().next_back(),
+            after.split_word_bounds().next(),
+        ]
+        .map(|word| word.is_some_and(|word| word.chars().any(is_word_char)))
+    } else {
+        [false, false]
+    }
 }
 
 fn select_line_at(text: &str, ccursor: CCursor) -> CCursorRange {
@@ -583,6 +617,33 @@ mod test {
                     assert!(is_boundary(cursor.index), "{text:?}: word at {i}: {word:?}");
                 }
             }
+        }
+    }
+
+    /// A double-click on the first or last letter of a word selects only that word,
+    /// also when the pointer is closer to the edge of the word than to the middle of the letter.
+    #[test]
+    fn select_word_at_the_edge_of_a_word() {
+        let word = |text: &str, index: usize| {
+            let range = select_word_at(text, CCursor::new(index)).as_sorted_char_range();
+            slice_char_range(text, range).to_owned()
+        };
+        for (text, index, expected) in [
+            ("ab cd", 0, "ab"),
+            ("ab cd", 2, "ab"),
+            ("ab cd", 3, "cd"),
+            ("ab cd", 5, "cd"),
+            ("ab-cd", 2, "ab"),
+            ("ab-cd", 3, "cd"),
+            ("www.example.com", 3, "www"),
+            ("www.example.com", 4, "example"),
+            ("don't stop", 3, "don't"),
+            ("don't stop", 4, "don't"),
+            ("don't stop", 5, "don't"),
+            ("cafe\u{301} noir", 5, "cafe\u{301}"),
+            ("one\ntwo", 3, "one"),
+        ] {
+            assert_eq!(word(text, index), expected, "{text:?} at {index}");
         }
     }
 
