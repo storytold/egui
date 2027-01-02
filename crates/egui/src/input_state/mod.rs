@@ -9,11 +9,11 @@ use crate::{
 use crate::{
     data::input::{
         Event, EventFilter, KeyboardShortcut, Modifiers, NUM_POINTER_BUTTONS, PointerButton,
-        RawInput, TouchDeviceId, ViewportInfo,
+        RawInput, TouchDeviceId, TouchId, TouchPhase, ViewportInfo,
     },
     input_state::wheel_state::WheelState,
 };
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use core::time::Duration;
 use std::collections::HashSet;
 
@@ -385,11 +385,16 @@ impl InputState {
 
         let safe_area_insets = new.safe_area_insets.unwrap_or(self.safe_area_insets);
         let viewport_rect = new.screen_rect.unwrap_or(self.viewport_rect);
+        let active_touches: BTreeSet<(TouchDeviceId, TouchId)> = self
+            .touch_states
+            .values()
+            .flat_map(TouchState::active_touch_ids)
+            .collect();
         self.create_touch_states_for_new_devices(&new.events);
+        let pointer = self.pointer.begin_pass(time, &new, options, active_touches);
         for touch_state in self.touch_states.values_mut() {
-            touch_state.begin_pass(time, &new, self.pointer.interact_pos);
+            touch_state.begin_pass(time, &new, pointer.interact_pos);
         }
-        let pointer = self.pointer.begin_pass(time, &new, options);
 
         let mut keys_down = self.keys_down;
         let mut modifiers = self.modifiers;
@@ -1137,7 +1142,13 @@ impl Default for PointerState {
 
 impl PointerState {
     #[must_use]
-    pub(crate) fn begin_pass(mut self, time: f64, new: &RawInput, options: InputOptions) -> Self {
+    pub(crate) fn begin_pass(
+        mut self,
+        time: f64,
+        new: &RawInput,
+        options: InputOptions,
+        mut active_touches: BTreeSet<(TouchDeviceId, TouchId)>,
+    ) -> Self {
         let was_decidedly_dragging = self.is_decidedly_dragging();
 
         self.time = time;
@@ -1191,7 +1202,7 @@ impl PointerState {
                     if pressed {
                         self.press_origin = Some(pos);
                         self.press_start_time = Some(time);
-                        self.has_moved_too_much_for_a_click = false;
+                        self.has_moved_too_much_for_a_click = active_touches.len() >= 2;
 
                         // Would a click ending this press be a double- or triple-click?
                         self.press_click_count = self.click_count(time, pos);
@@ -1240,6 +1251,27 @@ impl PointerState {
                     clear_history_after_velocity_calculation = true;
                 }
                 Event::MouseMoved(delta) => *self.motion.get_or_insert(Vec2::ZERO) += *delta,
+                Event::Touch {
+                    device_id,
+                    id,
+                    phase,
+                    ..
+                } => match phase {
+                    TouchPhase::Start => {
+                        active_touches.insert((*device_id, *id));
+                        if active_touches.len() >= 2 {
+                            self.has_moved_too_much_for_a_click = true;
+                        }
+                    }
+                    TouchPhase::Move => {}
+                    TouchPhase::End => {
+                        active_touches.remove(&(*device_id, *id));
+                    }
+                    TouchPhase::Cancel => {
+                        active_touches.remove(&(*device_id, *id));
+                        self.has_moved_too_much_for_a_click = true;
+                    }
+                },
                 _ => {}
             }
         }
