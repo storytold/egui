@@ -48,6 +48,8 @@ pub enum WgpuSetup {
     /// By default can also be configured with various environment variables:
     /// * `WGPU_BACKEND`: `vulkan`, `dx12`, `metal`, `opengl`, `webgpu`
     /// * `WGPU_POWER_PREF`: `low`, `high` or `none`
+    /// * `WGPU_DX12_PRESENTATION_SYSTEM` defaults to `visual` (`DirectComposition`) on Windows.
+    ///   Set it to `hwnd` for `RenderDoc` capture. This mode lacks window transparency.
     /// * `WGPU_TRACE`: Path to a file to output a wgpu trace file.
     ///
     /// Each instance flag also comes with an environment variable (for details see [`wgpu::InstanceFlags`]):
@@ -238,6 +240,14 @@ impl WgpuSetupCreateNew {
     ///
     /// `eframe` 's winit & web integrations will attempt to fill the display handle automatically if it is left empty.
     pub fn without_display_handle() -> Self {
+        let mut backend_options = wgpu::BackendOptions::from_env_or_default();
+        // A DX12 swapchain on the HWND can bypass DWM and trigger variable refresh
+        // even in windowed apps. On some displays the irregular repaints cause flicker.
+        // Respect explicit choices, in particular `hwnd` for RenderDoc.
+        if cfg!(windows) {
+            backend_options.dx12.presentation_system =
+                wgpu::Dx12SwapchainKind::DxgiFromVisual.with_env();
+        }
         Self {
             instance_descriptor: wgpu::InstanceDescriptor {
                 // Add GL backend, primarily because WebGPU is not stable enough yet.
@@ -245,7 +255,7 @@ impl WgpuSetupCreateNew {
                 backends: wgpu::Backends::from_env()
                     .unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL),
                 flags: wgpu::InstanceFlags::from_build_config().with_env(),
-                backend_options: wgpu::BackendOptions::from_env_or_default(),
+                backend_options,
                 memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
                 display: None,
             },
@@ -328,4 +338,24 @@ pub struct WgpuSetupExisting {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+}
+
+#[test]
+fn dx12_presentation_respects_the_environment() {
+    use wgpu::Dx12SwapchainKind;
+
+    let setup = WgpuSetupCreateNew::without_display_handle();
+    let default = if cfg!(windows) {
+        Dx12SwapchainKind::DxgiFromVisual
+    } else {
+        Dx12SwapchainKind::default()
+    };
+    assert_eq!(
+        setup
+            .instance_descriptor
+            .backend_options
+            .dx12
+            .presentation_system,
+        Dx12SwapchainKind::from_env().unwrap_or(default)
+    );
 }
