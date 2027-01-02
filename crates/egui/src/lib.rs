@@ -494,7 +494,7 @@ pub use self::{
         menu::{self, MenuBar},
         modal, panel, scroll_area,
     },
-    context::{Context, PointerMoveGate, RepaintCause, RequestRepaintInfo},
+    context::{Context, PointerMoveGate, RepaintCause, RequestRepaintInfo, TextCutPublisher},
     data::{
         Key, ScreenshotCallback,
         input::{

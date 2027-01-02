@@ -179,7 +179,7 @@ winit = { version = "0.30.13", default-features = false }
 # The Craft suite's reviewed immutable winit fork, including native lifecycle, clipboard,
 # IME and Latin-letter shortcut support.
 [patch.crates-io]
-winit = { git = "https://github.com/storytold/winit.git", rev = "5ab6af6dfb6b95a3f7dae55f431080c8964792b8" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "b90827427514c0666f1f399aa458f70693bb8ecc" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

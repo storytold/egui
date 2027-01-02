@@ -28,6 +28,9 @@ pub(crate) trait WebPainter {
         capture: Vec<ScreenshotCallback>,
     ) -> Result<(), JsValue>;
 
+    /// Free the textures marked as freed without painting, and drop their waiting images.
+    fn free_textures(&mut self, textures_delta: &mut egui::TexturesDelta);
+
     /// Destroy all resources.
     fn destroy(&mut self);
 }

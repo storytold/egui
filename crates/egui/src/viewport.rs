@@ -327,6 +327,15 @@ pub struct ViewportBuilder {
     pub drag_and_drop: Option<bool>,
     pub taskbar: Option<bool>,
 
+    /// Requests a Windows tool window. Other platforms ignore this option.
+    pub tool_window: Option<bool>,
+
+    /// The viewport whose window owns this one on Windows. See [`Self::with_owner`].
+    pub owner: Option<ViewportId>,
+
+    /// Whether the owner is disabled while this window is shown, on Windows. See [`Self::with_modal`].
+    pub modal: Option<bool>,
+
     pub close_button: Option<bool>,
     pub minimize_button: Option<bool>,
     pub maximize_button: Option<bool>,
@@ -520,10 +529,47 @@ impl ViewportBuilder {
         self
     }
 
-    /// windows: Whether show or hide the window icon in the taskbar.
+    /// windows, X11: Whether show or hide the window icon in the taskbar.
+    ///
+    /// On X11, `false` sets `_NET_WM_STATE_SKIP_TASKBAR`, which taskbars that follow EWMH honor.
     #[inline]
     pub fn with_taskbar(mut self, show: bool) -> Self {
         self.taskbar = Some(show);
+        self
+    }
+
+    /// Requests a Windows tool window without taskbar or Alt-Tab entries.
+    ///
+    /// This option defaults to `false` and is ignored on other platforms.
+    #[inline]
+    pub fn with_tool_window(mut self, tool_window: bool) -> Self {
+        self.tool_window = Some(tool_window);
+        self
+    }
+
+    /// Windows: the window of viewport `owner` owns this viewport's window.
+    ///
+    /// An owned window stays above its owner, is minimized and restored with it, is closed with it,
+    /// and has no taskbar or Alt-Tab entry of its own, as a dialog of that window should.
+    /// The owner is given when the window is created: a window whose owner has no window yet
+    /// opens without one and is created again once the owner has a window. Changing the owner
+    /// recreates the window, and so does a new window for the owner, since Windows destroys owned
+    /// windows with their owner. Other platforms ignore this option.
+    #[inline]
+    pub fn with_owner(mut self, owner: ViewportId) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    /// Windows: while this window is shown, its owner ([`Self::with_owner`]) is disabled, so the
+    /// OS refuses input to the owner as it does under a modal dialog. A click on the owner brings
+    /// this window forward instead.
+    ///
+    /// The owner is enabled again before this window is hidden or closed, once no other shown
+    /// modal window it owns is left. Changing this recreates the window. Other platforms ignore this option.
+    #[inline]
+    pub fn with_modal(mut self, modal: bool) -> Self {
+        self.modal = Some(modal);
         self
     }
 
@@ -747,6 +793,9 @@ impl ViewportBuilder {
             window_level: new_window_level,
             mouse_passthrough: new_mouse_passthrough,
             taskbar: new_taskbar,
+            tool_window: new_tool_window,
+            owner: new_owner,
+            modal: new_modal,
             window_type: new_window_type,
             override_redirect: new_override_redirect,
             monitor: new_monitor,
@@ -921,6 +970,26 @@ impl ViewportBuilder {
         if new_taskbar.is_some() && self.taskbar != new_taskbar {
             self.taskbar = new_taskbar;
             recreate_window = true;
+        }
+
+        if new_tool_window.is_some() && self.tool_window != new_tool_window {
+            let changes_style = tool_window_style_changes(self.tool_window, new_tool_window);
+            self.tool_window = new_tool_window;
+            recreate_window |= changes_style
+                && crate::os::OperatingSystem::from_target_os()
+                    == crate::os::OperatingSystem::Windows;
+        }
+
+        if new_owner.is_some() && self.owner != new_owner {
+            self.owner = new_owner;
+            recreate_window |=
+                crate::os::OperatingSystem::from_target_os() == crate::os::OperatingSystem::Windows;
+        }
+
+        if new_modal.is_some() && self.modal != new_modal {
+            self.modal = new_modal;
+            recreate_window |=
+                crate::os::OperatingSystem::from_target_os() == crate::os::OperatingSystem::Windows;
         }
 
         if new_fullsize_content_view.is_some()
@@ -1333,4 +1402,56 @@ pub struct ImmediateViewport<'a> {
 
     /// The user-code that shows the GUI.
     pub viewport_ui_cb: Box<dyn FnMut(&mut Ui) + 'a>,
+}
+
+/// Whether a tool-window setting change gives the window another style; an unset setting is `false`.
+fn tool_window_style_changes(old: Option<bool>, new: Option<bool>) -> bool {
+    old.unwrap_or(false) != new.unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tool_window_tests {
+    use super::{ViewportBuilder, tool_window_style_changes};
+
+    #[test]
+    fn selecting_the_default_keeps_a_regular_window() {
+        assert!(!tool_window_style_changes(None, Some(false)));
+        assert!(!tool_window_style_changes(Some(false), None));
+        assert!(tool_window_style_changes(None, Some(true)));
+        assert!(tool_window_style_changes(Some(true), Some(false)));
+        let mut builder = ViewportBuilder::default();
+        let (_, recreate) = builder.patch(ViewportBuilder::default().with_tool_window(false));
+        assert!(!recreate);
+        assert_eq!(builder.tool_window, Some(false));
+    }
+    use crate::{os::OperatingSystem, pos2, vec2};
+
+    fn on_windows() -> bool {
+        OperatingSystem::from_target_os() == OperatingSystem::Windows
+    }
+
+    #[test]
+    fn tool_window_is_opt_in_and_changes_recreate_the_viewport() {
+        assert_eq!(ViewportBuilder::default().tool_window, None);
+        let mut builder = ViewportBuilder::default()
+            .with_position(pos2(11.0, 12.0))
+            .with_inner_size(vec2(320.0, 240.0))
+            .with_resizable(true);
+        let (commands, recreate) = builder.patch(ViewportBuilder::default().with_tool_window(true));
+        assert!(commands.is_empty());
+        assert_eq!(recreate, on_windows());
+        assert_eq!(builder.tool_window, Some(true));
+        assert_eq!(builder.position, Some(pos2(11.0, 12.0)));
+        assert_eq!(builder.inner_size, Some(vec2(320.0, 240.0)));
+        assert_eq!(builder.resizable, Some(true));
+        let (commands, recreate) = builder.patch(ViewportBuilder::default());
+        assert!(commands.is_empty());
+        assert!(!recreate);
+        assert_eq!(builder.tool_window, Some(true));
+        let (_, recreate) = builder.patch(ViewportBuilder::default().with_tool_window(true));
+        assert!(!recreate);
+        let (_, recreate) = builder.patch(ViewportBuilder::default().with_tool_window(false));
+        assert_eq!(recreate, on_windows());
+        assert_eq!(builder.tool_window, Some(false));
+    }
 }

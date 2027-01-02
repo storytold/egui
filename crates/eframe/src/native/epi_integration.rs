@@ -329,7 +329,13 @@ impl EpiIntegration {
             self.can_drag_window = true;
         }
 
-        egui_winit.on_window_event(window, event)
+        egui_winit.on_window_event_with_key_capture(window, event, |viewport, translated| {
+            let mut token = None;
+            super::viewport_hooks::with(|hooks| {
+                token = hooks.capture_key_token(viewport, window, translated);
+            });
+            token
+        })
     }
 
     pub fn pre_update(&mut self) {
@@ -348,8 +354,9 @@ impl EpiIntegration {
         app: &mut dyn epi::App,
         viewport_ui_cb: Option<&DeferredViewportUiCallback>,
         raw_input: egui::RawInput,
+        key_tokens: Vec<crate::NativeKeyToken>,
     ) -> egui::FullOutput {
-        let raw_input = self.prepare_raw_input(app, raw_input);
+        let raw_input = self.prepare_raw_input(app, raw_input, key_tokens);
 
         let close_requested = raw_input.viewport().close_requested();
 
@@ -394,8 +401,9 @@ impl EpiIntegration {
         &mut self,
         app: &mut dyn epi::App,
         raw_input: egui::RawInput,
+        key_tokens: Vec<crate::NativeKeyToken>,
     ) -> egui::LogicOutput {
-        let raw_input = self.prepare_raw_input(app, raw_input);
+        let raw_input = self.prepare_raw_input(app, raw_input, key_tokens);
 
         let close_requested = raw_input.viewport().close_requested();
 
@@ -423,13 +431,19 @@ impl EpiIntegration {
         &mut self,
         app: &mut dyn epi::App,
         new_input: egui::RawInput,
+        mut key_tokens: Vec<crate::NativeKeyToken>,
     ) -> egui::RawInput {
         let mut raw_input = core::mem::take(&mut self.pending_raw_input);
+        for token in &mut key_tokens {
+            token.event_index += raw_input.events.len();
+        }
         raw_input.append(new_input); // The new input wins where they overlap
 
         raw_input.time = Some(self.beginning.elapsed().as_secs_f64());
 
-        super::viewport_hooks::with(|hooks| hooks.raw_input(&self.egui_ctx, &mut raw_input));
+        super::viewport_hooks::with(|hooks| {
+            hooks.raw_input_with_key_tokens(&self.egui_ctx, &mut raw_input, &key_tokens);
+        });
         app.raw_input_hook(&self.egui_ctx, &mut raw_input);
 
         raw_input

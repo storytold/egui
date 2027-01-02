@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use winit::{
     application::ApplicationHandler,
+    error::EventLoopError,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::WindowId,
 };
@@ -113,6 +114,31 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             return_result: Ok(()),
             run_and_return,
         }
+    }
+
+    /// Logs an error that ends the run, and keeps it if it is the first one: later errors, from
+    /// events handled before the event loop stops, can follow from it.
+    fn record_error(&mut self, err: crate::Error) {
+        log::error!("Exiting because of error: {err}");
+        if self.return_result.is_ok() {
+            self.return_result = Err(err);
+        }
+    }
+
+    /// The error of a run whose event loop failed with `err`: the eframe error that came before it,
+    /// if there is one, otherwise `err`.
+    fn event_loop_error(self, err: EventLoopError) -> crate::Error {
+        if let Err(first_error) = self.return_result {
+            log::error!("winit event loop returned an error: {err}");
+            first_error
+        } else {
+            err.into()
+        }
+    }
+
+    /// The exit code of a process that ends with this run: 1 after an error, otherwise 0.
+    fn exit_code(&self) -> i32 {
+        i32::from(self.return_result.is_err())
     }
 
     fn handle_event_result(
@@ -229,9 +255,8 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         });
 
         if let Err(err) = combined_result {
-            log::error!("Exiting because of error: {err}");
+            self.record_error(err);
             exit = true;
-            self.return_result = Err(err);
         }
 
         if save {
@@ -247,9 +272,10 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 log::debug!("Quitting - saving app state…");
                 self.winit_app.save_and_destroy();
 
-                log::debug!("Exiting with return code 0");
+                let code = self.exit_code();
+                log::debug!("Exiting with return code {code}");
 
-                std::process::exit(0);
+                std::process::exit(code);
             }
         }
 
@@ -279,8 +305,20 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             #[cfg(not(target_os = "windows"))]
             return Ok(EventResult::Wait);
         }
-        self.winit_app
-            .run_ui_and_paint(event_loop, window_id, PassMode::Full)
+        let result = self
+            .winit_app
+            .run_ui_and_paint(event_loop, window_id, PassMode::Full);
+        // A window only its parent paints (an immediate viewport) asks for that paint at once
+        // while macOS resizes it: it runs now, inside the resize.
+        #[cfg(target_os = "macos")]
+        if let Ok(EventResult::RepaintNow(parent)) = result
+            && parent != window_id
+        {
+            return self
+                .winit_app
+                .run_ui_and_paint(event_loop, parent, PassMode::Full);
+        }
+        result
     }
 
     fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
@@ -726,7 +764,9 @@ fn run_and_return(event_loop: &mut EventLoop<UserEvent>, winit_app: impl WinitAp
     log::trace!("Entering the winit event loop (run_app_on_demand)…");
 
     let mut app = WinitAppWrapper::new(winit_app, true);
-    event_loop.run_app_on_demand(&mut app)?;
+    if let Err(err) = event_loop.run_app_on_demand(&mut app) {
+        return Err(app.event_loop_error(err));
+    }
     log::debug!("eframe window closed");
     app.return_result
 }
@@ -736,7 +776,9 @@ fn run_and_exit(event_loop: EventLoop<UserEvent>, winit_app: impl WinitApp) -> R
 
     // When to repaint what window
     let mut app = WinitAppWrapper::new(winit_app, false);
-    event_loop.run_app(&mut app)?;
+    event_loop
+        .run_app(&mut app)
+        .map_err(|err| app.event_loop_error(err))?;
 
     log::debug!("winit event loop unexpectedly returned");
     Ok(())
@@ -774,7 +816,7 @@ pub fn create_glow<'a>(
     native_options: epi::NativeOptions,
     app_creator: epi::AppCreator<'a>,
     event_loop: &EventLoop<UserEvent>,
-) -> impl ApplicationHandler<UserEvent> + 'a {
+) -> impl EframeHandler + 'a {
     use super::glow_integration::GlowWinitApp;
 
     let glow_eframe = GlowWinitApp::new(event_loop, app_name, native_options, None, app_creator);
@@ -813,7 +855,7 @@ pub fn create_wgpu<'a>(
     native_options: epi::NativeOptions,
     app_creator: epi::AppCreator<'a>,
     event_loop: &EventLoop<UserEvent>,
-) -> impl ApplicationHandler<UserEvent> + 'a {
+) -> impl EframeHandler + 'a {
     use super::wgpu_integration::WgpuWinitApp;
 
     let wgpu_eframe = WgpuWinitApp::new(event_loop, app_name, native_options, None, app_creator);
@@ -822,12 +864,28 @@ pub fn create_wgpu<'a>(
 
 // ----------------------------------------------------------------------------
 
+/// What [`EframeWinitApplication`] needs of the application it runs.
+pub trait EframeHandler: ApplicationHandler<UserEvent> {
+    /// Takes the error that ended the run, if there is one.
+    fn take_error(&mut self) -> Option<crate::Error>;
+}
+
+impl<T: WinitApp> EframeHandler for WinitAppWrapper<T> {
+    fn take_error(&mut self) -> Option<crate::Error> {
+        core::mem::replace(&mut self.return_result, Ok(())).err()
+    }
+}
+
 /// A proxy to the eframe application that implements [`ApplicationHandler`].
 ///
 /// This can be run directly on your own [`EventLoop`] by itself or with other
 /// windows you manage outside of eframe.
+///
+/// An eframe error, such as a window or a renderer that could not be created, makes the event
+/// loop exit (except on iOS, where it cannot exit). The event loop itself does not report the
+/// error: [`Self::take_error`] returns it.
 pub struct EframeWinitApplication<'a> {
-    wrapper: Box<dyn ApplicationHandler<UserEvent> + 'a>,
+    wrapper: Box<dyn EframeHandler + 'a>,
     control_flow: ControlFlow,
 }
 
@@ -881,17 +939,36 @@ impl ApplicationHandler<UserEvent> for EframeWinitApplication<'_> {
 }
 
 impl<'a> EframeWinitApplication<'a> {
-    pub(crate) fn new<T: ApplicationHandler<UserEvent> + 'a>(app: T) -> Self {
+    pub(crate) fn new<T: EframeHandler + 'a>(app: T) -> Self {
         Self {
             wrapper: Box::new(app),
             control_flow: ControlFlow::default(),
         }
     }
 
+    /// Takes the eframe error that ended the run.
+    ///
+    /// Call it after the event loop has returned, or after `pump_eframe_app` has returned
+    /// `EframePumpStatus::Exit`. The exit code there is 0 also after an eframe error.
+    ///
+    /// On iOS the event loop does not return. There, an [`ApplicationHandler`] of your own that
+    /// forwards the events to this application can call it after each event.
+    ///
+    /// Returns `None` when the run ended without an eframe error, and when the error was already
+    /// taken. If there were several errors since the last call, this is the first one; all of them
+    /// are logged.
+    ///
+    /// Errors of the event loop itself are not included: the event loop returns them, or
+    /// `pump_eframe_app` returns an exit code other than 0.
+    pub fn take_error(&mut self) -> Option<crate::Error> {
+        self.wrapper.take_error()
+    }
+
     /// Pump the `EventLoop` to check for and dispatch pending events to this application.
     ///
     /// Returns either the exit code for the application or the final state of the [`ControlFlow`]
-    /// after all events have been dispatched in this iteration.
+    /// after all events have been dispatched in this iteration. The exit code does not tell
+    /// whether an eframe error ended the run: [`Self::take_error`] does.
     ///
     /// This is useful when your [`EventLoop`] is not the main event loop for your application.
     /// See the `external_eventloop_async` example.
@@ -920,7 +997,9 @@ pub enum EframePumpStatus {
     /// Callers should perform the action that is appropriate for the [`ControlFlow`] value.
     Continue(ControlFlow),
 
-    /// The exit code for the application
+    /// The exit code of the event loop for the application
+    ///
+    /// It is 0 also after an eframe error, see [`EframeWinitApplication::take_error`].
     Exit(i32),
 }
 
@@ -932,13 +1011,236 @@ mod tests {
     use egui::ViewportId;
 
     use super::{Duration, EventResult, Instant, PassMode};
+    use super::{EframeHandler as _, EframeWinitApplication, WinitAppWrapper};
     use super::{
         WindowRoute, after_skipping_document_redraw, carry_over_repaints,
         paint_due_logical_root_from_native_callback, route_window, take_quit_documents,
         window_route,
     };
-    use crate::native::windowless_root::RootDeadline;
+    use crate::native::{windowless_root::RootDeadline, winit_integration::WinitApp};
     use winit::window::WindowId;
+
+    /// A [`WinitApp`] without windows. Its run ends at the start.
+    #[derive(Clone, Copy, Default)]
+    struct NoWindows {
+        /// The error that ends the run, if one does.
+        start_error: Option<&'static str>,
+    }
+
+    impl WinitApp for NoWindows {
+        fn egui_ctx(&self) -> Option<&egui::Context> {
+            None
+        }
+
+        fn window(&self, _: WindowId) -> Option<std::sync::Arc<winit::window::Window>> {
+            None
+        }
+
+        fn window_id_from_viewport_id(&self, _: ViewportId) -> Option<WindowId> {
+            None
+        }
+
+        fn save(&mut self) {}
+
+        fn save_and_destroy(&mut self) {}
+
+        fn run_ui_and_paint(
+            &mut self,
+            _: &winit::event_loop::ActiveEventLoop,
+            _: WindowId,
+            _: PassMode,
+        ) -> crate::Result<EventResult> {
+            Ok(EventResult::Wait)
+        }
+
+        fn suspended(
+            &mut self,
+            _: &winit::event_loop::ActiveEventLoop,
+        ) -> crate::Result<EventResult> {
+            Ok(EventResult::Wait)
+        }
+
+        fn resumed(
+            &mut self,
+            _: &winit::event_loop::ActiveEventLoop,
+        ) -> crate::Result<EventResult> {
+            match self.start_error {
+                Some(reason) => Err(crate::Error::UnsupportedConfiguration(reason.to_owned())),
+                None => Ok(EventResult::Exit),
+            }
+        }
+
+        fn device_event(
+            &mut self,
+            _: &winit::event_loop::ActiveEventLoop,
+            _: winit::event::DeviceId,
+            _: winit::event::DeviceEvent,
+        ) -> crate::Result<EventResult> {
+            Ok(EventResult::Wait)
+        }
+
+        fn window_event(
+            &mut self,
+            _: &winit::event_loop::ActiveEventLoop,
+            _: WindowId,
+            _: winit::event::WindowEvent,
+        ) -> crate::Result<EventResult> {
+            Ok(EventResult::Wait)
+        }
+
+        #[cfg(feature = "accesskit")]
+        fn on_accesskit_event(
+            &mut self,
+            _: egui_winit::accesskit_winit::Event,
+        ) -> crate::Result<EventResult> {
+            Ok(EventResult::Wait)
+        }
+    }
+
+    #[test]
+    fn an_event_loop_error_returns_the_recorded_error_if_present() {
+        use winit::error::EventLoopError;
+
+        let app = WinitAppWrapper::new(NoWindows::default(), true);
+        let error = app.event_loop_error(EventLoopError::ExitFailure(2));
+        assert!(
+            matches!(
+                &error,
+                crate::Error::WinitEventLoop(EventLoopError::ExitFailure(2))
+            ),
+            "{error:?}"
+        );
+
+        let mut app = WinitAppWrapper::new(NoWindows::default(), true);
+        app.record_error(crate::Error::UnsupportedConfiguration(
+            "the renderer".to_owned(),
+        ));
+        let error = app.event_loop_error(EventLoopError::ExitFailure(2));
+        assert!(
+            matches!(&error, crate::Error::UnsupportedConfiguration(reason) if reason == "the renderer"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn the_first_error_of_a_run_on_an_external_event_loop_can_be_taken_once() {
+        let mut wrapper = WinitAppWrapper::new(NoWindows::default(), true);
+        assert_eq!(wrapper.exit_code(), 0);
+        for reason in ["the renderer", "what followed from it"] {
+            wrapper.record_error(crate::Error::UnsupportedConfiguration(reason.to_owned()));
+        }
+        assert_eq!(wrapper.exit_code(), 1, "an error is no success");
+
+        let error = wrapper.take_error();
+        assert!(
+            matches!(&error, Some(crate::Error::UnsupportedConfiguration(reason)) if reason == "the renderer"),
+            "{error:?}"
+        );
+        assert!(
+            wrapper.take_error().is_none(),
+            "the error was already taken"
+        );
+
+        wrapper.record_error(crate::Error::UnsupportedConfiguration(
+            "a new error".to_owned(),
+        ));
+        let mut app = EframeWinitApplication::new(wrapper);
+        let error = app.take_error();
+        assert!(
+            matches!(&error, Some(crate::Error::UnsupportedConfiguration(reason)) if reason == "a new error"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_run_without_an_error_has_none_to_take() {
+        let mut app = EframeWinitApplication::new(WinitAppWrapper::new(NoWindows::default(), true));
+        assert!(app.take_error().is_none());
+    }
+
+    /// The start fails in a real event loop. `run_and_return` returns the error, `take_error` does
+    /// after the event loop was pumped and after it was run, and a process that ends with the run
+    /// (a child process of this test) has exit code 1. It has exit code 0 without an error.
+    #[cfg(all(target_os = "linux", feature = "x11"))]
+    #[test]
+    #[ignore = "requires an X11 display, for example `xvfb-run`"]
+    fn a_failed_start_ends_the_event_loop_with_its_error() -> crate::Result {
+        use winit::platform::x11::EventLoopBuilderExtX11 as _;
+
+        const CHILD: &str = "EFRAME_FAILED_START_CHILD";
+        // The test harness exits with 0 if no test runs and 101 if a test fails.
+        const ERROR_CHECKED: i32 = 42;
+
+        #[track_caller]
+        fn assert_no_renderer(error: Option<&crate::Error>) {
+            assert!(
+                matches!(error, Some(crate::Error::UnsupportedConfiguration(reason)) if reason == "no renderer"),
+                "{error:?}"
+            );
+        }
+
+        // X11 retains the exit code, so each case needs its own process and event loop.
+        let Some(child) = std::env::var_os(CHILD) else {
+            let test_exe = std::env::current_exe().expect("this test's path");
+            for (child, code) in [
+                ("run_and_return", ERROR_CHECKED),
+                ("pump", ERROR_CHECKED),
+                ("run_app", ERROR_CHECKED),
+                ("fails", 1),
+                ("ends", 0),
+            ] {
+                let status = std::process::Command::new(&test_exe)
+                    .args([
+                        "--exact",
+                        "native::run::tests::a_failed_start_ends_the_event_loop_with_its_error",
+                        "--ignored",
+                    ])
+                    .env(CHILD, child)
+                    .status()
+                    .expect("the child process starts");
+                assert_eq!(status.code(), Some(code), "the child {child}");
+            }
+            return Ok(());
+        };
+
+        let mut event_loop = winit::event_loop::EventLoop::<super::UserEvent>::with_user_event()
+            .with_x11()
+            .with_any_thread(true)
+            .build()?;
+        let failing = NoWindows {
+            start_error: Some("no renderer"),
+        };
+
+        match child.to_str().expect("a UTF-8 child case") {
+            "run_and_return" => {
+                let result = super::run_and_return(&mut event_loop, failing);
+                assert_no_renderer(result.as_ref().err());
+            }
+            "pump" => {
+                let mut app = EframeWinitApplication::new(WinitAppWrapper::new(failing, true));
+                let status = app.pump_eframe_app(&mut event_loop, Some(Duration::ZERO));
+                assert!(matches!(status, super::EframePumpStatus::Exit(0)));
+                assert_no_renderer(app.take_error().as_ref());
+            }
+            "run_app" => {
+                let mut app = EframeWinitApplication::new(WinitAppWrapper::new(failing, true));
+                event_loop.run_app(&mut app)?;
+                assert_no_renderer(app.take_error().as_ref());
+            }
+            "fails" | "ends" => {
+                let app = if child == "fails" {
+                    failing
+                } else {
+                    NoWindows::default()
+                };
+                super::run_and_exit(event_loop, app)?;
+                unreachable!("the process ends with the run");
+            }
+            _ => panic!("unknown child case {child:?}"),
+        }
+        #[expect(clippy::exit)]
+        std::process::exit(ERROR_CHECKED);
+    }
 
     #[test]
     fn native_full_document_repaint_runs_inline_and_consumes_only_due_root_work() {

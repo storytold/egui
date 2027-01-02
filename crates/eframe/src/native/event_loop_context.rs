@@ -52,3 +52,21 @@ pub fn with_event_loop_context(event_loop: &ActiveEventLoop, f: impl FnOnce()) {
     let _guard = EventLoopGuard::new(event_loop);
     f();
 }
+
+/// Deliver immediate-viewport output with the event loop needed to create bitmap cursors.
+/// Keep the standard output path when no native event loop is active.
+pub fn handle_platform_output(
+    state: &mut egui_winit::State,
+    window: &winit::window::Window,
+    output: egui::PlatformOutput,
+) {
+    let mut pending = Some(output);
+    let _ = with_current_event_loop(|event_loop| {
+        if let Some(output) = pending.take() {
+            state.handle_platform_output_with_event_loop(window, event_loop, output);
+        }
+    });
+    if let Some(output) = pending {
+        state.handle_platform_output(window, output);
+    }
+}

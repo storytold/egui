@@ -435,6 +435,10 @@ impl core::hash::Hash for LayoutSection {
 // ----------------------------------------------------------------------------
 
 /// Helper trait for all types that can be parsed as a [`font_types::Tag`].
+///
+/// A `u32` or a 4-byte array becomes a tag with exactly those bytes, whether or not they follow the
+/// OpenType tag rules, so a tag copied from a font file (such as an `fvar` axis tag that starts with a
+/// space) never panics. A `&str` panics unless it is a valid tag.
 pub trait IntoTag {
     fn into_tag(self) -> font_types::Tag;
 }
@@ -456,14 +460,14 @@ impl IntoTag for u32 {
 impl IntoTag for [u8; 4] {
     #[inline(always)]
     fn into_tag(self) -> font_types::Tag {
-        font_types::Tag::new_checked(&self).expect("Invalid variation axis tag")
+        font_types::Tag::new(&self)
     }
 }
 
 impl IntoTag for &[u8; 4] {
     #[inline(always)]
     fn into_tag(self) -> font_types::Tag {
-        font_types::Tag::new_checked(self).expect("Invalid variation axis tag")
+        font_types::Tag::new(self)
     }
 }
 
@@ -1743,5 +1747,24 @@ impl Galley {
         }
 
         self.cursor_from_layout(layout_cursor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_tags_that_break_the_tag_rules_keep_their_bytes() {
+        let coords = VariationCoords::new([(*b" wgh", 400.0), (*b"wdth", 75.0)]);
+        assert_eq!(coords.as_ref()[0].0.to_be_bytes(), *b" wgh");
+        assert_eq!(coords.as_ref()[1].0.to_be_bytes(), *b"wdth");
+
+        let mut pushed = VariationCoords::default();
+        pushed.push(b"\0\0\0\0", 1.0);
+        assert_eq!(pushed.as_ref()[0].0.to_be_bytes(), [0; 4]);
+
+        let features = FontFeatures::new([(b" ab ", 1)]);
+        assert_eq!(features.0[0].0.to_be_bytes(), *b" ab ");
     }
 }

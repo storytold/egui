@@ -33,6 +33,13 @@ pub struct Button<'a> {
     corner_radius: Option<CornerRadius>,
     selected: Option<bool>,
     limit_image_size: bool,
+
+    /// How many atoms [`Self::left_text`] put at the start.
+    left_len: usize,
+
+    /// Where [`Self::shortcut_text`] put its atoms, after the `left_len` ones: their offset and
+    /// count. In right-to-left they move to the start, after the left text.
+    shortcut: Option<(usize, usize)>,
     classes: Classes,
 }
 
@@ -68,6 +75,8 @@ impl<'a> Button<'a> {
             corner_radius: None,
             selected: None,
             limit_image_size: false,
+            left_len: 0,
+            shortcut: None,
             classes: Classes::default(),
         }
     }
@@ -248,9 +257,13 @@ impl<'a> Button<'a> {
     ///
     /// The text can be created with [`crate::Context::format_shortcut`].
     ///
+    /// With [`crate::Style::right_to_left`] the shortcut is on the left and the contents after it,
+    /// while [`Self::left_text`] and [`Self::right_text`] stay on their sides.
+    ///
     /// See also [`Self::right_text`].
     #[inline]
     pub fn shortcut_text(mut self, shortcut_text: impl IntoAtoms<'a>) -> Self {
+        let start = self.layout.atoms.len() - self.left_len;
         self.layout.push_right(Atom::grow());
 
         for mut atom in shortcut_text.into_atoms() {
@@ -260,6 +273,7 @@ impl<'a> Button<'a> {
             };
             self.layout.push_right(atom);
         }
+        self.shortcut = Some((start, self.layout.atoms.len() - self.left_len - start));
 
         self
     }
@@ -268,9 +282,11 @@ impl<'a> Button<'a> {
     #[inline]
     pub fn left_text(mut self, left_text: impl IntoAtoms<'a>) -> Self {
         self.layout.push_left(Atom::grow());
+        self.left_len += 1;
 
         for atom in left_text.into_atoms() {
             self.layout.push_left(atom);
+            self.left_len += 1;
         }
 
         self
@@ -337,8 +353,22 @@ impl<'a> Button<'a> {
             corner_radius,
             selected,
             limit_image_size,
+            left_len,
+            shortcut,
             classes,
         } = self;
+
+        let text = layout.text().map(String::from);
+
+        // Right-to-left: the shortcut and the grow before it move from after the contents to
+        // before them, as `[shortcut, grow]`. The left and right text keep their sides.
+        if let Some((start, len)) = shortcut
+            && ui.style().right_to_left
+        {
+            let after_left = &mut layout.atoms[left_len..];
+            after_left[..start + len].rotate_right(len);
+            after_left[..len].rotate_left(1);
+        }
 
         if limit_image_size {
             layout.map_atoms(|atom| {
@@ -349,8 +379,6 @@ impl<'a> Button<'a> {
                 }
             });
         }
-
-        let text = layout.text().map(String::from);
 
         let id = ui.next_auto_id();
         let ButtonStyle {

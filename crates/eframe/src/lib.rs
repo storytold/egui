@@ -213,7 +213,13 @@ pub use native::run::EframeWinitApplication;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
-pub use native::viewport_hooks::{ViewportHooks, ViewportWindowKey};
+pub use native::viewport_hooks::{NativeKeyToken, ViewportHooks, ViewportWindowKey};
+
+#[cfg(target_os = "windows")]
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+pub use egui_winit::{
+    WindowsClipboardOutput, WindowsClipboardPublication, WindowsClipboardPublisher,
+};
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
@@ -365,7 +371,13 @@ pub fn run_native_ext(
 ///         &eventloop,
 ///     );
 ///
-///     eventloop.run_app(&mut winit_app)?;
+///     let result = eventloop.run_app(&mut winit_app);
+///
+///     // The event loop does not return the errors of eframe, such as a renderer that failed to start.
+///     if let Some(err) = winit_app.take_error() {
+///         return Err(err);
+///     }
+///     result?;
 ///
 ///     Ok(())
 /// }

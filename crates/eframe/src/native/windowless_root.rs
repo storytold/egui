@@ -149,6 +149,22 @@ impl FailedOpens {
     }
 }
 
+/// Create a document window, move and size it to its restored geometry, then attach its surface.
+///
+/// The surface is configured at the window's inner size when it attaches. On Wayland a size
+/// request takes effect at once and sends no resize event, so the geometry is restored first.
+/// Returns the window, its surface and what `restore` returned (bounds still pending, if any).
+pub(super) fn open_document_window<W, S, G>(
+    create: impl FnOnce() -> Result<W, (ViewportOpenStage, crate::Error)>,
+    restore: impl FnOnce(&W) -> G,
+    attach: impl FnOnce(&W) -> Result<S, (ViewportOpenStage, crate::Error)>,
+) -> Result<(W, S, G), (ViewportOpenStage, crate::Error)> {
+    let window = create()?;
+    let restored = restore(&window);
+    let surface = attach(&window)?;
+    Ok((window, surface, restored))
+}
+
 #[cfg(test)]
 mod tests {
     use core::{cell::Cell, time::Duration};
@@ -323,6 +339,29 @@ mod tests {
                 .is_some()
         );
     }
+
+    #[test]
+    fn document_surface_attaches_at_the_restored_window_size() {
+        let builder_size = (400, 240);
+        let restored_size = (800, 600);
+        let opened = open_document_window(
+            || Ok(Cell::new(builder_size)),
+            |window| {
+                window.set(restored_size);
+                Some("pending bounds")
+            },
+            |window| Ok(window.get()),
+        );
+        let Ok((window, surface_size, pending)) = opened else {
+            panic!("the document opens");
+        };
+        assert_eq!(
+            surface_size, restored_size,
+            "the surface is configured at the restored size, not the builder's"
+        );
+        assert_eq!(window.get(), surface_size);
+        assert_eq!(pending, Some("pending bounds"));
+    }
 }
 
 #[cfg(any(
@@ -422,11 +461,13 @@ pub(super) fn create_document_window(
     ctx: &egui::Context,
     event_loop: &winit::event_loop::ActiveEventLoop,
     builder: &egui::ViewportBuilder,
+    owner: Option<egui_winit::OwnerHandle>,
 ) -> Result<winit::window::Window, winit::error::OsError> {
     let attributes =
         egui_winit::create_winit_window_attributes_with_startup_notify(ctx, builder.clone(), false);
     let attributes =
         egui_winit::apply_monitor_to_window_attributes(attributes, builder, event_loop);
+    let attributes = egui_winit::apply_owner_to_window_attributes(attributes, owner);
     let window = event_loop.create_window(attributes)?;
     egui_winit::apply_viewport_builder_to_window(ctx, &window, builder);
     Ok(window)

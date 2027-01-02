@@ -53,6 +53,7 @@ impl FullOutput {
         } = newer;
 
         self.platform_output.append(platform_output);
+        self.textures_delta.discard_freed(); // Only `self.shapes`, replaced below, used them
         self.textures_delta.append(textures_delta);
         self.shapes = shapes; // Only paint the latest
         self.pixels_per_point = pixels_per_point; // Use latest
@@ -1210,6 +1211,43 @@ impl WidgetInfo {
 mod tests {
     use super::*;
     use crate::{IMEPurpose, Id, Rect, pos2};
+
+    #[test]
+    fn append_discards_only_the_older_freed_texture_image() {
+        use crate::{Color32, ColorImage, TextureOptions};
+        use epaint::textures::TextureManager;
+
+        let mut textures = TextureManager::default();
+        let older_id = textures.alloc(
+            "older".to_owned(),
+            ColorImage::filled([1, 1], Color32::WHITE).into(),
+            TextureOptions::LINEAR,
+        );
+        textures.free(older_id);
+        let mut older = FullOutput {
+            textures_delta: textures.take_delta(),
+            ..Default::default()
+        };
+
+        let newer_id = textures.alloc(
+            "newer".to_owned(),
+            ColorImage::filled([1, 1], Color32::RED).into(),
+            TextureOptions::LINEAR,
+        );
+        textures.free(newer_id);
+        older.append(FullOutput {
+            textures_delta: textures.take_delta(),
+            ..Default::default()
+        });
+
+        let delta = &mut older.textures_delta;
+        assert_eq!(delta.set.len(), 1);
+        assert!(delta.set.contains_key(&newer_id), "keep the newer image");
+        assert_eq!(delta.free.len(), 2);
+        assert!(delta.free.contains(&older_id), "keep the older free");
+        assert!(delta.free.contains(&newer_id), "keep the newer free");
+        delta.clear();
+    }
 
     fn ime(owner: Id, generation: u64, text: IMESurroundingText) -> IMEOutput {
         IMEOutput {

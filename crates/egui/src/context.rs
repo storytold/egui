@@ -401,6 +401,9 @@ impl ViewportRepaintInfo {
 pub type PointerMoveGate =
     Arc<dyn Fn(&Context, ViewportId, Option<Pos2>, Pos2) -> bool + Send + Sync>;
 
+/// Publishes text selected for Cut from the given viewport. Returns whether publication succeeded.
+pub type TextCutPublisher = Arc<dyn Fn(ViewportId, &str) -> bool + Send + Sync>;
+
 // ----------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -450,6 +453,7 @@ struct ContextImpl {
 
     /// Asked by an integration whether a pointer move needs a pass ([`Context::set_pointer_move_gate`]).
     pointer_move_gate: Option<PointerMoveGate>,
+    text_cut_publisher: Option<TextCutPublisher>,
 
     /// A move of a window runs no pass by itself ([`Context::set_window_move_needs_pass`]).
     window_move_skips_pass: bool,
@@ -762,6 +766,29 @@ impl ContextImpl {
 
     fn all_viewport_ids(&self) -> ViewportIdSet {
         core::iter::chain(self.viewports.keys().copied(), [ViewportId::ROOT]).collect()
+    }
+
+    /// The viewports kept by `end_pass`.
+    ///
+    /// Drops viewports whose parent was already gone and unused children of the current viewport.
+    /// Descendants of a viewport removed in this pass can be removed in later passes.
+    fn live_viewport_ids_after_pass(&self) -> ViewportIdSet {
+        let ended_viewport_id = self.viewport_id();
+        let all_viewport_ids = self.all_viewport_ids();
+
+        all_viewport_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                if *id == ViewportId::ROOT {
+                    return true;
+                }
+
+                let parent = self.viewport_parents.get(id).copied().unwrap_or_default();
+                all_viewport_ids.contains(&parent)
+                    && (parent != ended_viewport_id || self.viewports[id].used)
+            })
+            .collect()
     }
 
     /// The current active viewport
@@ -2140,6 +2167,22 @@ impl Context {
         self.send_cmd(crate::OutputCommand::CopyText(text));
     }
 
+    /// Sets the publisher that [`crate::TextEdit`] uses to publish a nonempty selection from a regular text field on Cut.
+    /// A failed publication keeps the selection. With `None`, [`crate::TextEdit`] sends a clipboard output command.
+    pub fn set_text_cut_publisher(&self, publisher: Option<TextCutPublisher>) {
+        self.write(|ctx| ctx.text_cut_publisher = publisher);
+    }
+
+    pub(crate) fn publish_text_cut(&self, text: &str) -> bool {
+        let publisher = self.read(|ctx| ctx.text_cut_publisher.clone());
+        if let Some(publisher) = publisher {
+            publisher(self.viewport_id(), text)
+        } else {
+            self.copy_text(text.to_owned());
+            true
+        }
+    }
+
     /// Copy the given image to the system clipboard.
     ///
     /// Note that in web applications, the clipboard is only accessible in secure contexts (e.g.,
@@ -3088,7 +3131,8 @@ impl Context {
     /// (e.g. derived from a widget [`Id`]),
     /// or the callers will fight over the same texture, re-uploading it every frame.
     ///
-    /// If this is not called for a full frame, the cache entry is evicted,
+    /// Once every viewport that called this has run a full pass without calling it, or has closed,
+    /// the cache entry is evicted,
     /// dropping both the cached [`ImageData`] (the CPU-side pixels)
     /// and the cached [`TextureHandle`].
     /// Dropping the handle also frees the texture itself,
@@ -3187,7 +3231,18 @@ impl Context {
         #[cfg(debug_assertions)]
         self.debug_painting();
 
-        let mut output = self.write(|ctx| ctx.end_pass());
+        // The loaders lock the context while they load, so call them without holding its lock.
+        // They must evict before the texture delta of this pass is taken.
+        let (loaders, viewport_id, live_viewports) = self.read(|ctx| {
+            (
+                Arc::clone(&ctx.loaders),
+                ctx.viewport_id(),
+                ctx.live_viewport_ids_after_pass(),
+            )
+        });
+        loaders.end_viewport_pass(viewport_id, self.cumulative_pass_nr(), &live_viewports);
+
+        let mut output = self.write(|ctx| ctx.end_pass(&live_viewports));
 
         let plugins = self.read(|ctx| ctx.plugins.ordered_plugins());
         plugins.on_output(self, &mut output);
@@ -3390,17 +3445,18 @@ impl Context {
 }
 
 impl ContextImpl {
-    fn end_pass(&mut self) -> FullOutput {
+    fn end_pass(&mut self, live_viewports: &ViewportIdSet) -> FullOutput {
         let ended_viewport_id = self.viewport_id();
         let viewport = self.viewports.entry(ended_viewport_id).or_default();
         let pixels_per_point = viewport.input.pixels_per_point;
 
-        self.loaders.end_pass(viewport.repaint.cumulative_pass_nr);
-
         viewport.repaint.cumulative_pass_nr += 1;
 
-        self.memory
-            .end_pass(&viewport.this_pass.used_ids, &viewport.this_pass.widgets);
+        self.memory.end_pass(
+            &viewport.this_pass.used_ids,
+            &viewport.this_pass.widgets,
+            live_viewports,
+        );
 
         if let Some(fonts) = self.fonts.as_mut() {
             let tex_mngr = &mut self.tex_manager.0.write();
@@ -3578,7 +3634,12 @@ impl ContextImpl {
             })
             .collect();
 
+        // The resumed viewport, or the root viewport after the outermost pass.
+        let viewport_id = self.viewport_id();
+
         if is_last {
+            self.memory.caches.set_viewport_id(viewport_id);
+
             // Remove dead viewports:
             self.viewports.retain(|id, _| all_viewport_ids.contains(id));
             debug_assert!(
@@ -3599,7 +3660,6 @@ impl ContextImpl {
                 });
             }
         } else {
-            let viewport_id = self.viewport_id();
             self.memory.set_viewport_id(viewport_id);
         }
 
@@ -4655,6 +4715,13 @@ impl Context {
         let same = shift.is_none();
         let retain_paint = same && !records.paints_callback();
         self.write(|ctx| {
+            for widget in &records.widgets {
+                if widget.enabled && widget.sense.is_focusable() {
+                    let widget = shift.widget(widget);
+                    ctx.memory
+                        .replay_focusable(widget.id, widget.layer_id, widget.rect);
+                }
+            }
             let viewport = ctx.viewport();
             for (layer, shapes) in &records.shapes {
                 let list = viewport.graphics.entry(*layer);
