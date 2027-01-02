@@ -977,6 +977,11 @@ pub struct Row {
     /// One for each `char`.
     pub glyphs: Vec<Glyph>,
 
+    /// Shaping-cluster starts, aligned with `glyphs` when the row was laid out.
+    /// `None` for serialized rows created before this metadata was stored.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) cluster_starts: Option<Vec<bool>>,
+
     /// Is the paragraph this row belongs to right-to-left?
     ///
     /// See [`LayoutJob::direction`].
@@ -1213,13 +1218,44 @@ impl Row {
         match self.glyphs.get(column.0) {
             Some(glyph) if glyph.is_rtl() => glyph.max_x(),
             Some(glyph) => glyph.pos.x,
-            None => match self.glyphs.last() {
-                Some(last) if last.is_rtl() => last.pos.x,
+            None => match self.glyphs.as_slice() {
+                [.., last] if last.is_rtl() => self.rtl_end_x(self.glyphs.len() - 1),
                 // A right-to-left row can end in left-to-right text, placed anywhere on it:
-                Some(last) if self.glyphs.iter().any(Glyph::is_rtl) => last.max_x(),
+                [.., last] if self.glyphs.iter().any(Glyph::is_rtl) => last.max_x(),
                 _ => self.size.x,
             },
         }
+    }
+
+    /// The left edge of the advancing glyphs in the shaping cluster containing the specified glyph.
+    pub(super) fn rtl_end_x(&self, glyph_index: usize) -> f32 {
+        let Some(glyph) = self.glyphs.get(glyph_index) else {
+            return self.size.x;
+        };
+
+        let Some(starts) = self.cluster_starts.as_deref().filter(|starts| {
+            starts.len() == self.glyphs.len() && starts.first().copied() == Some(true)
+        }) else {
+            // Older serialized rows have no cluster map. Preserve their previous behavior.
+            return glyph.pos.x;
+        };
+        let Some(cluster_start) = starts[..=glyph_index]
+            .iter()
+            .rposition(|&is_start| is_start)
+        else {
+            // A malformed map with no initial boundary cannot identify this cluster.
+            return glyph.pos.x;
+        };
+
+        let mut advancing_left = self.glyphs[cluster_start..=glyph_index]
+            .iter()
+            .filter(|glyph| glyph.advance_width > 0.0)
+            .map(|glyph| glyph.pos.x)
+            .min_by(f32::total_cmp);
+
+        // A cluster without advancing glyphs has no advance edge. Retain the requested
+        // glyph's anchor, matching the old single-glyph and all-zero-width behavior.
+        advancing_left.take().unwrap_or(glyph.pos.x)
     }
 
     /// The x ranges covered by the chars in `chars`, from left to right, in row-relative coordinates.
