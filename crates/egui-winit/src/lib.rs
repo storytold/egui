@@ -3142,15 +3142,13 @@ impl State {
             .push(egui::Event::PointerMoved(pos_in_points));
     }
 
-    fn emit_touch_primary_button(&mut self, pressed: bool) {
-        if let Some(pos) = self.pointer_pos_in_points {
-            self.egui_input.events.push(egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: self.modifiers,
-            });
-        }
+    fn emit_touch_primary_button(&mut self, pos_in_points: egui::Pos2, pressed: bool) {
+        self.egui_input.events.push(egui::Event::PointerButton {
+            pos: pos_in_points,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: self.modifiers,
+        });
     }
 
     fn on_touch(&mut self, window: &Window, touch: &winit::event::Touch) {
@@ -3187,6 +3185,10 @@ impl State {
 
         match touch.phase {
             winit::event::TouchPhase::Started => {
+                let prev_primary_pos = self
+                    .pointer_touch_id
+                    .and_then(|id| self.active_touches.get(&id).copied())
+                    .or(self.pointer_pos_in_points);
                 self.active_touches.insert(touch.id, pos_in_points);
 
                 if self.active_touches.len() >= 2 {
@@ -3195,9 +3197,14 @@ impl State {
 
                 if self.multi_touch_active {
                     if self.pointer_touch_id.take().is_some() {
-                        // Release the emulated primary button at its previous single-touch
-                        // position before moving the pointer to the multi-touch centroid.
-                        self.emit_touch_primary_button(false);
+                        // Abort any in-flight drag-and-drop payload and release the emulated
+                        // primary button at its previous single-touch position before moving
+                        // the pointer to the multi-touch centroid.
+                        egui::DragAndDrop::clear_payload(&self.egui_ctx);
+                        self.emit_touch_primary_button(
+                            prev_primary_pos.unwrap_or(pos_in_points),
+                            false,
+                        );
                     }
                     if let Some(centroid) = self.active_touch_centroid() {
                         self.emit_touch_pointer_moved(centroid);
@@ -3206,7 +3213,7 @@ impl State {
                 {
                     self.pointer_touch_id = Some(touch.id);
                     self.emit_touch_pointer_moved(pos_in_points);
-                    self.emit_touch_primary_button(true);
+                    self.emit_touch_primary_button(pos_in_points, true);
                 }
             }
             winit::event::TouchPhase::Moved => {
@@ -3223,25 +3230,42 @@ impl State {
                 }
             }
             winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled => {
-                self.active_touches.remove(&touch.id);
+                let removed_pos = self.active_touches.remove(&touch.id);
+                let is_cancelled = touch.phase == winit::event::TouchPhase::Cancelled;
+                if is_cancelled
+                    && (removed_pos.is_some()
+                        || self.multi_touch_active
+                        || self.pointer_touch_id == Some(touch.id))
+                {
+                    egui::DragAndDrop::clear_payload(&self.egui_ctx);
+                }
 
                 if self.multi_touch_active {
-                    if self.pointer_touch_id.take().is_some() {
-                        self.emit_touch_primary_button(false);
+                    if let Some(primary_id) = self.pointer_touch_id.take() {
+                        egui::DragAndDrop::clear_payload(&self.egui_ctx);
+                        let release_pos = if primary_id == touch.id {
+                            removed_pos
+                        } else {
+                            self.active_touches.get(&primary_id).copied()
+                        }
+                        .or(self.pointer_pos_in_points)
+                        .unwrap_or(pos_in_points);
+                        self.emit_touch_primary_button(release_pos, false);
                     }
                     if self.active_touches.is_empty() {
                         self.multi_touch_active = false;
                         self.pointer_touch_id = None;
                         self.pointer_pos_in_points = None;
                         self.egui_input.events.push(egui::Event::PointerGone);
-                    } else if self.active_touches.len() >= 2
-                        && let Some(centroid) = self.active_touch_centroid()
-                    {
+                    } else if let Some(centroid) = self.active_touch_centroid() {
                         self.emit_touch_pointer_moved(centroid);
                     }
                 } else if self.pointer_touch_id == Some(touch.id) {
                     self.pointer_touch_id = None;
-                    self.emit_touch_primary_button(false);
+                    let release_pos = removed_pos
+                        .or(self.pointer_pos_in_points)
+                        .unwrap_or(pos_in_points);
+                    self.emit_touch_primary_button(release_pos, false);
                     // The pointer should vanish completely to not get any
                     // hover effects
                     self.pointer_pos_in_points = None;
@@ -7671,9 +7695,14 @@ mod tests {
         );
         assert!(state.multi_touch_active);
         assert_eq!(state.pointer_touch_id, None);
-        assert!(
-            state.pointer_pos_in_points.is_some(),
-            "pointer must NOT vanish while finger 1 is still touching"
+        assert_eq!(
+            state.pointer_pos_in_points,
+            Some(egui::pos2(500.0, 200.0)),
+            "pointer must jump to remaining finger 1 instead of lingering at the old 2-finger centroid"
+        );
+        assert_eq!(
+            state.egui_input.events.last(),
+            Some(&egui::Event::PointerMoved(egui::pos2(500.0, 200.0)))
         );
         assert!(!state.egui_input.events.contains(&egui::Event::PointerGone));
         assert!(
@@ -7893,6 +7922,243 @@ mod tests {
         assert_eq!(
             state.egui_input.events.last(),
             Some(&egui::Event::PointerGone)
+        );
+    }
+
+    fn run_dnd_pass(
+        state: &mut State,
+        time: f64,
+        source_rect: egui::Rect,
+        target_rect: egui::Rect,
+    ) -> Option<&'static str> {
+        let mut dropped = None;
+        let mut input = state.egui_input.take();
+        input.time = Some(time);
+        state
+            .egui_ctx
+            .run_ui(input, |ui| {
+                let source = ui.allocate_rect(source_rect, egui::Sense::drag());
+                source.dnd_set_drag_payload("tile-payload");
+
+                let target = ui.allocate_rect(target_rect, egui::Sense::hover());
+                dropped = target
+                    .dnd_release_payload::<&'static str>()
+                    .map(|payload| *payload);
+            })
+            .drop_without_applying_deltas();
+        dropped
+    }
+
+    #[test]
+    fn second_finger_aborts_active_touch_drag_without_dropping_onto_centroid_target() {
+        let ppp = 1.0_f32;
+        let mut state = test_state(ppp);
+        let source_rect =
+            egui::Rect::from_center_size(egui::pos2(60.0, 100.0), egui::vec2(60.0, 60.0));
+        let target_rect =
+            egui::Rect::from_center_size(egui::pos2(200.0, 100.0), egui::vec2(80.0, 80.0));
+
+        // Initial layout pass so source and target rects are registered for hit-testing.
+        assert_eq!(
+            run_dnd_pass(&mut state, 0.0, source_rect, target_rect),
+            None
+        );
+
+        // Finger 0 starts dragging from `source_rect` (60, 100) to (80, 100).
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(0, winit::event::TouchPhase::Started, 60.0, 100.0),
+        );
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(0, winit::event::TouchPhase::Moved, 80.0, 100.0),
+        );
+        assert_eq!(
+            run_dnd_pass(&mut state, 0.016, source_rect, target_rect),
+            None
+        );
+        assert!(egui::DragAndDrop::has_payload_of_type::<&'static str>(
+            &state.egui_ctx
+        ));
+
+        // Finger 1 lands at (320, 100): the 2-finger centroid is (200, 100), directly inside
+        // `target_rect`. The synthetic primary release must abort the drag without dropping!
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(1, winit::event::TouchPhase::Started, 320.0, 100.0),
+        );
+        assert!(!egui::DragAndDrop::has_any_payload(&state.egui_ctx));
+        assert_eq!(
+            run_dnd_pass(&mut state, 0.032, source_rect, target_rect),
+            None,
+            "2nd finger transition to multi-touch must not complete a DragAndDrop drop"
+        );
+        assert!(!egui::DragAndDrop::has_any_payload(&state.egui_ctx));
+        assert!(!state.egui_ctx.input(|i| i.pointer.primary_down()));
+    }
+
+    #[test]
+    fn touch_cancelled_aborts_active_touch_drag_without_dropping_while_touch_ended_drops() {
+        let ppp = 1.0_f32;
+        let mut state = test_state(ppp);
+        let source_rect =
+            egui::Rect::from_center_size(egui::pos2(60.0, 100.0), egui::vec2(60.0, 60.0));
+        let target_rect =
+            egui::Rect::from_center_size(egui::pos2(200.0, 100.0), egui::vec2(80.0, 80.0));
+
+        assert_eq!(
+            run_dnd_pass(&mut state, 0.0, source_rect, target_rect),
+            None
+        );
+
+        // 1. Cancelled single-finger drag directly over `target_rect` must NOT drop.
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(0, winit::event::TouchPhase::Started, 60.0, 100.0),
+        );
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(0, winit::event::TouchPhase::Moved, 200.0, 100.0),
+        );
+        assert_eq!(
+            run_dnd_pass(&mut state, 0.016, source_rect, target_rect),
+            None
+        );
+        assert!(egui::DragAndDrop::has_payload_of_type::<&'static str>(
+            &state.egui_ctx
+        ));
+
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(0, winit::event::TouchPhase::Cancelled, 200.0, 100.0),
+        );
+        assert!(!egui::DragAndDrop::has_any_payload(&state.egui_ctx));
+        assert_eq!(
+            run_dnd_pass(&mut state, 0.032, source_rect, target_rect),
+            None,
+            "cancelled touch over a drop zone must clear payload instead of dropping"
+        );
+        assert!(!state.egui_ctx.input(|i| i.pointer.primary_down()));
+
+        // 2. Normal single-finger `TouchPhase::Ended` over `target_rect` MUST still drop.
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(1, winit::event::TouchPhase::Started, 60.0, 100.0),
+        );
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(1, winit::event::TouchPhase::Moved, 200.0, 100.0),
+        );
+        assert_eq!(
+            run_dnd_pass(&mut state, 0.048, source_rect, target_rect),
+            None
+        );
+        assert!(egui::DragAndDrop::has_payload_of_type::<&'static str>(
+            &state.egui_ctx
+        ));
+
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(1, winit::event::TouchPhase::Ended, 200.0, 100.0),
+        );
+        assert_eq!(
+            run_dnd_pass(&mut state, 0.064, source_rect, target_rect),
+            Some("tile-payload"),
+            "normal single-finger lift over a drop zone must complete the drop"
+        );
+    }
+
+    #[test]
+    fn cursor_left_during_active_touch_does_not_leave_primary_button_stuck_down() {
+        let ppp = 1.0_f32;
+        let mut state = test_state(ppp);
+
+        // Case 1: CursorLeft clears `pointer_pos_in_points` between Start(0) and Start(1).
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(0, winit::event::TouchPhase::Started, 100.0, 120.0),
+        );
+        let mut input = state.egui_input.take();
+        input.time = Some(0.0);
+        state
+            .egui_ctx
+            .run_ui(input, |_| {})
+            .drop_without_applying_deltas();
+        assert!(state.egui_ctx.input(|i| i.pointer.primary_down()));
+
+        // Simulate `WindowEvent::CursorLeft`.
+        state.pointer_pos_in_points = None;
+        state.egui_input.events.push(egui::Event::PointerGone);
+
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(1, winit::event::TouchPhase::Started, 300.0, 120.0),
+        );
+        assert!(
+            state.egui_input.events.iter().any(|event| matches!(
+                event,
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } if *pos == egui::pos2(100.0, 120.0)
+            )),
+            "2nd finger start must still release primary at finger 0's tracked position after CursorLeft"
+        );
+
+        let mut input = state.egui_input.take();
+        input.time = Some(0.016);
+        state
+            .egui_ctx
+            .run_ui(input, |_| {})
+            .drop_without_applying_deltas();
+        assert!(!state.egui_ctx.input(|i| i.pointer.primary_down()));
+
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(0, winit::event::TouchPhase::Ended, 100.0, 120.0),
+        );
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(1, winit::event::TouchPhase::Ended, 300.0, 120.0),
+        );
+        let mut input = state.egui_input.take();
+        input.time = Some(0.032);
+        state
+            .egui_ctx
+            .run_ui(input, |_| {})
+            .drop_without_applying_deltas();
+
+        // Case 2: CursorLeft clears `pointer_pos_in_points` between Start(2) and Ended(2).
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(2, winit::event::TouchPhase::Started, 140.0, 160.0),
+        );
+        let mut input = state.egui_input.take();
+        input.time = Some(0.048);
+        state
+            .egui_ctx
+            .run_ui(input, |_| {})
+            .drop_without_applying_deltas();
+        assert!(state.egui_ctx.input(|i| i.pointer.primary_down()));
+
+        state.pointer_pos_in_points = None;
+        state.egui_input.events.push(egui::Event::PointerGone);
+
+        state.on_touch_with_pixels_per_point(
+            ppp,
+            &winit_touch(2, winit::event::TouchPhase::Ended, 140.0, 160.0),
+        );
+        let mut input = state.egui_input.take();
+        input.time = Some(0.064);
+        state
+            .egui_ctx
+            .run_ui(input, |_| {})
+            .drop_without_applying_deltas();
+        assert!(
+            !state.egui_ctx.input(|i| i.pointer.primary_down()),
+            "single-finger lift after CursorLeft must still release primary_down"
         );
     }
 }
