@@ -62,7 +62,19 @@ impl WebInput {
         }
 
         // log::debug!("on_web_page_focus_change: {focused}");
-        self.modifiers = egui::Modifiers::default(); // Avoid sticky modifier keys on alt-tab:
+        if !focused {
+            // Avoid sticky modifier keys on alt-tab. Emit through `set_modifiers`
+            // so `self.modifiers` stays the last state sent to egui (egui also
+            // clears on `WindowFocused(false)`); clearing it silently here would
+            // desync the two and swallow the next modifier-free update.
+            self.set_modifiers(egui::Modifiers::default());
+        }
+        // On focus gain, preserve the current state: a pointerdown that
+        // refocuses the canvas calls `set_modifiers` (and queues
+        // `PointerButton`) before `logic()` polls focus, so clearing here
+        // would drop a genuinely held Shift/Ctrl/Alt for that click.
+        // Stale state from while unfocused is cleared on focus loss above
+        // and re-synced by the next DOM event's `set_modifiers` call.
         self.keys.clear_pressed();
         if focused {
             // The user may have switched keyboard layouts while we didn't have focus.
@@ -203,6 +215,45 @@ fn parse_query_map(query: &str) -> BTreeMap<String, Vec<String>> {
     }
 
     map
+}
+
+#[cfg(test)]
+#[wasm_bindgen_test::wasm_bindgen_test]
+fn focus_loss_clears_modifiers_through_event() {
+    let mut input = WebInput::default();
+    input.set_focus(true);
+    input.raw.events.clear();
+    input.set_modifiers(egui::Modifiers::SHIFT);
+    input.raw.events.clear();
+    input.set_focus(false);
+    assert_eq!(input.modifiers, egui::Modifiers::default());
+    assert_eq!(
+        input.raw.events,
+        [
+            egui::Event::ModifiersChanged(egui::Modifiers::default()),
+            egui::Event::WindowFocused(false),
+        ],
+        "focus loss must tell egui, not silently desync `modifiers`"
+    );
+}
+
+#[cfg(test)]
+#[wasm_bindgen_test::wasm_bindgen_test]
+fn focus_gain_preserves_held_modifiers() {
+    let mut input = WebInput::default();
+    // `RawInput::default()` is already focused; start unfocused so
+    // `set_focus(true)` below does not early-return.
+    input.raw.focused = false;
+    // `pointerdown` refocus: `set_modifiers` runs before `logic()` polls focus.
+    input.set_modifiers(egui::Modifiers::SHIFT);
+    input.raw.events.clear();
+    input.set_focus(true);
+    assert_eq!(input.modifiers, egui::Modifiers::SHIFT);
+    assert_eq!(
+        input.raw.events,
+        [egui::Event::WindowFocused(true)],
+        "focus gain must not clear a genuinely held modifier"
+    );
 }
 
 #[cfg(test)]
