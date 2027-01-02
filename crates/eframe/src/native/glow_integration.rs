@@ -1832,11 +1832,17 @@ fn render_immediate_viewport(
         );
     }
 
-    egui_glow::painter::clear(
-        painter.borrow().gl(),
-        screen_size_in_pixels,
-        [0.0, 0.0, 0.0, 0.0],
-    );
+    // An opaque window clears to the panel color, not to transparent black.
+    let clear_color = if viewport.builder.transparent.unwrap_or(false) {
+        [0.0, 0.0, 0.0, 0.0]
+    } else {
+        egui_ctx
+            .global_style()
+            .visuals
+            .panel_fill
+            .to_normalized_gamma_f32()
+    };
+    egui_glow::painter::clear(painter.borrow().gl(), screen_size_in_pixels, clear_color);
 
     painter.borrow_mut().paint_and_update_textures(
         screen_size_in_pixels,
