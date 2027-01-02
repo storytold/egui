@@ -352,9 +352,16 @@ mod tests {
         for height in [1024, usize::MAX] {
             let mut atlas = TextureAtlas::new([1024, 32], TextOptions::default());
             let ((first_x, first_y), _) = atlas.allocate((400, 700));
-            let refused = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                atlas.allocate((1024, height));
-            }));
+            // In a thread of its own, so that the test goes on after the panic:
+            let refused = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .name("refused rectangle".to_owned())
+                    .spawn_scoped(scope, || {
+                        atlas.allocate((1024, height));
+                    })
+                    .expect("the thread starts")
+                    .join()
+            });
             let message = refused.expect_err("the rectangle has no place");
             let message = message.downcast_ref::<String>().expect("a text");
             assert!(
