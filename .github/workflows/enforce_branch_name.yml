@@ -1,11 +1,10 @@
 name: PR Branch Name Check
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize]
 
-permissions:
-  issues: write
+permissions: {}
 
 jobs:
   check-source-branch:
@@ -18,28 +17,14 @@ jobs:
           egress-policy: audit
       - name: Check PR source branch
         env:
-          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: |
-          # Check if PR is from a fork
-          if [[ "$IS_FORK" == "true" ]]; then
+          # This repository can be a fork itself, so the names of the two repositories are compared.
+          if [[ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]]; then
             # Check if PR is from the master/main branch of a fork
             if [[ "$HEAD_REF" == "master" || "$HEAD_REF" == "main" ]]; then
-              echo "ERROR: Pull requests from the master/main branch of forks are not allowed, because it prevents maintainers from contributing to your PR"
-              echo "Please create a feature branch in your fork and submit the PR from that branch instead."
+              echo "::error::Pull requests from the master/main branch of forks are not allowed, because it prevents maintainers from contributing to your PR. Please create a feature branch in your fork and submit the PR from that branch instead."
               exit 1
             fi
           fi
-
-      - name: Leave comment if PR is from master/main branch of fork d
-        if: ${{ failure() }}
-        uses: actions/github-script@v6.4.1
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: '⚠️ **ERROR:** Pull requests from the `master`/`main` branch of forks are not allowed, because it prevents maintainers from contributing to your PR. Please create a feature branch in your fork and submit the PR from that branch instead.'
-            })
