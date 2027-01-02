@@ -594,7 +594,7 @@ impl FontsImpl {
             line_breaker: Arc::new(SimpleLineBreaker),
             synthetic_tofu: GlyphRasterizer::new(
                 "epaint::synthetic_tofu",
-                |request: &GlyphRasterizerRequest<'_>| Some(synthetic_tofu(request.font_size_px)),
+                |request: &GlyphRasterizerRequest<'_>| synthetic_tofu(request.font_size_px),
             ),
         };
         slf.set_font_providers(Vec::new());
@@ -918,7 +918,16 @@ impl FontsImpl {
         }
 
         self.on_missing_glyph(family, cluster);
+        self.synthetic_tofu(family, pixels_per_point, font_size)
+    }
 
+    /// The box that stands for a character in a family that has no font at all.
+    pub fn synthetic_tofu(
+        &mut self,
+        family: FamilyKey,
+        pixels_per_point: f32,
+        font_size: f32,
+    ) -> RasterGlyphAllocation {
         let family_name = self.families[family.0].name();
         self.glyphs
             .allocate_raster(
@@ -930,10 +939,10 @@ impl FontsImpl {
                 font_size,
             )
             .unwrap_or_else(|| {
-                // Only if the atlas cannot hold a tiny box: advance, but draw nothing.
+                // The box is too large for the atlas: advance, but draw nothing.
                 RasterGlyphAllocation {
                     allocation: GlyphAllocation::default(),
-                    advance_px: 0.0,
+                    advance_px: synthetic_tofu_advance(font_size * pixels_per_point),
                 }
             })
     }
@@ -948,11 +957,16 @@ const SYNTHETIC_TOFU_KEY: &str = "";
 ///
 /// Drawn for a character when no font has it and the family has no
 /// primary font whose `.notdef` glyph we could draw instead.
-fn synthetic_tofu(font_size_px: f32) -> RasterizedGlyph {
-    let width = (0.5 * font_size_px).round().max(2.0) as usize;
+///
+/// Returns `None` if the box would be larger than [`MAX_GLYPH_SIZE`].
+fn synthetic_tofu(font_size_px: f32) -> Option<RasterizedGlyph> {
+    let width = synthetic_tofu_width(font_size_px) as usize;
     let height = (0.7 * font_size_px).round().max(2.0) as usize;
+    if MAX_GLYPH_SIZE < width || MAX_GLYPH_SIZE < height {
+        return None;
+    }
     let stroke = (font_size_px / 14.0).round().max(1.0) as usize;
-    let side_bearing = (0.1 * font_size_px).round();
+    let side_bearing = synthetic_tofu_side_bearing(font_size_px);
 
     let mut image = ColorImage::filled([width, height], Color32::TRANSPARENT);
     for y in 0..height {
@@ -964,15 +978,40 @@ fn synthetic_tofu(font_size_px: f32) -> RasterizedGlyph {
         }
     }
 
-    RasterizedGlyph {
+    Some(RasterizedGlyph {
         bitmap: GlyphBitmap {
             image,
             // The pen is at the baseline; the box stands on it.
             offset_px: emath::vec2(side_bearing, -(height as f32)),
             is_color: false,
         },
-        advance_px: width as f32 + 2.0 * side_bearing,
-    }
+        advance_px: synthetic_tofu_advance(font_size_px),
+    })
+}
+
+/// The width in pixels of the box that [`synthetic_tofu`] draws.
+fn synthetic_tofu_width(font_size_px: f32) -> f32 {
+    (0.5 * font_size_px).round().max(2.0)
+}
+
+/// The space on each side of the box that [`synthetic_tofu`] draws, in pixels.
+fn synthetic_tofu_side_bearing(font_size_px: f32) -> f32 {
+    (0.1 * font_size_px).round()
+}
+
+/// The advance width in pixels of [`synthetic_tofu`], also when the box is too large to draw.
+fn synthetic_tofu_advance(font_size_px: f32) -> f32 {
+    synthetic_tofu_width(font_size_px) + 2.0 * synthetic_tofu_side_bearing(font_size_px)
+}
+
+/// The first glyph of `text`, laid out at one pixel per point.
+#[cfg(all(test, feature = "default_fonts"))]
+pub(crate) fn first_glyph(fonts: &mut Fonts, text: &str, font_id: FontId) -> crate::text::Glyph {
+    let galley =
+        fonts
+            .with_pixels_per_point(1.0)
+            .layout_no_wrap(text.to_owned(), font_id, Color32::WHITE);
+    galley.rows[0].row.glyphs[0]
 }
 
 #[cfg(feature = "default_fonts")]
@@ -1137,6 +1176,103 @@ mod tests {
                 "{chr:?} (U+{:04X}) should be in egui-icons, but was only in {faces:?}",
                 chr as u32
             );
+        }
+    }
+
+    /// A configured font with a `unitsPerEm` of 0 has no usable scale.
+    /// The other fonts of the family draw the text, or the tofu box if there are none.
+    #[test]
+    fn configured_font_with_unsupported_units_per_em_is_left_out() {
+        use crate::text::{FontData, font_face::font_with_units_per_em};
+        use epaint_default_fonts::{HACK_REGULAR, UBUNTU_LIGHT};
+
+        let mut definitions = FontDefinitions::empty();
+        for (name, data) in [
+            (
+                "zero",
+                FontData::from_owned(font_with_units_per_em(HACK_REGULAR, 0)),
+            ),
+            ("good", FontData::from_static(UBUNTU_LIGHT)),
+        ] {
+            definitions
+                .font_data
+                .insert(name.to_owned(), Arc::new(data));
+        }
+        definitions.families.insert(
+            FontFamily::Proportional,
+            vec!["zero".to_owned(), "good".to_owned()],
+        );
+        definitions
+            .families
+            .insert(FontFamily::Monospace, vec!["zero".to_owned()]);
+        let mut fonts = Fonts::new(TextOptions::default(), definitions);
+
+        let glyph = first_glyph(&mut fonts, "a", FontId::proportional(14.0));
+        assert!(!glyph.uv_rect.is_nothing(), "{glyph:?}");
+        let mut view = fonts.with_pixels_per_point(1.0);
+        assert_eq!(
+            view.characters(&FontFamily::Proportional).get(&'a'),
+            Some(&vec!["good".to_owned()])
+        );
+        assert!(view.characters(&FontFamily::Monospace).is_empty());
+
+        let tofu = first_glyph(&mut fonts, "a", FontId::monospace(14.0));
+        assert!(!tofu.uv_rect.is_nothing(), "{tofu:?}");
+        assert!(
+            0.0 < tofu.advance_width && tofu.advance_width.is_finite(),
+            "{tofu:?}"
+        );
+    }
+
+    /// The outline of `_` is more than 65535 pixels wide at this size.
+    #[test]
+    fn glyph_too_large_for_the_atlas_advances_but_draws_nothing() {
+        let options = TextOptions {
+            font_hinting: false,
+            ..Default::default()
+        };
+        let mut fonts = Fonts::new(options, FontDefinitions::default());
+
+        let huge = first_glyph(&mut fonts, "_", FontId::monospace(140_000.0));
+        assert!(u16::MAX as f32 <= huge.advance_width, "{huge:?}");
+        assert!(huge.uv_rect.is_nothing(), "{huge:?}");
+
+        let normal = first_glyph(&mut fonts, "_", FontId::monospace(14.0));
+        assert!(!normal.uv_rect.is_nothing(), "{normal:?}");
+    }
+
+    #[test]
+    fn synthetic_tofu_is_limited_to_what_the_atlas_takes() {
+        for (font_size_px, expected) in [
+            (14.0, Some([7, 10])),
+            (1463.0, Some([732, 1024])),
+            (1465.0, None),
+            (1e9, None),
+            (f32::INFINITY, None),
+        ] {
+            let size = synthetic_tofu(font_size_px).map(|glyph| glyph.bitmap.image.size);
+            assert_eq!(size, expected, "font size {font_size_px}");
+        }
+    }
+
+    /// Around the largest box that the smallest atlas takes, and far above it.
+    #[test]
+    fn synthetic_tofu_advances_when_it_is_too_large_to_draw() {
+        let options = TextOptions {
+            max_texture_side: 1024,
+            ..Default::default()
+        };
+        let mut fonts = Fonts::new(options, FontDefinitions::empty());
+        for (font_size, is_drawn, advance) in [
+            (1400.0, true, 980.0),
+            (1410.0, true, 987.0),
+            (1463.0, false, 1024.0),
+            (1470.0, false, 1029.0),
+            (100_000.0, false, 70_000.0),
+        ] {
+            let glyph = first_glyph(&mut fonts, "a", FontId::proportional(font_size));
+            assert_eq!(!glyph.uv_rect.is_nothing(), is_drawn, "{glyph:?}");
+            assert_eq!(glyph.advance_width, advance, "font size {font_size}");
         }
     }
 
