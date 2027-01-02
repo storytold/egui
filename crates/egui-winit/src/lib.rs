@@ -7368,6 +7368,9 @@ pub fn on_file_drag_window_event(
         #[cfg(not(target_arch = "wasm32"))]
         WindowEvent::DroppedFile(path) => {
             egui_input.hovered_files.clear();
+            if let Some(pos) = egui_input.file_drag_pos.take() {
+                egui_input.file_drop_pos.get_or_insert(pos);
+            }
             egui_input
                 .dropped_files
                 .push(std::sync::Arc::new(NativeFile::from(path.clone())));
@@ -7432,8 +7435,57 @@ mod file_drag_event_tests {
         assert!(resp.repaint && !resp.consumed);
         assert_eq!(raw.hovered_files.len(), 0);
         assert_eq!(raw.dropped_files.len(), 1);
+        assert_eq!(raw.file_drop_pos, Some(egui::pos2(140.0, 85.0)));
+        assert_eq!(raw.file_drag_pos, None);
         let drop_frame = raw.take();
-        assert_eq!(drop_frame.file_drag_pos, Some(egui::pos2(140.0, 85.0)));
+        assert_eq!(drop_frame.file_drop_pos, Some(egui::pos2(140.0, 85.0)));
+        assert_eq!(drop_frame.file_drag_pos, None);
+        assert_eq!(raw.file_drop_pos, None);
+        assert_eq!(raw.file_drag_pos, None);
+    }
+
+    #[test]
+    fn drop_pos_is_preserved_when_new_drag_enters_before_take() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::WindowEvent;
+
+        let mut raw = egui::RawInput::default();
+        let ppp = 2.0_f32;
+        let pos_a = PhysicalPosition::new(280.0, 170.0);
+        let pos_b = PhysicalPosition::new(60.0, 120.0);
+        let path = std::path::PathBuf::from("/tmp/first.png");
+
+        let _ = on_file_drag_window_event(&mut raw, ppp, &WindowEvent::HoveredFileMoved(pos_a));
+        let _ = on_file_drag_window_event(&mut raw, ppp, &WindowEvent::DroppedFile(path));
+        let _ = on_file_drag_window_event(&mut raw, ppp, &WindowEvent::HoveredFileMoved(pos_b));
+
+        let frame = raw.take();
+        assert_eq!(frame.dropped_files.len(), 1);
+        assert_eq!(frame.file_drop_pos, Some(egui::pos2(140.0, 85.0)));
+        assert_eq!(frame.file_drag_pos, Some(egui::pos2(30.0, 60.0)));
+        assert_eq!(raw.file_drop_pos, None);
+        assert_eq!(raw.file_drag_pos, Some(egui::pos2(30.0, 60.0)));
+    }
+
+    #[test]
+    fn drop_pos_is_preserved_when_cancel_arrives_before_take() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::WindowEvent;
+
+        let mut raw = egui::RawInput::default();
+        let ppp = 2.0_f32;
+        let pos_a = PhysicalPosition::new(280.0, 170.0);
+        let path = std::path::PathBuf::from("/tmp/first.png");
+
+        let _ = on_file_drag_window_event(&mut raw, ppp, &WindowEvent::HoveredFileMoved(pos_a));
+        let _ = on_file_drag_window_event(&mut raw, ppp, &WindowEvent::DroppedFile(path));
+        let _ = on_file_drag_window_event(&mut raw, ppp, &WindowEvent::HoveredFileCancelled);
+
+        let frame = raw.take();
+        assert_eq!(frame.dropped_files.len(), 1);
+        assert_eq!(frame.file_drop_pos, Some(egui::pos2(140.0, 85.0)));
+        assert_eq!(frame.file_drag_pos, None);
+        assert_eq!(raw.file_drop_pos, None);
         assert_eq!(raw.file_drag_pos, None);
     }
 }

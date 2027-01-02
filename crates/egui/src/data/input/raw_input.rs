@@ -80,12 +80,19 @@ pub struct RawInput {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub dropped_files: Vec<DroppedFileHandle>,
 
-    /// Position of an active file drag or just-delivered file drop, in points.
+    /// Position of an active file drag over the window, in points.
     ///
     /// Populated by integrations that receive drag coordinates separately from ordinary pointer
     /// motion (such as Wayland `wl_data_device` enter/motion). Retained across frames while a drag
-    /// is in flight and consumed when [`Self::dropped_files`] is taken or cleared on cancel.
+    /// is active, moved into [`Self::file_drop_pos`] on drop, and cleared on cancel.
     pub file_drag_pos: Option<emath::Pos2>,
+
+    /// Position of the pending file drop in [`Self::dropped_files`], in points.
+    ///
+    /// Kept separate from [`Self::file_drag_pos`] so a later drag entering or leaving the window
+    /// before [`Self::take`] does not overwrite or clear the drop coordinates. Moved out together
+    /// with [`Self::dropped_files`] on [`Self::take`].
+    pub file_drop_pos: Option<emath::Pos2>,
 
     /// The native window has the keyboard focus (i.e. is receiving key presses).
     ///
@@ -127,6 +134,7 @@ impl Default for RawInput {
             hovered_files: Default::default(),
             dropped_files: Default::default(),
             file_drag_pos: None,
+            file_drop_pos: None,
             focused: true, // integrations opt into global focus tracking
             system_theme: None,
             keyboard_layout_is_latin: None,
@@ -180,11 +188,8 @@ impl RawInput {
             predicted_dt: self.predicted_dt,
             events: core::mem::take(&mut self.events),
             hovered_files: self.hovered_files.clone(),
-            file_drag_pos: if self.dropped_files.is_empty() {
-                self.file_drag_pos
-            } else {
-                self.file_drag_pos.take()
-            },
+            file_drag_pos: self.file_drag_pos,
+            file_drop_pos: self.file_drop_pos.take(),
             dropped_files: core::mem::take(&mut self.dropped_files),
             focused: self.focused,
             system_theme: self.system_theme,
@@ -206,6 +211,7 @@ impl RawInput {
             mut hovered_files,
             mut dropped_files,
             file_drag_pos,
+            file_drop_pos,
             focused,
             system_theme,
             keyboard_layout_is_latin,
@@ -221,10 +227,11 @@ impl RawInput {
         self.predicted_dt = predicted_dt; // use latest dt
         self.events.append(&mut events);
         self.hovered_files.append(&mut hovered_files);
-        self.file_drag_pos = if self.dropped_files.is_empty() {
-            file_drag_pos
+        self.file_drag_pos = file_drag_pos;
+        self.file_drop_pos = if self.dropped_files.is_empty() {
+            file_drop_pos
         } else {
-            file_drag_pos.or(self.file_drag_pos)
+            self.file_drop_pos.or(file_drop_pos)
         };
         self.dropped_files.append(&mut dropped_files);
         self.focused = focused;
@@ -248,6 +255,7 @@ impl RawInput {
             hovered_files,
             dropped_files,
             file_drag_pos,
+            file_drop_pos,
             focused,
             system_theme,
             keyboard_layout_is_latin,
@@ -280,6 +288,7 @@ impl RawInput {
         ui.label(format!("hovered_files: {}", hovered_files.len()));
         ui.label(format!("dropped_files: {}", dropped_files.len()));
         ui.label(format!("file_drag_pos: {file_drag_pos:?}"));
+        ui.label(format!("file_drop_pos: {file_drop_pos:?}"));
         ui.label(format!("focused: {focused}"));
         ui.label(format!("system_theme: {system_theme:?}"));
         ui.label(format!(
@@ -358,27 +367,33 @@ mod tests {
     }
 
     #[test]
-    fn retains_file_drag_pos_until_dropped_files_are_taken() {
-        let pos = emath::pos2(320.0, 240.0);
+    fn retains_file_drag_pos_and_takes_file_drop_pos() {
+        let pos_a = emath::pos2(320.0, 240.0);
+        let pos_b = emath::pos2(40.0, 80.0);
         let mut raw = RawInput {
-            file_drag_pos: Some(pos),
+            file_drag_pos: Some(pos_a),
             ..Default::default()
         };
 
-        // Frame while drag is in flight (or between wl_data_device.leave and pipe EOF):
-        // file_drag_pos stays available on both the taken frame input and the retained state.
+        // Frame while drag is in flight: file_drag_pos stays available on both the taken frame
+        // input and the retained state.
         let frame1 = raw.take();
-        assert_eq!(frame1.file_drag_pos, Some(pos));
-        assert_eq!(raw.file_drag_pos, Some(pos));
+        assert_eq!(frame1.file_drag_pos, Some(pos_a));
+        assert_eq!(frame1.file_drop_pos, None);
+        assert_eq!(raw.file_drag_pos, Some(pos_a));
 
-        // Frame where dropped_files are delivered: frame2 receives the final drag position and
-        // consumes it so it does not leak into later frames.
+        // Frame where dropped_files are delivered while a second drag is active at pos_b:
+        // file_drop_pos moves out with dropped_files without disturbing the active drag position.
+        raw.file_drop_pos = raw.file_drag_pos.take();
         raw.dropped_files
             .push(alloc::sync::Arc::new(DummyDroppedFile));
+        raw.file_drag_pos = Some(pos_b);
         let frame2 = raw.take();
-        assert_eq!(frame2.file_drag_pos, Some(pos));
+        assert_eq!(frame2.file_drop_pos, Some(pos_a));
+        assert_eq!(frame2.file_drag_pos, Some(pos_b));
         assert_eq!(frame2.dropped_files.len(), 1);
-        assert_eq!(raw.file_drag_pos, None);
+        assert_eq!(raw.file_drop_pos, None);
+        assert_eq!(raw.file_drag_pos, Some(pos_b));
     }
 
     #[test]
@@ -395,24 +410,58 @@ mod tests {
         older.append(newer);
 
         assert_eq!(older.file_drag_pos, None);
+        assert_eq!(older.file_drop_pos, None);
     }
 
     #[test]
-    fn append_keeps_file_drag_pos_when_older_holds_dropped_file() {
-        let pos = emath::pos2(320.0, 240.0);
+    fn append_keeps_file_drop_pos_when_older_holds_dropped_file() {
+        let pos_a = emath::pos2(320.0, 240.0);
         let mut older = RawInput {
-            file_drag_pos: Some(pos),
+            file_drop_pos: Some(pos_a),
             dropped_files: vec![alloc::sync::Arc::new(DummyDroppedFile)],
             ..Default::default()
         };
         let newer = RawInput {
             file_drag_pos: None,
+            file_drop_pos: None,
             ..Default::default()
         };
 
         older.append(newer);
 
-        assert_eq!(older.file_drag_pos, Some(pos));
+        assert_eq!(older.file_drop_pos, Some(pos_a));
+        assert_eq!(older.file_drag_pos, None);
         assert_eq!(older.dropped_files.len(), 1);
+    }
+
+    #[test]
+    fn append_keeps_older_drop_pos_when_newer_has_later_drag_or_drop() {
+        let pos_a = emath::pos2(320.0, 240.0);
+        let pos_b = emath::pos2(40.0, 80.0);
+
+        // Older input holds a drop at A; newer input has a new active drag at B.
+        let mut older = RawInput {
+            file_drop_pos: Some(pos_a),
+            dropped_files: vec![alloc::sync::Arc::new(DummyDroppedFile)],
+            ..Default::default()
+        };
+        let newer_drag = RawInput {
+            file_drag_pos: Some(pos_b),
+            ..Default::default()
+        };
+        older.append(newer_drag);
+        assert_eq!(older.file_drop_pos, Some(pos_a));
+        assert_eq!(older.file_drag_pos, Some(pos_b));
+
+        // Even if a subsequent input also carries a drop at B, the older drop's position A stays.
+        let newer_drop = RawInput {
+            file_drop_pos: Some(pos_b),
+            dropped_files: vec![alloc::sync::Arc::new(DummyDroppedFile)],
+            ..Default::default()
+        };
+        older.append(newer_drop);
+        assert_eq!(older.file_drop_pos, Some(pos_a));
+        assert_eq!(older.file_drag_pos, None);
+        assert_eq!(older.dropped_files.len(), 2);
     }
 }
