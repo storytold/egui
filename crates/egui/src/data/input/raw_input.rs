@@ -221,8 +221,12 @@ impl RawInput {
         self.predicted_dt = predicted_dt; // use latest dt
         self.events.append(&mut events);
         self.hovered_files.append(&mut hovered_files);
+        self.file_drag_pos = if self.dropped_files.is_empty() {
+            file_drag_pos
+        } else {
+            file_drag_pos.or(self.file_drag_pos)
+        };
         self.dropped_files.append(&mut dropped_files);
-        self.file_drag_pos = file_drag_pos.or(self.file_drag_pos);
         self.focused = focused;
         self.system_theme = system_theme;
         self.keyboard_layout_is_latin = keyboard_layout_is_latin.or(self.keyboard_layout_is_latin);
@@ -375,5 +379,40 @@ mod tests {
         assert_eq!(frame2.file_drag_pos, Some(pos));
         assert_eq!(frame2.dropped_files.len(), 1);
         assert_eq!(raw.file_drag_pos, None);
+    }
+
+    #[test]
+    fn append_clears_file_drag_pos_when_no_file_was_dropped() {
+        let mut older = RawInput {
+            file_drag_pos: Some(emath::pos2(320.0, 240.0)),
+            ..Default::default()
+        };
+        let newer = RawInput {
+            file_drag_pos: None,
+            ..Default::default()
+        };
+
+        older.append(newer);
+
+        assert_eq!(older.file_drag_pos, None);
+    }
+
+    #[test]
+    fn append_keeps_file_drag_pos_when_older_holds_dropped_file() {
+        let pos = emath::pos2(320.0, 240.0);
+        let mut older = RawInput {
+            file_drag_pos: Some(pos),
+            dropped_files: vec![alloc::sync::Arc::new(DummyDroppedFile)],
+            ..Default::default()
+        };
+        let newer = RawInput {
+            file_drag_pos: None,
+            ..Default::default()
+        };
+
+        older.append(newer);
+
+        assert_eq!(older.file_drag_pos, Some(pos));
+        assert_eq!(older.dropped_files.len(), 1);
     }
 }
