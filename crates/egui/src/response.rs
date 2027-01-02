@@ -349,6 +349,10 @@ impl Response {
     /// how [`Self::dragged`] resolves a press that leaves the widget, that means
     /// `hovered() || dragged()` holds for a whole press-drag-release gesture,
     /// which is what you want for highlighting something like a drag handle.
+    ///
+    /// For a [modifier-qualified widget](crate::Ui::interact_opt_with_primary_modifiers),
+    /// a change of held modifiers may remove hover during a pending press without changing
+    /// its owner. Use [`Self::is_pointer_button_down_on`] to highlight a captured press as well.
     #[inline(always)]
     pub fn hovered(&self) -> bool {
         self.flags.contains(Flags::HOVERED)
@@ -359,6 +363,8 @@ impl Response {
     /// In contrast to [`Self::hovered`], this can be `true` even if some other widget is being dragged.
     /// This means it is useful for styling things like drag-and-drop targets.
     /// `contains_pointer` can also be `true` for disabled widgets.
+    /// For [modifier-qualified widgets](crate::Ui::interact_opt_with_primary_modifiers),
+    /// containment uses held modifiers, not captured press modifiers.
     ///
     /// This is slightly different from [`Ui::rect_contains_pointer`] and [`Context::rect_contains_pointer`], in that
     /// [`Self::contains_pointer`] also checks that no other widget is covering this response rectangle.
@@ -499,8 +505,9 @@ impl Response {
     /// See [`crate::input_state::PointerState::is_decidedly_dragging`] for details.
     ///
     /// While the decision is pending the pointer is still on the widget, so
-    /// [`Self::hovered`] is `true` throughout. If you want neither the delay nor
-    /// the distinction, use [`Self::is_pointer_button_down_on`].
+    /// [`Self::hovered`] is normally `true` throughout, but may change for a
+    /// modifier-qualified widget while a press is pending. If you want neither
+    /// the delay nor the distinction, use [`Self::is_pointer_button_down_on`].
     ///
     /// If the widget is NOT sensitive to drags, this will always be `false`.
     /// [`crate::DragValue`] senses drags; [`crate::Label`] does not (unless you call [`crate::Label::sense`]).
@@ -911,7 +918,8 @@ impl Response {
         // call. But that would break calling `interact` on a response from `Context::read_response`
         // or `Ui::response`. (See https://github.com/emilk/egui/pull/7713 for more details.)
 
-        self.ctx.create_widget(
+        let required = self.ctx.widget_primary_modifiers(self.id);
+        self.ctx.create_widget_with_primary_modifiers(
             WidgetRect {
                 layer_id: self.layer_id,
                 id: self.id,
@@ -924,6 +932,7 @@ impl Response {
             },
             true,
             Default::default(),
+            required,
         )
     }
 

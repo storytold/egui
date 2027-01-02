@@ -538,7 +538,7 @@ pub use self::{
         ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, ViewportIdMap, ViewportIdPair,
         ViewportIdSet, ViewportOutput, WindowLevel, X11WindowType,
     },
-    widget_rect::{InteractOptions, WidgetRect, WidgetRects},
+    widget_rect::{InteractOptions, PrimaryModifiers, WidgetRect, WidgetRects},
     widget_text::{RichText, WidgetText},
     widgets::{
         BoxedWidget, Button, Checkbox, CompletionOutput, CompletionPopup, CompletionQuery,
@@ -694,3 +694,6 @@ pub fn __run_test_ui(mut add_contents: impl FnMut(&mut Ui)) {
 pub fn accesskit_root_id() -> Id {
     Id::unique("accesskit_root")
 }
+
+#[cfg(test)]
+mod primary_modifier_tests;

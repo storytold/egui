@@ -977,10 +977,41 @@ impl Ui {
         sense: Sense,
         options: crate::InteractOptions,
     ) -> Response {
+        self.interact_opt_impl(rect, id, sense, options, None)
+    }
+
+    /// Register a primary-pointer widget whose presses require one of the exact raw combinations.
+    /// Hit-testing for hover and pointer containment uses currently held modifiers.
+    /// A pending click or captured drag keeps its owner when modifiers change, even if the
+    /// owner's hover or containment changes before the click or drag is established.
+    /// Other buttons pass through when starting a new gesture; keyboard activation is unchanged.
+    /// Register it before the input frame, like ordinary egui hit targets. Repeated registrations
+    /// of the same id union admissions. An unrestricted registration admits every press.
+    /// A visible registration replaces an earlier invisible sizing pass, including its policy.
+    /// Adding a sense with [`Response::interact`] preserves the policy.
+    pub fn interact_opt_with_primary_modifiers(
+        &self,
+        rect: Rect,
+        id: Id,
+        sense: Sense,
+        options: crate::InteractOptions,
+        required: crate::PrimaryModifiers,
+    ) -> Response {
+        self.interact_opt_impl(rect, id, sense, options, Some(required))
+    }
+
+    fn interact_opt_impl(
+        &self,
+        rect: Rect,
+        id: Id,
+        sense: Sense,
+        options: crate::InteractOptions,
+        required: Option<crate::PrimaryModifiers>,
+    ) -> Response {
         self.ctx().register_accesskit_parent(id, self.unique_id);
 
         self.ctx()
-            .create_widget(
+            .create_widget_with_primary_modifiers(
                 WidgetRect {
                     id,
                     parent_id: self.unique_id,
@@ -993,6 +1024,7 @@ impl Ui {
                 },
                 true,
                 options,
+                required,
             )
             .with_ui_direction(self.style().right_to_left)
     }
