@@ -481,6 +481,78 @@ impl Path {
         }
     }
 
+    /// Like [`Self::add_line_loop`], but for stroke-only closed paths (no fill).
+    ///
+    /// Cuts off corners sharper than 90° the same way [`Self::add_open_points`] does,
+    /// and collapses consecutive coincident points (including a closing duplicate of
+    /// the first point) so every edge has a well-defined normal.
+    fn add_closed_stroke_points(&mut self, points: &[Pos2]) {
+        fn seg_normal(a: Pos2, b: Pos2) -> Option<Vec2> {
+            let delta = b - a;
+            let len = delta.length();
+            (len > 0.0 && len.is_finite()).then(|| (delta / len).rot90())
+        }
+
+        fn next_distinct(points: &[Pos2], from: usize) -> Option<usize> {
+            (from + 1..points.len()).find(|&j| seg_normal(points[from], points[j]).is_some())
+        }
+
+        // Drop trailing points coincident with the start point (e.g. a closed path
+        // that already ends back at `points[0]`).
+        let mut end = points.len();
+        while end > 1 && seg_normal(points[end - 1], points[0]).is_none() {
+            end -= 1;
+        }
+        if end < 2 {
+            return;
+        }
+        let points = &points[..end];
+
+        let Some(first_next) = next_distinct(points, 0) else {
+            return;
+        };
+
+        let Some(mut n0) = seg_normal(points[end - 1], points[0]) else {
+            return;
+        };
+
+        self.reserve(end);
+
+        let mut curr_idx = 0;
+        let mut next_idx = first_next;
+
+        loop {
+            let p = points[curr_idx];
+            let Some(n1) = seg_normal(p, points[next_idx]) else {
+                break;
+            };
+
+            let normal = (n0 + n1) * 0.5;
+            let length_sq = normal.length_sq();
+            let right_angle_length_sq = 0.5;
+            if length_sq < right_angle_length_sq {
+                // Cut off the sharp corner. At an exact 180° reversal (`normal` has zero
+                // length), fall back to `-n0.rot90()` (the outward tangent direction).
+                let len = normal.length();
+                let center_normal = if len > 0.0 { normal / len } else { -n0.rot90() };
+                let n0c = (n0 + center_normal) * 0.5;
+                let n1c = (n1 + center_normal) * 0.5;
+                self.add_point(p, n0c / n0c.length_sq());
+                self.add_point(p, n1c / n1c.length_sq());
+            } else {
+                // miter join
+                self.add_point(p, normal / length_sq);
+            }
+
+            n0 = n1;
+            if next_idx == 0 {
+                break;
+            }
+            curr_idx = next_idx;
+            next_idx = next_distinct(points, curr_idx).unwrap_or(0);
+        }
+    }
+
     /// The path is taken to be closed (i.e. returning to the start again).
     ///
     /// Calling this may reverse the vertices in the path if they are wrong winding order.
@@ -1782,9 +1854,15 @@ impl Tessellator {
 
         let path_stroke = PathStroke::from(stroke).outside();
         self.scratchpad_path.clear();
-        self.scratchpad_path.add_line_loop(&points);
-        self.scratchpad_path
-            .fill_and_stroke(self.feathering, fill, &path_stroke, out);
+        if fill == Color32::TRANSPARENT {
+            self.scratchpad_path.add_closed_stroke_points(&points);
+            self.scratchpad_path
+                .stroke(self.feathering, PathType::Closed, &path_stroke, out);
+        } else {
+            self.scratchpad_path.add_line_loop(&points);
+            self.scratchpad_path
+                .fill_and_stroke(self.feathering, fill, &path_stroke, out);
+        }
     }
 
     /// Tessellate a single [`Mesh`] into a [`Mesh`].
@@ -1908,10 +1986,15 @@ impl Tessellator {
         self.scratchpad_path.clear();
 
         if *closed {
-            self.scratchpad_path.add_line_loop(points);
-
-            self.scratchpad_path
-                .fill_and_stroke(self.feathering, *fill, stroke, out);
+            if *fill == Color32::TRANSPARENT {
+                self.scratchpad_path.add_closed_stroke_points(points);
+                self.scratchpad_path
+                    .stroke(self.feathering, PathType::Closed, stroke, out);
+            } else {
+                self.scratchpad_path.add_line_loop(points);
+                self.scratchpad_path
+                    .fill_and_stroke(self.feathering, *fill, stroke, out);
+            }
         } else {
             debug_assert_eq!(
                 *fill,
@@ -2480,10 +2563,15 @@ impl Tessellator {
 
         self.scratchpad_path.clear();
         if closed {
-            self.scratchpad_path.add_line_loop(points);
-
-            self.scratchpad_path
-                .fill_and_stroke(self.feathering, fill, stroke, out);
+            if fill == Color32::TRANSPARENT {
+                self.scratchpad_path.add_closed_stroke_points(points);
+                self.scratchpad_path
+                    .stroke(self.feathering, PathType::Closed, stroke, out);
+            } else {
+                self.scratchpad_path.add_line_loop(points);
+                self.scratchpad_path
+                    .fill_and_stroke(self.feathering, fill, stroke, out);
+            }
         } else {
             debug_assert_eq!(
                 fill,
@@ -2998,5 +3086,140 @@ fn tessellate_band_stroke_kind() {
     assert_eq!(
         tessellate(StrokeKind::Outside).calc_bounds().y_range(),
         -2.0..=12.0
+    );
+}
+
+#[test]
+fn tessellate_closed_line_cuts_off_sharp_corners() {
+    use crate::*;
+
+    let a = pos2(0.0, 0.0);
+    let b = pos2(100.0, 0.0);
+    let c = pos2(0.0, 0.01);
+    let allowed = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 0.01)).expand(3.0);
+
+    for (label, points) in [
+        ("acute wedge", vec![a, b, c]),
+        ("closing duplicate", vec![a, b, c, a]),
+        ("repeated vertices", vec![a, b, b, b, c, a, a]),
+    ] {
+        for width in [0.5, 1.0] {
+            let shape = PathShape::closed_line(points.clone(), Stroke::new(width, Color32::BLUE));
+            let mut mesh = Mesh::default();
+            Tessellator::new(1.0, Default::default(), [1, 1], vec![])
+                .tessellate_shape(shape.into(), &mut mesh);
+
+            assert!(mesh.is_valid(), "{label} (width {width}): mesh is invalid");
+            assert!(
+                !mesh.indices.is_empty(),
+                "{label} (width {width}): expected triangles"
+            );
+            assert!(
+                mesh.vertices.iter().all(|v| v.pos.is_finite()),
+                "{label} (width {width}): non-finite vertex"
+            );
+            let bounds = mesh.calc_bounds();
+            assert!(
+                allowed.contains_rect(bounds),
+                "{label} (width {width}): miter spike escaped {allowed:?}: {bounds:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tessellate_closed_line_handles_degenerate_and_reversals() {
+    use crate::*;
+
+    let stroke = Stroke::new(1.0, Color32::BLUE);
+
+    // Two-point closed loop (180-degree reversal at both ends): finite and tightly bounded.
+    let reversal = PathShape::closed_line(vec![pos2(10.0, 10.0), pos2(50.0, 10.0)], stroke);
+    let mut mesh = Mesh::default();
+    Tessellator::new(1.0, Default::default(), [1, 1], vec![])
+        .tessellate_shape(reversal.into(), &mut mesh);
+
+    assert!(mesh.is_valid(), "180-degree reversal mesh is invalid");
+    assert!(
+        !mesh.indices.is_empty(),
+        "180-degree reversal should emit triangles"
+    );
+    assert!(
+        mesh.vertices.iter().all(|v| v.pos.is_finite()),
+        "180-degree reversal emitted non-finite vertex"
+    );
+    let allowed = Rect::from_min_max(pos2(10.0, 10.0), pos2(50.0, 10.0)).expand(3.0);
+    let bounds = mesh.calc_bounds();
+    assert!(
+        allowed.contains_rect(bounds),
+        "180-degree reversal escaped {allowed:?}: {bounds:?}"
+    );
+
+    // All-coincident points: empty mesh, no NaNs or panics.
+    let collapsed = PathShape::closed_line(vec![pos2(10.0, 10.0); 4], stroke);
+    let mut empty = Mesh::default();
+    Tessellator::new(1.0, Default::default(), [1, 1], vec![])
+        .tessellate_shape(collapsed.into(), &mut empty);
+
+    assert!(
+        empty.is_empty(),
+        "all-coincident closed line should emit no geometry"
+    );
+}
+
+#[test]
+fn tessellate_closed_bezier_and_ellipse_strokes_cut_off_sharp_corners() {
+    use crate::*;
+
+    let stroke = Stroke::new(1.0, Color32::BLUE);
+
+    let bezier = CubicBezierShape::from_points_stroke(
+        [
+            pos2(0.0, 0.0),
+            pos2(100.0, 0.0),
+            pos2(100.0, 0.01),
+            pos2(0.0, 0.01),
+        ],
+        true,
+        Color32::TRANSPARENT,
+        stroke,
+    );
+    let mut bezier_mesh = Mesh::default();
+    Tessellator::new(1.0, Default::default(), [1, 1], vec![])
+        .tessellate_shape(bezier.into(), &mut bezier_mesh);
+
+    let bezier_allowed = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 0.01)).expand(3.0);
+    let bezier_bounds = bezier_mesh.calc_bounds();
+    assert!(
+        bezier_mesh.is_valid(),
+        "closed cubic bezier mesh is invalid"
+    );
+    assert!(
+        !bezier_mesh.indices.is_empty(),
+        "closed cubic bezier should emit triangles"
+    );
+    assert!(
+        bezier_allowed.contains_rect(bezier_bounds),
+        "closed cubic bezier spike escaped {bezier_allowed:?}: {bezier_bounds:?}"
+    );
+
+    let ellipse = EllipseShape::stroke(Pos2::ZERO, vec2(100.0, 0.01), stroke);
+    let mut ellipse_mesh = Mesh::default();
+    Tessellator::new(1.0, Default::default(), [1, 1], vec![])
+        .tessellate_shape(ellipse.into(), &mut ellipse_mesh);
+
+    let ellipse_allowed = Rect::from_center_size(Pos2::ZERO, vec2(200.0, 0.02)).expand(4.0);
+    let ellipse_bounds = ellipse_mesh.calc_bounds();
+    assert!(
+        ellipse_mesh.is_valid(),
+        "thin stroked ellipse mesh is invalid"
+    );
+    assert!(
+        !ellipse_mesh.indices.is_empty(),
+        "thin stroked ellipse should emit triangles"
+    );
+    assert!(
+        ellipse_allowed.contains_rect(ellipse_bounds),
+        "thin stroked ellipse spike escaped {ellipse_allowed:?}: {ellipse_bounds:?}"
     );
 }
