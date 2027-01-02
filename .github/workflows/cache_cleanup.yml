@@ -1,27 +1,30 @@
-# Delete the GitHub Actions caches of a pull request once it is closed.
+# Delete the GitHub Actions caches of closed pull requests, once a day.
 #
 # A repository can only hold 10 GB of caches, and the oldest ones are evicted when it is full.
 # Without this the caches of merged pull requests would push out the `main` cache
 # that every new pull request starts from.
 #
-# The trigger is `pull_request_target`, because a `pull_request` run for a pull request
-# from a fork gets a read-only token, and `gh cache delete` then fails with HTTP 403.
-# A `pull_request_target` run has the base repository's token with the `actions: write`
-# permission below. This job must never check out or run code from the pull request:
-# it only calls the cache API with the pull request number and branch name.
+# The job runs on a schedule, because a `pull_request` run for a pull request from a fork
+# gets a read-only token, and deleting a cache then fails with HTTP 403.
+# It only calls the GitHub API and checks out no code.
 
 name: Cache Cleanup
 
 on:
-  pull_request_target:
-    types: [closed]
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
 
 permissions:
   actions: write
+  pull-requests: read
+
+concurrency:
+  group: cache-cleanup
 
 jobs:
   cleanup:
-    name: Delete the caches of the closed PR
+    name: Delete the caches of closed PRs
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -30,21 +33,63 @@ jobs:
         with:
           egress-policy: audit
       - name: Delete caches
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          PR_REF: refs/pull/${{ github.event.pull_request.number }}/merge
-          BRANCH_REF: refs/heads/${{ github.event.pull_request.head.ref }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
-          refs=("$PR_REF")
-          # A fork's branch is not a branch of this repository. The same name here
-          # (for example `next`) belongs to another branch, so its caches are kept.
-          if [[ "$HEAD_REPO" == "$GH_REPO" ]]; then
-            refs+=("$BRANCH_REF")
-          fi
-          for ref in "${refs[@]}"; do
-            echo "Deleting the caches of $ref"
-            gh cache list --ref "$ref" --limit 100 --json id --jq '.[].id' \
-              | xargs -r -I {} gh cache delete {}
+          default_branch="$(gh api "repos/$GH_REPO" --jq .default_branch)"
+          # One line for each cache: its id, its ref and its creation time, separated by tabs.
+          caches="$(gh cache list --limit 10000 --json id,ref,createdAt --jq '.[] | "\(.id)\t\(.ref)\t\(.createdAt)"')"
+          failed=0
+
+          # Deletes the caches of the ref $1. With a time $2, newer caches are kept.
+          delete_caches() {
+            local id ref created error
+            echo "Deleting the caches of $1"
+            while IFS=$'\t' read -r id ref created; do
+              [[ "$ref" == "$1" ]] || continue
+              [[ -n "${2:-}" && "$created" > "$2" ]] && continue
+              if ! error="$(gh api --method DELETE "repos/$GH_REPO/actions/caches/$id" 2>&1)"; then
+                # GitHub can evict a cache after it was listed.
+                [[ "$error" == *"HTTP 404"* ]] && continue
+                echo "::error::Cache $id of $ref was not deleted: $error"
+                failed=1
+              fi
+            done <<< "$caches"
+          }
+
+          numbers="$(cut -f 2 <<< "$caches" | sed -nE 's|^refs/pull/([0-9]+)/merge$|\1|p' | sort -nu)"
+          for number in $numbers; do
+            if ! state="$(gh api "repos/$GH_REPO/pulls/$number" --jq .state)"; then
+              echo "::error::The state of #$number is unknown, so its caches are kept"
+              failed=1
+              continue
+            fi
+            if [[ "$state" != "closed" ]]; then
+              echo "#$number is $state, so its caches are kept"
+              continue
+            fi
+            delete_caches "refs/pull/$number/merge"
           done
+
+          # The caches of a branch are deleted up to the time when its last pull request was closed.
+          # A branch without a pull request or with an open one keeps its caches.
+          # A fork's branch of the same name (for example `next`) is another branch and does not count.
+          branches="$(cut -f 2 <<< "$caches" | sed -nE 's|^refs/heads/(.+)$|\1|p' | sort -u)"
+          for branch in $branches; do
+            [[ "$branch" == "$default_branch" ]] && continue
+            # The word "open" sorts after every time.
+            if ! closed_at="$(gh api --paginate --method GET "repos/$GH_REPO/pulls" \
+              -f state=all -f per_page=100 -f "head=${GH_REPO%%/*}:$branch" \
+              --jq '.[] | select(.head.repo.full_name == env.GH_REPO) | .closed_at // "open"' \
+              | sort | tail -n 1)"; then
+              echo "::error::The pull requests of the branch $branch are unknown, so its caches are kept"
+              failed=1
+              continue
+            fi
+            if [[ -n "$closed_at" && "$closed_at" != "open" ]]; then
+              delete_caches "refs/heads/$branch" "$closed_at"
+            fi
+          done
+          exit "$failed"
