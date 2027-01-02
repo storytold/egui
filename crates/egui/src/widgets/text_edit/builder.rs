@@ -85,6 +85,7 @@ pub struct TextEdit<'t> {
     margin: Option<Margin>,
     multiline: bool,
     interactive: bool,
+    drag_to_select: bool,
     desired_width: Option<f32>,
     desired_height_rows: usize,
     event_filter: EventFilter,
@@ -143,6 +144,7 @@ impl<'t> TextEdit<'t> {
             margin: None,
             multiline: true,
             interactive: true,
+            drag_to_select: true,
             desired_width: None,
             desired_height_rows: 4,
             event_filter: EventFilter {
@@ -310,6 +312,19 @@ impl<'t> TextEdit<'t> {
     #[inline]
     pub fn interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
+        self
+    }
+
+    /// Default is `true`: dragging the pointer over the text selects it.
+    ///
+    /// If set to `false`, the [`TextEdit`] senses clicks but never drags, even while it has focus.
+    /// A click still places the cursor, a shift-click extends the selection,
+    /// and a double- or triple-click still selects a word or a line,
+    /// but a drag goes to the widget behind the [`TextEdit`] instead,
+    /// for instance a number field that changes its value when dragged.
+    #[inline]
+    pub fn drag_to_select(mut self, drag_to_select: bool) -> Self {
+        self.drag_to_select = drag_to_select;
         self
     }
 
@@ -510,6 +525,7 @@ impl<'t> TextEdit<'t> {
             margin,
             multiline,
             interactive,
+            drag_to_select,
             desired_width,
             desired_height_rows,
             event_filter,
@@ -598,8 +614,8 @@ impl<'t> TextEdit<'t> {
         // dragging select text, or scroll the enclosing [`ScrollArea`] (if any)?
         // Since currently copying selected text in not supported on `eframe` web,
         // we prioritize touch-scrolling:
-        let allow_drag_to_select =
-            ui.input(|i| !i.has_touch_screen()) || ui.memory(|mem| mem.has_focus(id));
+        let allow_drag_to_select = drag_to_select
+            && (ui.input(|i| !i.has_touch_screen()) || ui.memory(|mem| mem.has_focus(id)));
 
         let sense = if interactive {
             if allow_drag_to_select {
@@ -911,14 +927,20 @@ impl<'t> TextEdit<'t> {
                 text_selection::visuals::paint_cursor_end(&painter, ui.visuals(), cursor_rect);
             }
 
-            let is_being_dragged = ui.is_being_dragged(response.id);
-            let did_interact = state.cursor.pointer_interaction(
-                ui,
-                &response,
-                cursor_at_pointer,
-                &galley,
-                is_being_dragged,
-            );
+            let did_interact = if drag_to_select {
+                let is_being_dragged = ui.is_being_dragged(response.id);
+                state.cursor.pointer_interaction(
+                    ui,
+                    &response,
+                    cursor_at_pointer,
+                    &galley,
+                    is_being_dragged,
+                )
+            } else {
+                state
+                    .cursor
+                    .click_interaction(ui, &response, cursor_at_pointer, &galley)
+            };
 
             if did_interact || response.clicked() {
                 // The caret moves, so a composition in progress must end even
