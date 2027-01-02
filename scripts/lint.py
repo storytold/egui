@@ -8,6 +8,7 @@ import functools
 import os
 import re
 import sys
+from typing import NamedTuple
 
 # The start of a comment, or a whole string or character literal. A lifetime does not match.
 LITERAL = re.compile(
@@ -35,6 +36,9 @@ ENDS_AT_BLOCK = re.compile(
 CONDITIONAL_MACRO = re.compile(
     r"\b(?:cfg_if|cfg_select|macro_rules)\s*!\s*(?:\w+\s*)?(?=[({\[])"
 )
+
+# Attributes that make a function a test or benchmark, e.g. `#[test]` and `#[tokio::test(…)]`.
+TEST_ATTRIBUTE = re.compile(r"\s*(?:\w+\s*::\s*)*\w*(?:test|bench)\s*(?:\(|$)")
 
 # Calls that return a size or a rounded number, and calls that limit a number.
 SIZE_CALLS = {
@@ -295,8 +299,24 @@ def parse_features(manifest):
     }
 
 
+def is_test_path(filepath):
+    """Does the path belong to code that is only compiled for tests?"""
+    folders = re.split(r"[\\/]", filepath)
+    return "tests" in folders[:-1] or folders[-1] == "tests.rs"
+
+
+class Binding(NamedTuple):
+    """Names that a `let` declares. All positions are spans in the code."""
+
+    names: set
+    pattern: tuple  # The whole pattern of the `let`, with its type
+    value: tuple  # The expression that supplies the names, empty without an initializer
+    function: tuple
+    scope: tuple  # Where the names are visible
+
+
 class RustFile:
-    """The brackets, modules and `cfg` attributes of a Rust file."""
+    """The brackets, modules, `cfg` attributes and variables of a Rust file."""
 
     def __init__(self, filepath, text):
         self.code, with_literals = blank_literals(text)
@@ -322,6 +342,7 @@ class RustFile:
 
         self.conditions = []
         self.dead_code_spans = []
+        self.test_spans = []
         for match in re.finditer(r"#(!?)\s*\[", self.code):
             start = match.end() - 1
             end = self.closing.get(start, len(self.code))
@@ -335,7 +356,12 @@ class RustFile:
                 else None
             )
             condition = attribute_condition(parsed) if parsed else None
-            if condition is None and not allows_dead_code:
+            is_test = TEST_ATTRIBUTE.match(attribute) or (
+                parsed
+                and parsed[0] == "cfg_attr"
+                and any(nested[0].endswith(("test", "bench")) for nested in parsed[2:])
+            )
+            if condition is None and not allows_dead_code and not is_test:
                 continue
             if match.group(1):
                 span = self.brace_around(match.start()) or (0, len(self.code))
@@ -343,6 +369,8 @@ class RustFile:
                 span = (match.start(), self.item_end(end + 1))
             if allows_dead_code:
                 self.dead_code_spans.append(span)
+            if is_test:
+                self.test_spans.append(span)
             if condition is not None:
                 self.conditions.append((span, cfg_parts(condition)))
 
@@ -351,8 +379,7 @@ class RustFile:
             for match in re.finditer(r"\bfn\s+\w+", self.code)
         ]
 
-        folders = re.split(r"[\\/]", filepath)
-        if "tests" in folders[:-1] or folders[-1] == "tests.rs":
+        if is_test_path(filepath):
             self.conditions.append(((0, len(self.code)), {("test",)}))
 
     def line_nr(self, pos):
@@ -429,6 +456,146 @@ class RustFile:
             pos = match.start()
         return names
 
+    def value_end(self, pos, ends):
+        """The position of the next character in `ends`, or of the end of the brackets around `pos`."""
+        while match := re.compile(r"[()\[\]{};,]|&&").search(self.code, pos):
+            token = match.group()
+            if token == "{" and token in ends:
+                after = self.closing.get(match.start(), len(self.code)) + 1
+                if self.condition_continues(match.start(), after):
+                    pos = after
+                    continue
+            if token in ends or token in ")]}":
+                return match.start()
+            pos = match.end()
+            if token in "([{":
+                pos = self.closing.get(match.start(), len(self.code)) + 1
+        return len(self.code)
+
+    def tuple_parts(self, start, end):
+        """The spans of the parts of a tuple or array, or `None` if the code is something else."""
+        start = re.compile(r"\s*").match(self.code, start, end).end()
+        close = self.closing.get(start, end)
+        if close >= end or self.code[start] == "{":
+            return None
+        # A pattern can have a type behind it.
+        if not re.compile(r"\s*(?::(?!:)[^=]*)?$").match(self.code, close + 1, end):
+            return None
+        parts = []
+        pos = start + 1
+        while pos < close:
+            part = (pos, self.value_end(pos, ","))
+            if self.code[slice(*part)].strip():
+                parts.append(part)
+            pos = part[1] + 1
+        return parts
+
+    def match_pattern(self, pattern, value):
+        """
+        Pairs the names of a pattern with the spans of the expressions that supply them.
+
+        `(a, (b, c))` and `(x, (y, z))` are the pairs `a` and `x`, `b` and `y`, and `c` and `z`.
+        Where the parts are not clear, all names belong to the whole expression.
+        """
+        patterns = self.tuple_parts(*pattern)
+        values = self.tuple_parts(*value)
+        if patterns is not None and values is not None:
+            texts = [self.code[slice(*part)].strip() for part in patterns]
+            if ".." in texts and len(values) >= len(patterns) - 1:
+                rest = texts.index("..")
+                del patterns[rest]
+                del values[rest : rest + len(values) - len(patterns)]
+            if len(patterns) == len(values):
+                return [
+                    pair
+                    for parts in zip(patterns, values)
+                    for pair in self.match_pattern(*parts)
+                ]
+        names = set(re.findall(r"(?<![\w.])[a-z_]\w*", self.code[slice(*pattern)]))
+        names -= {"f32", "f64", "mut", "ref", "u16", "u32", "usize"}
+        return [(names, value)]
+
+    @functools.cached_property
+    def bindings(self):
+        """The names that each `let` declares, in the order of the code."""
+        bindings = []
+        for match in re.finditer(r"\blet\b([^=;]*)(;|=(?!=))", self.code):
+            in_condition = re.search(
+                r"(?:\b(?:if|while)|&&)\s*$",
+                self.code[max(0, match.start() - 50) : match.start()],
+            )
+            function = self.function_around(match.start())
+            block = self.brace_around(match.start()) or (0, len(self.code))
+            start = match.end()
+            end = (
+                start
+                if match.group(2) == ";"
+                else self.value_end(start, ";{&&" if in_condition else ";")
+            )
+            scope_end = block[1]
+            if in_condition:
+                body = self.value_end(end, ";{")
+                scope_end = self.closing.get(body, end)
+            pattern = match.span(1)
+            bindings += [
+                Binding(names, pattern, value, function, (end, scope_end))
+                for names, value in self.match_pattern(pattern, (start, end))
+            ]
+        return bindings
+
+    def is_bound(self, name, pos):
+        """Is the name at the position a variable, a parameter or an inner function?"""
+        function = self.function_around(pos)
+        if function is None:
+            return False
+        code = self.code
+        word = re.compile(rf"\b{name}\b(?!\s*::)")
+
+        # The spans of patterns with the name, and of the code in which the name is visible.
+        spans = []
+        for binding in self.bindings:
+            if binding.function == function and name in binding.names:
+                spans += [binding.pattern, binding.scope]
+
+        header = re.compile(r"fn\s+\w+").match(code, function[0]).end()
+        if word.search(code, header, self.opening.get(function[1] - 1, header)):
+            spans.append(function)
+
+        for match in re.compile(r"\bfor\b(?!\s*<)([^;=]*?)\bin\b").finditer(
+            code, *function
+        ):
+            if word.search(code, *match.span(1)):
+                body = self.value_end(match.end(), ";{")
+                spans += [match.span(1), (body, self.closing.get(body, body))]
+
+        closure = r"(?:[(\[{,;=&:>]|\b(?:move|return))\s*\|([^|;]*)\|"
+        for match in re.compile(closure).finditer(code, *function):
+            if word.search(code, *match.span(1)):
+                spans.append((match.start(1), self.value_end(match.end(), ",;")))
+
+        for start, _ in self.functions:
+            if re.compile(rf"fn\s+{name}\b").match(code, start):
+                block = self.brace_around(start)
+                if block and self.function_around(block[0]):
+                    spans.append(block)
+
+        if any(start <= pos < end for start, end in spans):
+            return True
+
+        # The arms of all `match` blocks around the position:
+        block = self.brace_around(pos)
+        while block and block[0] > function[0]:
+            start = block[0] + 1
+            while (end := max(self.item_end(start), start + 1)) <= pos:
+                start = end
+            arrow = code.find("=>", start, end)
+            if arrow >= 0 and self.brace_around(arrow) == block:
+                guard = re.compile(r"\bif\b").search(code, start, arrow)
+                if word.search(code, start, guard.start() if guard else arrow):
+                    return True
+            block = self.brace_around(block[0])
+        return False
+
 
 def lint_gated_test_helpers(filepath, rust, features):
     """
@@ -496,28 +663,13 @@ def lint_gated_test_helpers(filepath, rust, features):
                 is_unclear = True
                 break
 
-            # A variable, parameter or inner function can have the name of the helper.
-            is_local = (not path and function) and (
-                re.search(
-                    rf"\blet\b[^=;]*\b{name}\b[^;]*;|\bfor\s+{name}\b|\b{name}\s*:(?!:)|\|\s*{name}\b",
-                    code[function[0] : pos],
-                )
-                or re.search(rf"\bfn\s+{name}\b", code[function[0] + 2 : function[1]])
-            )
             is_call = re.compile(r"\s*(?:::\s*<|\()").match(code, match.end())
-            # An unqualified value can refer to a pattern binding in the function.
-            is_value = (
-                re.search(r"[(\[,=]\s*(?:\w+\s*::\s*)*$", before)
-                and re.compile(r"\s*[)\],;]").match(code, match.end())
-                and (
-                    path
-                    or not re.search(
-                        rf"\b{name}\b[\s\w,)\]}}&@.]*(?:=>|=(?!=)|\||\bin\b|:(?!:))|\|[^|;]*\b{name}\b",
-                        code[slice(*function)] if function else "",
-                    )
-                )
+            is_value = re.search(
+                r"[(\[,=]\s*(?:\w+\s*::\s*)*$", before
+            ) and re.compile(r"\s*[)\],;]").match(code, match.end())
+            needs_helper = bool(is_call or in_import or is_value) and (
+                bool(path) or not rust.is_bound(name, pos)
             )
-            needs_helper = bool(is_call or in_import or is_value) and not is_local
             uses[start].append((pos, needs_helper))
 
         if is_unclear:
@@ -547,12 +699,15 @@ def lint_gated_test_helpers(filepath, rust, features):
             module = rust.modules_around(start)[0] or (0, len(code))
             has_module_file = any(module[0] <= pos < module[1] for pos in module_files)
             allows_dead_code = any(s[0] <= start < s[1] for s in rust.dead_code_spans)
+            # The test harness also uses the functions that are tests themselves.
+            is_test = any(s[0] <= start < s[1] for s in rust.test_spans)
             if (
                 not positions
                 or has_unknown_use
                 or is_public
                 or has_module_file
                 or allows_dead_code
+                or is_test
             ):
                 continue
             used_under = [rust.conditions_at(pos) for pos, _ in positions]
@@ -578,42 +733,26 @@ class ImageSizes:
         self.rust = rust
         self.code = rust.code
 
-        # Each declaration records its function, scope end, names and initializer.
-        self.bindings = []
-        for match in re.finditer(r"\blet\b([^=;]*)(;|=(?!=))", self.code):
-            names = set(re.findall(r"\b[a-z_]\w*", match.group(1)))
-            names -= {"f32", "f64", "mut", "ref", "u16", "u32", "usize"}
-            in_condition = re.search(
-                r"(?:\b(?:if|while)|&&)\s*$",
-                self.code[max(0, match.start() - 50) : match.start()],
-            )
-            function = rust.function_around(match.start())
-            block = rust.brace_around(match.start()) or (0, len(self.code))
-            start = match.end()
-            end = (
-                start
-                if match.group(2) == ";"
-                else self.value_end(start, ";{&&" if in_condition else ";")
-            )
-            scope_end = block[1]
-            if in_condition:
-                body = self.value_end(end, ";{")
-                scope_end = rust.closing.get(body, end)
-            self.bindings.append((function, scope_end, names, (start, end)))
+        # Whether the expression in a span has a limit, for the spans that were already checked.
+        self.limited = {}
 
         # Resolve writes to their declarations so an inner shadow cannot change the outer value.
+        # Each write has its block, the end of its statement, its operator and its expression.
         self.assignments = {}
-        for match in re.finditer(r"(?:^|[;{}])\s*([a-z_]\w*)\s*=(?!=|>)", self.code):
-            name = match.group(1)
+        for match in re.finditer(
+            r"(?:^|[;{}])\s*([a-z_]\w*|\([^=;{}]*\))\s*(<<|>>|[-+*/%&|^]|)=(?!=|>)",
+            self.code,
+        ):
             pos = match.start(1)
-            declaration = self.declaration(name, pos)
-            if declaration is not None:
-                start = match.end()
-                block = rust.brace_around(pos) or (0, len(self.code))
-                span = (start, self.value_end(start, ";"))
-                self.assignments.setdefault((name, declaration), []).append(
-                    (block, span)
-                )
+            block = rust.brace_around(pos) or (0, len(self.code))
+            end = rust.value_end(match.end(), ";")
+            for names, value in rust.match_pattern(match.span(1), (match.end(), end)):
+                for name in names:
+                    declaration = self.declaration(name, pos)
+                    if declaration is not None:
+                        self.assignments.setdefault((name, declaration), []).append(
+                            (block, end, match.group(2), value)
+                        )
 
         self.spans = []
         pending = []
@@ -650,7 +789,7 @@ class ImageSizes:
     def results(self, function):
         """The spans of the expressions that a function returns."""
         spans = [
-            (match.end(), self.value_end(match.end(), ";"))
+            (match.end(), self.rust.value_end(match.end(), ";"))
             for match in re.compile(r"\breturn\b").finditer(self.code, *function)
             if self.rust.function_around(match.start()) == function
         ]
@@ -665,50 +804,40 @@ class ImageSizes:
                         spans.append((start, tail_end))
                     break
                 if self.code[next_start - 1] not in "};":
-                    next_start = self.value_end(start, ";") + 1
+                    next_start = self.rust.value_end(start, ";") + 1
                     if next_start > tail_end:
                         spans.append((start, tail_end))
                         break
                 start = next_start
         return spans
 
-    def value_end(self, pos, ends):
-        """The position of the next character in `ends`, or of the end of the brackets around `pos`."""
-        while match := re.compile(r"[()\[\]{};]|&&").search(self.code, pos):
-            token = match.group()
-            if token == "{" and token in ends:
-                after = self.rust.closing.get(match.start(), len(self.code)) + 1
-                if self.rust.condition_continues(match.start(), after):
-                    pos = after
-                    continue
-            if token in ends or token in ")]}":
-                return match.start()
-            pos = match.end()
-            if token in "([{":
-                pos = self.rust.closing.get(match.start(), len(self.code)) + 1
-        return len(self.code)
-
     def declaration(self, name, pos):
         """The innermost visible declaration of a name."""
         function = self.rust.function_around(pos)
-        for index in range(len(self.bindings) - 1, -1, -1):
-            other_function, scope_end, names, span = self.bindings[index]
+        for index in range(len(self.rust.bindings) - 1, -1, -1):
+            binding = self.rust.bindings[index]
             if (
-                other_function == function
-                and name in names
-                and span[1] <= pos < scope_end
+                binding.function == function
+                and name in binding.names
+                and binding.scope[0] <= pos < binding.scope[1]
             ):
                 return index
         return None
 
-    def values(self, name, declaration, pos):
-        """The initializer and writes that can supply the value at this position."""
-        initializer = self.bindings[declaration][3]
+    def values(self, name, declaration, pos, for_limit=False):
+        """
+        The initializer and writes that can supply the value at this position.
+
+        A write like `a *= b` keeps the values in front of it, because it also uses them.
+        With `for_limit`, `a %= b` and `a &= b` replace them: only `b` limits the result.
+        """
+        initializer = self.rust.bindings[declaration].value
         spans = [initializer] if initializer[0] < initializer[1] else []
-        for block, span in self.assignments.get((name, declaration), ()):
-            if span[1] > pos:
+        for block, end, operator, span in self.assignments.get((name, declaration), ()):
+            if end > pos:
                 break
-            if block[0] <= pos < block[1]:
+            replaces = not operator or (for_limit and operator in "%&")
+            if replaces and block[0] <= pos < block[1]:
                 spans.clear()
             spans.append(span)
         return spans
@@ -746,7 +875,7 @@ class ImageSizes:
         lower_limit = r"[01](?:\.0*)?(?![\w.])"
         return (
             re.search(rf"\.\s*contains\s*\(\s*&\s*{value}\s*\)", code)
-            or re.search(rf"{value}\s*[<>]=?\s*(?!\s|=|{lower_limit})", code)
+            or re.search(rf"{value}\s*[<>]=?\s*(?!\s|[<>=]|{lower_limit})", code)
             or any(
                 not re.fullmatch(lower_limit, match.group(1))
                 for match in re.finditer(rf"([\w.]+)\s*[<>]=?\s*{value}(?![\w.])", code)
@@ -767,12 +896,14 @@ class ImageSizes:
 
     def is_limited(self, start, end):
         """Does the value of the expression have an upper limit?"""
-        # Each operand needs a limit, e.g. both in `a.min(8.0) + b`, but not `a` in `a % 8`.
-        return all(
-            self.code[operand[1] : min(operand[1] + 1, end)] == "%"
-            or self.is_operand_limited(*operand)
-            for operand in self.operands(start, end)
-        )
+        if (start, end) not in self.limited:
+            # Each operand needs a limit, e.g. both in `a.min(8.0) + b`, but not `a` in `a % 8`.
+            self.limited[start, end] = all(
+                self.code[operand[1] : min(operand[1] + 1, end)] == "%"
+                or self.is_operand_limited(*operand)
+                for operand in self.operands(start, end)
+            )
+        return self.limited[start, end]
 
     def is_operand_limited(self, start, end):
         text = re.sub(r"(?:\s*\bas\s+\w+|\s*\?)*\s*$", "", self.code[start:end])
@@ -815,7 +946,7 @@ class ImageSizes:
         if re.fullmatch(r"\w+", text):
             declaration = self.declaration(text, start)
             if declaration is not None:
-                values = self.values(text, declaration, start)
+                values = self.values(text, declaration, start, for_limit=True)
                 if values and all(self.is_limited(*value) for value in values):
                     return True
         return bool(self.is_checked(text, start))
@@ -881,7 +1012,7 @@ def lint_image_sizes(filepath, rust):
 
 def lint_text(filepath, text, features):
     """The lints that need more than one line."""
-    checks_helpers = "test" in text and "feature" in text
+    checks_helpers = "feature" in text and ("test" in text or is_test_path(filepath))
     checks_sizes = re.search(r"\b(?:RenderContext|Pixmap)\b", text) and "u16" in text
     if not checks_helpers and not checks_sizes:
         return []
@@ -1035,6 +1166,8 @@ def test_lint():
     test_image_sizes()
     test_image_size_method_calls()
     test_image_size_arithmetic_assignments()
+    test_image_size_tuples()
+    test_image_size_repeated_names()
 
 
 def assert_lines(code, expected, features=None, filepath="src/lib.rs"):
@@ -1157,6 +1290,42 @@ mod tests {{
     assert_lines(module(a, "#[test]", "let helper = || 1; helper();"), [])
     assert_lines(module(a, "#[test]", "fn helper() {} helper();"), [])
 
+    # A variable, parameter or inner function hides the helper only where it is visible:
+    for hidden in [
+        "if x { let helper = || (); helper(); }",
+        "if let Some(helper) = x { helper(); }",
+        "while let (y, helper) = x && helper() { helper(); }",
+        "for helper in x { helper(); }",
+        "for X { y, helper, .. } in x { helper(); }",
+        "x.map(|helper| helper());",
+        "x.map(move |y, helper: F| { helper(); y(helper) });",
+        "match x { Some(helper) if helper() => helper(), _ => {} }",
+        "match x { None => {} X { y, helper, .. } => { helper(); } }",
+        "if x { helper(); fn helper() {} }",
+        "let X { y, helper, .. } = x; helper();",
+    ]:
+        assert_lines(module(a, "#[test]", hidden), [])
+        if not hidden.endswith("; helper();"):
+            assert_lines(module(a, "#[test]", hidden + "\nhelper();"), [9])
+            assert_lines(module(a, "#[test]", hidden + "\nx.map(helper);"), [9])
+    arms = "match x { Some(helper) => 1,\n_ => helper(), }"
+    assert_lines(module(a, "#[test]", arms), [9])
+    in_header = module(a, "#[test]").replace("caller()", "caller(helper: F)")
+    assert_lines(in_header, [])
+    method = module(a, "#[test]") + "impl X { fn helper() {} }"
+    assert_lines(method, [8])
+
+    # The test harness uses a test that other tests call:
+    for attribute in [
+        "#[test]",
+        "#[tokio::test(flavor = x)]",
+        "#[bench]",
+        "#[cfg_attr(unix, tokio::test)]",
+    ]:
+        assert_lines(module(attribute, a), [])
+        assert_lines(module(a + attribute, "#[test]"), [8])
+    assert_lines(module("#[cfg_attr(test, inline)]", a), [4])
+
     # Features that enable other features:
     assert_lines(module(a, b), [4], {"b": ["c"], "c": ["a"]})
     assert_lines(module(a, b), [8], {"a": ["b"], "b": []})
@@ -1208,6 +1377,10 @@ mod tests {
     assert_lines(
         module(a, "#[test]").replace("#[cfg(test)]", "//"), [8], filepath="tests/it.rs"
     )
+    shared = f"{a}\nfn helper() {{}}\npub fn run() {{ helper(); }}"
+    for filepath in ["tests/common/mod.rs", "src\\tests\\a.rs", "src/tests.rs"]:
+        assert_lines(shared, [3], filepath=filepath)
+    assert_lines(shared, [], filepath="src/run.rs")
 
     # Text that is not complete Rust code:
     for code in ["#[cfg(", "#[cfg(all(test, feature = ))] fn a() {", "/* test feature"]:
@@ -1384,6 +1557,58 @@ fn render(bounds: Rect, scale: f32) {
     assert_lines(in_cast.replace("width as u16", "(width * scale) as u16"), [3])
     assert_lines(in_cast.replace("width as u16", "(width % 256.0) as u16"), [])
     assert_lines(in_cast.replace("width as u16", "(width % scale) as u16"), [3])
+
+    # A compound assignment uses the previous value and its right side:
+    def compound(statement, size="bounds.width().min(16.0)", expected=()):
+        changed = code.replace("width = width * scale;", statement)
+        assert_lines(changed.replace("bounds.width()", size), list(expected))
+
+    for operator in ["+", "-", "*", "/", "<<", ">>", "|", "^"]:
+        compound(f"width {operator}= scale;", expected=[4])
+        compound(f"width {operator}= 2;")
+        compound(f"width {operator}= 2;", "bounds.width()", [4])
+    compound("if x { width *= scale; }", expected=[4])
+    compound("width *= scale; width = 8.0;")
+    compound("width *= scale; width = width.min(8.0);")
+    for operator in ["%", "&"]:
+        compound(f"width {operator}= 256;", "bounds.width()")
+        compound(f"width {operator}= scale;", "bounds.width()", [4])
+        compound(f"if x {{ width {operator}= 256; }}", "bounds.width()", [4])
+
+
+def test_image_size_tuples():
+    def check(declaration, expected):
+        code = f"{declaration}\nPixmap::new(\nwidth as u16,\nheight as u16);"
+        assert_lines(code, expected)
+
+    limited = "bounds.width().min(64.0)"
+    size = "bounds.height()"
+    check(f"let (width, height) = ({limited}, {size});", [4])
+    check(f"let (width, height): (f32, f32) = ({size}, {limited},);", [3])
+    check(f"let (mut width, height) = ({limited}, {limited});", [])
+    check(f"let [width, height] = [{limited}, {size}];", [4])
+    check(f"let (x, (width, height)) = (1, ({limited}, {size}));", [4])
+    check(f"let (width, .., height) = ({limited}, {size}, {size}, {limited});", [])
+    check(f"let (.., width, height) = ({size}, {size}, {limited});", [3])
+    check(f"let (width, height, ..) = ({limited}, {size});", [4])
+    check(f"let (width, height) = ({limited}, f(1, {size}));", [4])
+
+    # The parts of other expressions are not known:
+    check(f"let (width, height) = if x {{ ({size}, {size}) }} else {{ y }};", [3, 4])
+
+    # Assignments to several variables use the values in front of the statement:
+    start = f"let (mut width, mut height) = ({limited}, {size});"
+    check(f"{start} (width, height) = (height, width);", [3])
+    check(f"{start} (self.width, height) = ({size}, 8.0);", [])
+
+
+def test_image_size_repeated_names():
+    # Each name occurs twice, so the number of paths to the first one doubles with every line.
+    code = "let a0 = bounds.width().min(0.01);\n"
+    code += "".join(f"let a{i + 1} = a{i} + a{i};\n" for i in range(60))
+    assert_lines(code + "Pixmap::new(a60 as u16, 1);", [])
+    unlimited = code.replace(".min(0.01)", "")
+    assert_lines(unlimited + "Pixmap::new(a60 as u16, 1);", [62])
 
 
 def main():
