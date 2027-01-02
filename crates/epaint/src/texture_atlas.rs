@@ -232,6 +232,10 @@ impl TextureAtlas {
 
     /// Returns the coordinates of where the rect ended up,
     /// and invalidates the region.
+    ///
+    /// # Panics
+    /// If the rect is wider than the atlas, or too high for the rows that are still free
+    /// and for the rows below the white pixel and the discs.
     pub fn allocate(&mut self, (w, h): (usize, usize)) -> ((usize, usize), &mut ColorImage) {
         assert!(
             w <= self.image.width(),
@@ -254,6 +258,11 @@ impl TextureAtlas {
         if required_height > max_height {
             // This is a bad place to be - we need to start reusing space :/
 
+            assert!(
+                self.fits_height(h),
+                "Tried to allocate a {h} high glyph in a texture atlas with {} rows for glyphs",
+                max_height.saturating_sub(self.reserved_height)
+            );
             log::warn!("epaint texture atlas overflowed!");
 
             // Restart a bit down - the top of the atlas has too many important things in it.
@@ -326,5 +335,13 @@ mod tests {
             }
             assert!(atlas.overflowed, "height {height}");
         }
+    }
+
+    /// A rectangle that has no place in the largest atlas does not make the image higher than that.
+    #[test]
+    #[should_panic(expected = "Tried to allocate a 1024 high glyph")]
+    fn a_rectangle_without_a_place_is_refused() {
+        // Too wide for the free space next to the discs:
+        TextureAtlas::new([1024, 32], TextOptions::default()).allocate((1024, 1024));
     }
 }

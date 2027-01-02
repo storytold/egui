@@ -473,8 +473,9 @@ impl GlyphAtlas {
 
     /// Copy a bitmap into the atlas.
     ///
-    /// Returns `None` for empty and oversized bitmaps,
-    /// and for bitmaps that are too high for even an empty atlas.
+    /// Returns `None` for empty and oversized bitmaps. Oversized is a bitmap above [`MAX_GLYPH_SIZE`],
+    /// or one that is too high for the rows below the white pixel and the discs. The second limit also
+    /// holds while there is room beside the discs, so that it does not depend on the glyphs drawn before.
     ///
     /// Never fails for lack of space: the [`TextureAtlas`] grows in height as needed,
     /// and once it hits its maximum it logs a warning and starts overwriting old glyphs
