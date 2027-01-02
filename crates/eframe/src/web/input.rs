@@ -32,6 +32,44 @@ pub fn button_from_mouse_event(event: &web_sys::MouseEvent) -> Option<egui::Poin
     }
 }
 
+/// Lets a finger or pen that goes down be egui's pointer, and returns whether it is.
+///
+/// Only one at a time is. If egui holds nothing, the next one takes over, so that it works next
+/// to a resting thumb.
+pub fn start_primary_pointer(runner: &mut AppRunner, event: &web_sys::PointerEvent) -> bool {
+    if event.pointer_type() == "mouse" {
+        return true;
+    }
+    let is_free = if runner.input.primary_touch.is_some() {
+        !runner.egui_ctx().egui_is_using_pointer()
+    } else {
+        // The `touchstart` of a finger that went down together with this one may still come.
+        runner.input.primary_pointer.is_none() || event.is_primary()
+    };
+    if is_free {
+        // A pen can come without touch events. Then only its own `pointerup` releases what it holds.
+        let pen_holds = event.pointer_type() == "touch"
+            && runner.input.primary_pointer.is_some()
+            && runner.egui_ctx().egui_is_using_pointer();
+        if !pen_holds {
+            runner.input.primary_pointer = Some(event.pointer_id());
+        }
+        if runner.input.primary_touch.take().is_some() {
+            // The way from one finger to the other is no movement, so egui has to forget the
+            // old place first, in a pass of its own.
+            runner.input.raw.events.push(egui::Event::PointerGone);
+            runner.logic();
+        }
+    }
+    is_free
+}
+
+/// Is this the mouse, or the finger or pen that is egui's pointer? Without one, any of them is.
+pub fn is_primary_pointer(runner: &AppRunner, event: &web_sys::PointerEvent) -> bool {
+    event.pointer_type() == "mouse"
+        || (runner.input.primary_pointer).is_none_or(|id| id == event.pointer_id())
+}
+
 /// A single touch is translated to a pointer movement. When a second touch is added, the pointer
 /// should not jump to a different position. Therefore, we do not calculate the average position
 /// of all touches, but we keep using the same touch as long as it is available.
@@ -39,10 +77,11 @@ pub fn primary_touch_pos(
     runner: &mut AppRunner,
     event: &web_sys::TouchEvent,
 ) -> Option<(egui::Pos2, web_sys::Touch)> {
-    // On touchend we don't get anything in `touches`, but we still get `changed_touches`, so include those:
+    // On touchend we don't get anything in `touches`, but we still get `changed_touches`, so include those.
+    // They come first, because the next primary touch is one that changed:
     let all_touches: Vec<_> = core::iter::chain(
-        (0..event.touches().length()).filter_map(|i| event.touches().get(i)),
         (0..event.changed_touches().length()).filter_map(|i| event.changed_touches().get(i)),
+        (0..event.touches().length()).filter_map(|i| event.touches().get(i)),
     )
     .collect();
 
@@ -79,6 +118,14 @@ pub fn primary_touch_pos(
     None
 }
 
+/// Did this touch go down, move or end with this event? The others just rest meanwhile.
+pub fn is_changed_touch(event: &web_sys::TouchEvent, touch: &web_sys::Touch) -> bool {
+    let changed = event.changed_touches();
+    (0..changed.length())
+        .filter_map(|i| changed.get(i))
+        .any(|changed| changed.identifier() == touch.identifier())
+}
+
 fn pos_from_touch(
     canvas_rect: egui::Rect,
     touch: &web_sys::Touch,
@@ -95,13 +142,19 @@ pub fn push_touches(runner: &mut AppRunner, phase: egui::TouchPhase, event: &web
     let canvas_rect = canvas_content_rect(runner.canvas());
     for touch_idx in 0..event.changed_touches().length() {
         if let Some(touch) = event.changed_touches().item(touch_idx) {
+            let id = egui::TouchId::from(touch.identifier());
             runner.input.raw.events.push(egui::Event::Touch {
                 device_id: egui::TouchDeviceId(0),
-                id: egui::TouchId::from(touch.identifier()),
+                id,
                 phase,
                 pos: pos_from_touch(canvas_rect, &touch, runner.egui_ctx()),
                 force: Some(touch.force()),
             });
+            let is_gone = matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel);
+            if is_gone && runner.input.primary_touch == Some(id) {
+                runner.input.primary_touch = None;
+                runner.input.primary_pointer = None;
+            }
         }
     }
 }

@@ -45,9 +45,9 @@ use wasm_bindgen::prelude::*;
 use web_sys::{Document, MediaQueryList, Node};
 
 use input::{
-    button_from_mouse_event, modifiers_from_kb_event, modifiers_from_mouse_event,
-    modifiers_from_wheel_event, pos_from_mouse_event, primary_touch_pos, push_touches,
-    text_from_keyboard_event,
+    button_from_mouse_event, is_changed_touch, is_primary_pointer, modifiers_from_kb_event,
+    modifiers_from_mouse_event, modifiers_from_wheel_event, pos_from_mouse_event,
+    primary_touch_pos, push_touches, start_primary_pointer, text_from_keyboard_event,
 };
 
 // ----------------------------------------------------------------------------

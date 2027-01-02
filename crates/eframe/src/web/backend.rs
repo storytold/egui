@@ -14,6 +14,11 @@ pub(crate) struct WebInput {
     /// Required because we don't get a position on touchend
     pub primary_touch: Option<egui::TouchId>,
 
+    /// The id that pointer events have for the finger or pen that is egui's pointer.
+    ///
+    /// It is set before [`Self::primary_touch`] is. A pen can come without touch events.
+    pub primary_pointer: Option<i32>,
+
     /// Helps to track the delta scale from gesture events
     pub accumulated_scale: f32,
 
@@ -70,7 +75,6 @@ impl WebInput {
         }
         self.raw.focused = focused;
         self.raw.events.push(egui::Event::WindowFocused(focused));
-        self.primary_touch = None;
     }
 
     /// Update the modifier state, emitting [`egui::Event::ModifiersChanged`] if it changed.
