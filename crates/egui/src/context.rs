@@ -2502,6 +2502,7 @@ impl Context {
     /// This will overwrite the existing fonts.
     ///
     /// These fonts will be used before any system fallback.
+    /// See [`FontDefinitions::font_data`] for what happens with a font that cannot be used.
     pub fn set_fonts(&self, font_definitions: FontDefinitions) {
         profiling::function_scope!();
 
@@ -2529,6 +2530,10 @@ impl Context {
     /// This will keep the existing fonts.
     ///
     /// This font will be used before any system fallback.
+    /// See [`FontDefinitions::font_data`] for what happens with a font that cannot be used.
+    ///
+    /// Does nothing if there already is a font with the same name, even if that font was left out.
+    /// Use [`Self::set_fonts`] to replace a font.
     pub fn add_font(&self, new_font: FontInsert) {
         profiling::function_scope!();
 

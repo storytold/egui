@@ -879,13 +879,21 @@ fn replace_last_glyph_with_overflow_character(
 
         // A priority rasterizer may override the overflow character, just like any other glyph:
         let mut utf8 = [0_u8; 4];
-        let raster = fonts.rasterize_cluster(
+        let cluster: &str = overflow_character.encode_utf8(&mut utf8);
+        let mut raster = fonts.rasterize_cluster(
             FontPriority::Highest,
             family,
-            overflow_character.encode_utf8(&mut utf8),
+            cluster,
             pixels_per_point,
             font_size,
         );
+        if raster.is_none() {
+            let face_key = fonts.resolve_face(family, overflow_character);
+            if fonts.face(face_key).is_none() {
+                // The family has no font at all, so draw the same as for its other characters:
+                raster = Some(fonts.fontless_cluster(family, cluster, pixels_per_point, font_size));
+            }
+        }
 
         let (face_key, font_face_metrics, glyph_info) = if raster.is_some() {
             (
@@ -1680,6 +1688,30 @@ mod tests {
         }
         assert_eq!(galley.clamp_cursor(&CCursor::new(4)).index.0, 4);
         assert_eq!(galley.end().index.0, 4);
+    }
+
+    /// The overflow character gets a tofu box like the text before it.
+    #[test]
+    fn no_font_elided_text_ends_with_a_visible_overflow_character() {
+        let mut job = LayoutJob::simple(
+            "abcdefgh".into(),
+            FontId::proportional(14.0),
+            Color32::WHITE,
+            40.0,
+        );
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::empty());
+        let galley = fonts.with_pixels_per_point(1.0).layout_job(job);
+
+        assert!(galley.elided);
+        let glyphs = &galley.rows[0].row.glyphs;
+        assert!(1 < glyphs.len(), "{glyphs:?}");
+        let last = glyphs[glyphs.len() - 1];
+        assert_eq!(last.chr, '…');
+        assert!(!last.uv_rect.is_nothing(), "{last:?}");
+        assert_eq!(last.advance_width, glyphs[0].advance_width);
+        assert!(last.max_x() <= 40.0, "{last:?}");
     }
 
     #[test]

@@ -68,6 +68,9 @@ pub struct TextureAtlas {
 
     row_height: usize,
 
+    /// The rows at the top with the white pixel and the discs, which are never reused.
+    reserved_height: usize,
+
     /// Set when someone requested more space than was available.
     overflowed: bool,
 
@@ -78,6 +81,11 @@ pub struct TextureAtlas {
     options: TextOptions,
 }
 
+/// On some low-precision GPUs (my old iPad) characters get muddled up
+/// if we don't add some empty pixels between the characters.
+/// On modern high-precision GPUs this is not needed.
+const PADDING: usize = 1;
+
 impl TextureAtlas {
     pub fn new(size: [usize; 2], options: TextOptions) -> Self {
         assert!(size[0] >= 1024, "Tiny texture atlas");
@@ -86,6 +94,7 @@ impl TextureAtlas {
             dirty: Rectu::EVERYTHING,
             cursor: (0, 0),
             row_height: 0,
+            reserved_height: 0, // will be set below
             overflowed: false,
             discs: vec![], // will be filled in below
             options,
@@ -135,6 +144,7 @@ impl TextureAtlas {
                 },
             });
         }
+        atlas.reserved_height = atlas.cursor.1 + atlas.row_height + PADDING;
 
         atlas
     }
@@ -175,6 +185,11 @@ impl TextureAtlas {
     fn max_height(&self) -> usize {
         // the initial width is set to the max size
         self.image.height().max(self.image.width())
+    }
+
+    /// Is there room for a rectangle of this height below the white pixel and the discs?
+    pub(crate) fn fits_height(&self, height: usize) -> bool {
+        self.reserved_height + height <= self.max_height()
     }
 
     /// When this get high, it might be time to clear and start over!
@@ -218,11 +233,6 @@ impl TextureAtlas {
     /// Returns the coordinates of where the rect ended up,
     /// and invalidates the region.
     pub fn allocate(&mut self, (w, h): (usize, usize)) -> ((usize, usize), &mut ColorImage) {
-        /// On some low-precision GPUs (my old iPad) characters get muddled up
-        /// if we don't add some empty pixels between the characters.
-        /// On modern high-precision GPUs this is not needed.
-        const PADDING: usize = 1;
-
         assert!(
             w <= self.image.width(),
             "Tried to allocate a {} wide glyph in a {} wide texture atlas",
@@ -240,14 +250,24 @@ impl TextureAtlas {
 
         let required_height = self.cursor.1 + self.row_height;
 
-        if required_height > self.max_height() {
+        let max_height = self.max_height();
+        if required_height > max_height {
             // This is a bad place to be - we need to start reusing space :/
 
             log::warn!("epaint texture atlas overflowed!");
 
-            self.cursor = (0, self.image.height() / 3); // Restart a bit down - the top of the atlas has too many important things in it
+            // Restart a bit down - the top of the atlas has too many important things in it.
+            // A high rectangle starts further up, so that it ends inside the atlas.
+            let y = (self.image.height() / 3)
+                .min(max_height.saturating_sub(h))
+                .max(self.reserved_height);
+            self.cursor = (0, y);
+            self.row_height = h;
             self.overflowed = true; // this will signal the user that we need to recreate the texture atlas next frame.
-        } else if self.image.grow_to_min_height(required_height) {
+            if self.image.grow_to_min_height(y + h, max_height) {
+                self.dirty = Rectu::EVERYTHING;
+            }
+        } else if self.image.grow_to_min_height(required_height, max_height) {
             self.dirty = Rectu::EVERYTHING;
         }
 
@@ -260,5 +280,51 @@ impl TextureAtlas {
         self.dirty.max_y = self.dirty.max_y.max(pos.1 + h);
 
         (pos, &mut self.image)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The image never gets higher than it is wide, which is the largest texture side,
+    /// also when that is no power of two or when a rectangle ends exactly there.
+    #[test]
+    fn atlas_grows_up_to_its_width() {
+        for width in [1024, 1500, 2048] {
+            let mut atlas = TextureAtlas::new([width, 32], TextOptions::default());
+            let free = width - atlas.reserved_height;
+            let first = free / 2;
+            atlas.allocate((width, first));
+            atlas.allocate((width, free - first - PADDING));
+            assert!(!atlas.overflowed, "width {width}");
+            assert_eq!(atlas.resolution(), [width, width]);
+        }
+    }
+
+    /// A full atlas starts over, and a high rectangle still ends up inside the image
+    /// and below the white pixel and the discs.
+    #[test]
+    fn high_rectangles_fit_when_the_atlas_starts_over() {
+        let new_atlas = || TextureAtlas::new([1024, 32], TextOptions::default());
+        let highest = 1024 - new_atlas().reserved_height;
+        assert!(new_atlas().fits_height(highest));
+        assert!(!new_atlas().fits_height(highest + 1));
+
+        for height in [300, 700, highest] {
+            let mut atlas = new_atlas();
+            for i in 0..5 {
+                // Too wide for the free space next to the discs:
+                let ((x, y), image) = atlas.allocate((1000, height));
+                assert!(
+                    x + 1000 <= image.width() && y + height <= image.height(),
+                    "rectangle {i} of height {height} is at {x}, {y} in {:?}",
+                    image.resolution()
+                );
+                assert!(image.height() <= 1024, "height {height}");
+                assert!(atlas.reserved_height <= y, "height {height}");
+            }
+            assert!(atlas.overflowed, "height {height}");
+        }
     }
 }

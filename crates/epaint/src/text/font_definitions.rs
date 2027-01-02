@@ -48,6 +48,10 @@ pub struct FontDefinitions {
     /// List of font names and their definitions.
     ///
     /// `epaint` has built-in-default for these, but you can override them if you like.
+    ///
+    /// A font whose `unitsPerEm` is outside [`crate::text::SUPPORTED_UNITS_PER_EM`]
+    /// is logged as an error and left out of its families.
+    /// Any other font that cannot be parsed causes a panic when it is first used.
     pub font_data: BTreeMap<String, Arc<FontData>>,
 
     /// Which fonts (names) to use for each [`FontFamily`].
